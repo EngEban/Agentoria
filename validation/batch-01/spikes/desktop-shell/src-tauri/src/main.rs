@@ -10,6 +10,9 @@
 //! process tree on exit. The secret and backend port never reach the
 //! WebView, argv, or logs. See `../README.md` for the full contract.
 
+#[allow(dead_code)]
+mod isolation;
+
 use serde::Serialize;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
