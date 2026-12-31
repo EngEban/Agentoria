@@ -103,7 +103,7 @@ def test_hardlink_write_does_not_truncate_outside(env):
  r,orig,tmp=env; a=r.create_attempt('run')
  outside=tmp/'outside.txt'; outside.write_text('outside-data')
  import os; os.link(outside,a.workspace/'link.txt')
- with pytest.raises(IsolationError): r.write(a,'link.txt','x')
+ r.write(a,'link.txt','x')  # 01R.3: atomic rename replaces name, never the outside inode
  assert outside.read_text()=='outside-data'
 def test_stale_attempt_cannot_diff(env):
  r,orig,tmp=env; a=r.create_attempt('run'); r.expire(a)
@@ -132,3 +132,50 @@ def test_secret_denylist_bypasses_not_seeded(env):
  a=r.create_attempt('run')
  for name in ['.envrc','.npmrc','.git-credentials','id_ecdsa','kubeconfig','.pypirc','.kube/config','.docker/config.json']:
   assert not (a.workspace/name).exists(), name
+
+# --- Batch 01R.3 Checkpoint 1: atomic write + pinned roots ---
+def test_atomic_write_replaces_hardlink_name_without_touching_outside(env):
+ r,orig,tmp=env; a=r.create_attempt('run')
+ outside=tmp/'outside.txt'; outside.write_text('outside-data')
+ os.link(outside,a.workspace/'link.txt')
+ r.write(a,'link.txt','new-content')  # rename replaces the name only
+ assert outside.read_text()=='outside-data'
+ assert (a.workspace/'link.txt').read_text()=='new-content'
+ assert os.stat(a.workspace/'link.txt').st_ino!=os.stat(outside).st_ino
+def test_concurrent_hardlink_creation_cannot_redirect_write(env):
+ import threading
+ r,orig,tmp=env; a=r.create_attempt('run')
+ outside=tmp/'outside.txt'; outside.write_text('outside-data')
+ stop=False
+ def attacker():
+  while not stop:
+   try: os.link(outside,a.workspace/'race.txt')
+   except (FileExistsError,FileNotFoundError): pass
+   try: (a.workspace/'race.txt').unlink()
+   except FileNotFoundError: pass
+ t=threading.Thread(target=attacker); t.start()
+ try:
+  for i in range(50): r.write(a,'race.txt',f'v{i}')
+ finally:
+  stop=True; t.join()
+ assert outside.read_text()=='outside-data'
+def test_failed_rename_preserves_original_and_leaves_no_temp(env,monkeypatch):
+ import isolation as iso
+ r,orig,tmp=env; a=r.create_attempt('run'); r.write(a,'app.py','original\n')
+ def boom(*a,**k): raise OSError('simulated rename failure')
+ monkeypatch.setattr(iso.os,'rename',boom)
+ with pytest.raises(IsolationError): r.write(a,'app.py','new\n')
+ monkeypatch.undo()
+ assert (a.workspace/'app.py').read_text()=='original\n'
+ assert not [p for p in a.workspace.iterdir() if p.name.startswith('.agentoria-tmp-')]
+def test_promotion_ancestor_substitution_cannot_escape(env):
+ r,orig,tmp=env; a=r.create_attempt('run'); r.write(a,'feature.txt','new\n')
+ evil=tmp/'evil'; evil.mkdir()
+ promo=r.promotion_root; promo.rename(tmp/'promotion.real'); promo.symlink_to(evil)
+ with pytest.raises(IsolationError): r.promote(a,'stage')
+ assert not (evil/'stage/feature.txt').exists()
+def test_write_preserves_mode_and_content(env):
+ r,orig,tmp=env; a=r.create_attempt('run')
+ p=a.workspace/'app.py'; p.chmod(0o640)
+ r.write(a,'app.py','changed\n')
+ assert p.read_text()=='changed\n'; assert oct(p.stat().st_mode & 0o777)=='0o640'

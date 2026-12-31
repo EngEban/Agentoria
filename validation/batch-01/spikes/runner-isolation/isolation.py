@@ -46,8 +46,13 @@ def _open_root(root):
     return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 def _open_chain(root, parts, create=False):
-    """Open root/parts as a directory fd, never following symlinks."""
-    fd = _open_root(root)
+    """Open root/parts as a directory fd, never following symlinks.
+
+    `root` may be a path or an already-pinned directory fd (Batch 01R.3):
+    with a pinned fd, an ancestor swapped after pinning cannot redirect
+    the operation, because traversal starts from the pinned inode."""
+    _require_posix_fd()
+    fd = os.dup(root) if isinstance(root, int) else _open_root(root)
     try:
         for part in parts:
             if part in ("", ".", ".."):
@@ -99,26 +104,59 @@ def _safe_read_bytes(root, rel):
     finally: os.close(parent)
 
 def _safe_write_bytes(root, rel, data):
+    """Atomically replace root/rel with `data` (Batch 01R.3).
+
+    Never truncates or modifies an existing inode: content goes to a
+    fresh O_EXCL temp file in the same pinned directory, is fsynced,
+    then renameat()s over the destination name, and the directory is
+    fsynced. A hardlink at the destination (pre-existing or created
+    concurrently) aliases an inode that is never touched -- only the
+    directory entry inside the pinned root is replaced. A symlink or
+    non-regular destination is rejected; if one is swapped in after
+    the check, rename replaces the link itself, never its target.
+    Remaining limit: a same-user hostile process can still race names
+    inside the workspace (e.g. replace the result afterwards); this is
+    not an OS sandbox."""
     if len(data) > MAX_FILE_BYTES:
         raise IsolationError("file exceeds size limit")
     parts = _split(rel); parent = _open_chain(root, parts[:-1], create=True)
+    tmp_name = None
     try:
+        mode = 0o600
         try:
-            # No O_TRUNC yet: truncating before the hardlink/regular checks
-            # would destroy an outside file aliased by a hardlink.
-            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
-        except OSError as e:
-            raise IsolationError(f"unsafe file {parts[-1]!r}: {e.strerror}") from e
+            st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not _stat.S_ISREG(st.st_mode):
+                raise IsolationError("refusing to replace non-regular file")
+            mode = _stat.S_IMODE(st.st_mode)
+        for _ in range(16):
+            tmp_name = f".agentoria-tmp-{uuid.uuid4().hex}"
+            try:
+                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise IsolationError("could not create temporary file")
         try:
-            st = os.fstat(fd)
-            if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-                raise IsolationError("refusing to write non-regular or multi-link file")
-            os.ftruncate(fd, 0)
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view):]
+            os.fchmod(fd, mode)
+            os.fsync(fd)
         finally: os.close(fd)
-    finally: os.close(parent)
+        os.rename(tmp_name, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
+        tmp_name = None
+        os.fsync(parent)
+    except OSError as e:
+        raise IsolationError(f"unsafe write {parts[-1]!r}: {e.strerror}") from e
+    finally:
+        if tmp_name is not None:
+            try: os.unlink(tmp_name, dir_fd=parent)
+            except OSError: pass
+        os.close(parent)
 
 def _safe_unlink(root, rel):
     parts = _split(rel)
@@ -157,7 +195,8 @@ def _walk_files(root, skip_excluded=False, excluded_out=None):
                 out.append(rel)
             else:
                 raise IsolationError(f"non-regular file rejected: {rel}")
-    fd = _open_root(root)
+    _require_posix_fd()
+    fd = os.dup(root) if isinstance(root, int) else _open_root(root)
     try: rec(fd, "")
     finally: os.close(fd)
     return out
@@ -185,14 +224,23 @@ class Runner:
         self._lock = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
         self.promotion_root.mkdir(parents=True, exist_ok=True)
-        # Pin root identities: an ancestor swapped for a symlink after
-        # construction changes the inode and is rejected on every use.
-        self._pinned = {}
+        # Pin trusted root directory descriptors (Batch 01R.3): every
+        # filesystem operation traverses from these fds, so an ancestor
+        # swapped after construction cannot redirect reads/writes.
+        # _verify_roots additionally rejects use if the path no longer
+        # resolves to the pinned inode.
+        self._root_fds = {}
         for label, path in (('root',self.root),('original',self.original),
                             ('promotion',self.promotion_root)):
-            st = os.stat(path)
-            self._pinned[label] = (st.st_dev, st.st_ino)
+            self._root_fds[label] = _open_root(path)
+        self._attempt_fds = {}
         self.attempts = {}; self.latest_token_by_run = {}; self.log = []
+
+    def close(self):
+        for fd in list(self._attempt_fds.values()) + list(self._root_fds.values()):
+            try: os.close(fd)
+            except OSError: pass
+        self._attempt_fds.clear(); self._root_fds.clear()
 
     @staticmethod
     def _overlaps(a, b):
@@ -201,20 +249,24 @@ class Runner:
     def create_attempt(self, run_id):
         self._verify_roots()
         with self._lock:
-            aid = str(uuid.uuid4()); ws = self.root / aid; ws.mkdir(parents=True)
+            aid = str(uuid.uuid4()); ws = self.root / aid
+            os.mkdir(aid, 0o700, dir_fd=self._root_fds['root'])
+            ws_fd = _open_chain(self._root_fds['root'], (aid,))
             baseline, excluded = {}, []
             try:
                 total = 0
-                for rel in _walk_files(self.original, skip_excluded=True, excluded_out=excluded):
-                    data = _safe_read_bytes(self.original, rel)
+                for rel in _walk_files(self._root_fds['original'], skip_excluded=True, excluded_out=excluded):
+                    data = _safe_read_bytes(self._root_fds['original'], rel)
                     total += len(data)
                     if total > MAX_SEED_BYTES:
                         raise IsolationError("source workspace exceeds seed size limit")
-                    _safe_write_bytes(ws, rel, data)
+                    _safe_write_bytes(ws_fd, rel, data)
                     baseline[rel] = hashlib.sha256(data).hexdigest()
             except BaseException:
+                os.close(ws_fd)
                 shutil.rmtree(ws, ignore_errors=True)
                 raise
+            self._attempt_fds[aid] = ws_fd
             # Only after seeding succeeds does the new attempt supersede the
             # old one; a failed seed must not invalidate a working attempt.
             token = self.latest_token_by_run.get(run_id, 0) + 1
@@ -229,8 +281,11 @@ class Runner:
     def _verify_roots(self):
         for label, path in (('root',self.root),('original',self.original),
                             ('promotion',self.promotion_root)):
-            st = os.stat(path)
-            if (st.st_dev, st.st_ino) != self._pinned[label]:
+            pinned = os.fstat(self._root_fds[label])
+            try: st = os.stat(path)
+            except OSError as e:
+                raise IsolationError(f"{label} root unavailable: {e.strerror}") from e
+            if (st.st_dev, st.st_ino) != (pinned.st_dev, pinned.st_ino):
                 raise IsolationError(f"{label} root identity changed (possible ancestor swap)")
 
     def expire(self, a):
@@ -253,18 +308,19 @@ class Runner:
     def write(self, a, rel, content):
         self._verify_roots(); self._validate(a)
         if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-        _safe_write_bytes(a.workspace, rel, content.encode())
+        _safe_write_bytes(self._attempt_fds[a.attempt_id], rel, content.encode())
         return a.workspace / rel
 
     def read(self, a, rel):
         self._verify_roots(); self._validate(a)
         if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-        return _safe_read_bytes(a.workspace, rel).decode()
+        return _safe_read_bytes(self._attempt_fds[a.attempt_id], rel).decode()
 
     def diff_details(self, a):
         self._validate(a)
-        current = {rel: hashlib.sha256(_safe_read_bytes(a.workspace, rel)).hexdigest()
-                   for rel in _walk_files(a.workspace)}
+        ws_fd = self._attempt_fds[a.attempt_id]
+        current = {rel: hashlib.sha256(_safe_read_bytes(ws_fd, rel)).hexdigest()
+                   for rel in _walk_files(ws_fd)}
         return {"changed": sorted(r for r, h in current.items() if a.baseline.get(r) != h),
                 "deleted": sorted(r for r in a.baseline if r not in current)}
 
@@ -274,7 +330,7 @@ class Runner:
     def artifact(self, a, rel):
         self._verify_roots(); self._validate(a)
         if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-        data = _safe_read_bytes(a.workspace, rel)
+        data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
         return {"attempt_id": a.attempt_id, "path": rel,
                 "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
 
@@ -306,17 +362,22 @@ class Runner:
         for rel in d["changed"]:
             if _is_excluded(pathlib.Path(rel)):
                 raise IsolationError(f"refusing to promote excluded file: {rel}")
-            data = _safe_read_bytes(a.workspace, rel)
+            data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
             snapshot[rel] = data
         if self.diff_details(a) != d:
             raise IsolationError("workspace changed during promotion; retry")
         self._validate(a)  # fencing re-checked immediately before writing
         rel_parts = pathlib.Path(name).parts if name else (f"{a.run_id}-{a.attempt_id[:8]}",)
-        fd = _open_chain(self.promotion_root, rel_parts, create=True); os.close(fd)
-        for rel, data in snapshot.items():
-            _safe_write_bytes(target, rel, data)
-        for rel in d["deleted"]:
-            _safe_unlink(target, rel)
+        # Promotion writes traverse only from the pinned promotion fd,
+        # so they cannot land outside the pinned promotion root even if
+        # an ancestor of the promotion path was substituted meanwhile.
+        target_fd = _open_chain(self._root_fds['promotion'], rel_parts, create=True)
+        try:
+            for rel, data in snapshot.items():
+                _safe_write_bytes(target_fd, rel, data)
+            for rel in d["deleted"]:
+                _safe_unlink(target_fd, rel)
+        finally: os.close(target_fd)
         changed = d["changed"] + d["deleted"]
         self.log.append(f"promoted:{a.attempt_id}:{changed}")
         return changed
