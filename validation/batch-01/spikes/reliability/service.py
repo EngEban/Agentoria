@@ -377,7 +377,15 @@ class Store:
         # A legacy-entry identity is not a reservation identity (01R.5):
         # addressing ungrouped history through lifecycle APIs is refused
         # explicitly, and can never shadow a legitimate reservation.
-        legacy = conn.execute(text(
+        # Reservation namespace wins: a legitimate reservation whose id
+        # textually equals a legacy-entry identity stays fully usable;
+        # legacy rows have reservation_id NULL so they never enter its
+        # totals. Only when no such reservation exists does addressing
+        # a legacy identity get the explicit immutable refusal.
+        legit = conn.execute(text(
+            'SELECT COUNT(*) FROM ledger_entries WHERE reservation_id=:r AND legacy_ungrouped=0'),
+            {'r':rid}).scalar()
+        legacy = 0 if legit else conn.execute(text(
             'SELECT COUNT(*) FROM ledger_entries WHERE legacy_entry_id=:r AND legacy_ungrouped=1'),
             {'r':rid}).scalar()
         if legacy:

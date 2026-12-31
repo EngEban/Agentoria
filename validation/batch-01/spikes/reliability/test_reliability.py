@@ -387,3 +387,101 @@ def test_legacy_downgrade_preserves_legitimate_legacy_prefix_id(tmp_path):
  c=sqlite3.connect(db)
  assert c.execute("select count(*) from ledger_entries where legacy_ungrouped=1").fetchone()[0]==2
  assert c.execute("select count(*) from ledger_entries where reservation_id='legacy:owner-1'").fetchone()[0]==2
+
+# --- Batch 01R.5: legacy identity collision elimination ---
+def _collision_db(tmp_path, name='collision.db'):
+ import sqlite3
+ rel=os.path.dirname(__file__); db=tmp_path/name
+ env=dict(os.environ,VALIDATION_DB_URL=f'sqlite:///{db}')
+ def alembic(*a):
+  return subprocess.run([sys.executable,'-m','alembic','-c',rel+'/alembic.ini',*a],
+                        cwd=rel,env=env,capture_output=True,text=True,timeout=60)
+ assert alembic('upgrade','0004_persistent_budget').returncode==0
+ c=sqlite3.connect(db)
+ # Ungrouped legacy rows take ids 1..3; legitimate reservations then use
+ # EXACTLY the ids the old migration would have generated for them
+ # ('legacy:1','legacy:2','legacy:3'), plus one equal to the new
+ # legacy-entry identity text ('legacy-entry:1') in reservation_id.
+ c.executemany("insert into ledger_entries(kind,amount_cents,job_id,note,reservation_id) values(?,?,?,?,?)",[
+  ('reserved',100,'job','',None),                 # id1 legacy ungrouped
+  ('released_reservation',100,'job','',None),     # id2 legacy ungrouped
+  ('actual',40,'job','',None),                    # id3 legacy ungrouped
+  ('reserved',200,'job','','legacy:1'),           # legit, old-collision id
+  ('reserved',300,'job','','legacy:2'),           # legit, old-collision id
+  ('reserved',50,'job','','legacy-entry:1'),      # legit, new-text id
+ ])
+ c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ return db,alembic
+
+def test_legacy_identity_collision_legitimate_reservation_unaffected(tmp_path):
+ import sqlite3
+ db,alembic=_collision_db(tmp_path)
+ c=sqlite3.connect(db)
+ legacy=c.execute("select id,legacy_entry_id,reservation_id from ledger_entries where legacy_ungrouped=1 order by id").fetchall()
+ assert [x[0] for x in legacy]==[1,2,3]
+ assert all(x[2] is None for x in legacy)  # never written into reservation namespace
+ assert len({x[1] for x in legacy})==3
+ legit=c.execute("select reservation_id,legacy_ungrouped,reconciliation_required,legacy_entry_id from ledger_entries where reservation_id is not null order by id").fetchall()
+ assert legit==[('legacy:1',0,0,None),('legacy:2',0,0,None),('legacy-entry:1',0,0,None)]
+ c.close()
+ st=Store(f'sqlite:///{db}'); st.configure_budget(10000)
+ # committed = legacy(100-100+40) + legit holds(200+300+50) = 590
+ assert st.committed_cents()==590
+ # Acknowledging every legacy entry must not touch legitimate rows.
+ for _id,leid,_r in legacy:
+  st.reconcile_legacy_entry(leid); st.reconcile_legacy_entry(leid)  # idempotent
+ c=sqlite3.connect(db)
+ assert c.execute("select count(*) from ledger_entries where reservation_id is not null and (reconciliation_required=1 or legacy_ungrouped=1)").fetchone()[0]==0
+ assert c.execute("select count(*) from ledger_entries where legacy_ungrouped=1 and reconciliation_required=1").fetchone()[0]==0
+ c.close(); assert st.committed_cents()==590
+ # Legacy entries stay immutable through lifecycle APIs. (leid of id1
+ # textually equals a legitimate reservation_id; reservation namespace
+ # wins there by design and is proven below, legacy row untouched.)
+ for _id,leid,_r in legacy[1:]:
+  for op in (lambda: st.release_reservation(leid),
+             lambda: st.settle_reservation(leid,10),
+             lambda: st.refund_reservation(leid,1,idempotency_key=f'c-{leid}'),
+             lambda: st.adjust_reservation(leid,1,idempotency_key=f'd-{leid}')):
+   with pytest.raises(LedgerError): op()
+ assert st.committed_cents()==590
+ # Legitimate reservations keep full independent lifecycle + idempotency.
+ st.settle_reservation('legacy:1',150); st.settle_reservation('legacy:1',150)  # replay ok
+ with pytest.raises(IdempotencyConflict): st.settle_reservation('legacy:1',151)
+ st.refund_reservation('legacy:1',20,idempotency_key='legit-refund')
+ st.refund_reservation('legacy:1',20,idempotency_key='legit-refund')  # replay, no duplicate
+ st.release_reservation('legacy:2'); st.release_reservation('legacy:2')  # idempotent
+ st.settle_reservation('legacy-entry:1',50)
+ # committed = 40 legacy + (150-20) + 0 + 50 = 220; no duplicates created.
+ assert st.committed_cents()==220
+ c=sqlite3.connect(db)
+ assert c.execute("select count(*) from ledger_entries where reservation_id='legacy:1'").fetchone()[0]==4
+ assert c.execute("select sum(amount_cents) from ledger_entries where legacy_ungrouped=1").fetchone()[0]==240
+ c.close()
+
+def test_legacy_identity_collision_downgrade_reupgrade_cycles(tmp_path):
+ import sqlite3
+ db,alembic=_collision_db(tmp_path,'cycles.db')
+ def snapshot():
+  c=sqlite3.connect(db)
+  rows=c.execute("select id,kind,amount_cents,reservation_id from ledger_entries order by id").fetchall()
+  c.close(); return rows
+ before=snapshot()
+ for _ in range(2):  # repeated downgrade/re-upgrade
+  r=alembic('downgrade','0004_persistent_budget'); assert r.returncode==0, r.stderr
+  assert snapshot()==before  # amounts AND legitimate identities exact
+  c=sqlite3.connect(db)
+  cols=[x[1] for x in c.execute("pragma table_info(ledger_entries)")]; c.close()
+  assert 'legacy_entry_id' not in cols and 'legacy_ungrouped' not in cols
+  r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+  assert snapshot()==before
+  c=sqlite3.connect(db)
+  assert c.execute("select count(*) from ledger_entries where legacy_ungrouped=1 and reservation_id is null and legacy_entry_id is not null").fetchone()[0]==3
+  assert c.execute("select count(distinct legacy_entry_id) from ledger_entries where legacy_entry_id is not null").fetchone()[0]==3
+  assert c.execute("select count(*) from ledger_entries where reservation_id like 'legacy%' and legacy_ungrouped=1").fetchone()[0]==0
+  c.close()
+ # After cycles, legitimate lifecycle still works, legacy still immutable.
+ st=Store(f'sqlite:///{db}'); st.configure_budget(10000)
+ st.release_reservation('legacy:1')
+ with pytest.raises(LedgerError): st.release_reservation('legacy-entry:2')
+ assert st.committed_cents()==590-200
