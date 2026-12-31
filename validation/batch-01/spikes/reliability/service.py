@@ -54,6 +54,7 @@ def _valid_key(key, required=False):
         # release forever.
         raise LedgerError("idempotency_key prefix 'expire:' is reserved")
 def _valid_now(now):
+    if isinstance(now,(int,float)) and not isinstance(now,bool) and now-time.time()>300: raise ValueError('now outside allowed clock skew')
     if isinstance(now,bool) or not isinstance(now,(int,float)) or not math.isfinite(now):
         raise ValueError('now must be finite')
 # Lease/TTL ceilings (01R.7 L1): an unbounded positive TTL (e.g. 10^9 s)
@@ -316,12 +317,18 @@ class Store:
             return 'recorded'
         return self._ledger_txn(fn)
 
+    def begin_tool_operation(self, jid, tool_key, request_hash, aid, token, now=None):
+        # Intent-first (01R.10): record 'unknown' BEFORE the external side
+        # effect so a crash leaves a reconcilable row, never silent absence.
+        return self.save_tool_result(jid, tool_key, 'unknown', output='',
+                                     request_hash=request_hash, aid=aid, token=token, now=now)
+
     def tool_result(self, jid, tool_key):
         if not isinstance(jid,str) or not isinstance(tool_key,str):
             raise LedgerError('job_id and tool_key must be strings')
         with self.S() as s:
             scoped_id = hashlib.sha256(json.dumps([jid,tool_key]).encode()).hexdigest()
-            r = s.get(ToolResult, scoped_id) or s.scalar(select(ToolResult).where(
+            r = s.scalar(select(ToolResult).where(
                 ToolResult.job_id==jid, ToolResult.tool_key==tool_key))
             if not r: return None
             # Effective view: a resolved unknown reports its resolution;

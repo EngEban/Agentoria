@@ -65,7 +65,9 @@ KEY_EXTENSIONS = {"pem", "key", "p12", "pfx", "ppk", "keystore", "jks",
                   # session cookies and credentials (01R.9 D2).
                   "db", "sqlite", "sqlite3", "har",
                   # Terraform state/vars routinely embed plaintext secrets.
-                  "tfstate", "tfvars"}
+                  "tfstate", "tfvars", "age",
+                  # Archives evade content scanning; excluded wholesale (01R.10 CP-E).
+                  "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"}
 KNOWN_CREDENTIAL_FILES = {"kubeconfig", ".kubeconfig", "netrc", "_netrc",
                           ".netrc", "pgpass", ".pgpass", "auth.json",
                           "auth.yaml", "auth.yml", "wallet.dat",
@@ -74,7 +76,9 @@ KNOWN_CREDENTIAL_FILES = {"kubeconfig", ".kubeconfig", "netrc", "_netrc",
                           "service-account.json", "service_account.json",
                           "shadow", "gshadow", "wp-config.php",
                           "local_settings.py", "settings_local.py",
-                          "dotenv", "htpasswd"}
+                          "dotenv", "htpasswd", "wallet.json", "oauth.json", "npmrc", "pypirc",
+                          "shadow.txt", "gshadow.txt", "totp.txt", "environment.json",
+                          "full-backup.sql", "dump.json"}
 # Phrases matched against the name with all separators removed, so
 # auth_token / auth-token / authToken / auth.token all collapse alike.
 CREDENTIAL_PHRASES = ("secret", "credential", "password", "passwd",
@@ -86,7 +90,7 @@ BACKUP_SUFFIXES = (".bak", ".backup", ".old", ".orig", ".save", ".swp",
                    ".swo", ".tmp", ".temp", "~")
 
 def _normalize_component(name: str) -> str:
-    name = _ud.normalize("NFC", name).casefold().strip()
+    name = _ud.normalize("NFKC", name).casefold().strip()
     return name.rstrip(". ")  # Windows trailing dot/space equivalence
 
 def _strip_backup_suffixes(name: str) -> str:
@@ -197,7 +201,14 @@ def _is_excluded(rel: pathlib.Path) -> bool:
 
 _PRIVATE_KEY_RE = _re.compile(
     rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
-    rb"|-----BEGIN OPENSSH PRIVATE KEY-----")
+    rb"|-----BEGIN OPENSSH PRIVATE KEY-----"
+    rb"|---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----"
+    rb"|PuTTY-User-Key-File-"
+    rb"|AGE-SECRET-KEY-[A-Z0-9]{20,}"
+    rb"|\bgh[pousr]_[A-Za-z0-9]{30,}\b"
+    rb"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{30,}\b"
+    rb"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    _re.IGNORECASE)
 
 def _contains_private_key_material(data: bytes) -> bool:
     """Content layer: private-key material is refused under any name."""
@@ -303,7 +314,7 @@ def _safe_write_bytes(root, rel, data):
         if st is not None:
             if not _stat.S_ISREG(st.st_mode):
                 raise IsolationError("refusing to replace non-regular file")
-            mode = _stat.S_IMODE(st.st_mode)
+            mode = 0o777 & _stat.S_IMODE(st.st_mode)  # strip setuid/setgid/sticky (01R.10 CP-E)
         for _ in range(16):
             tmp_name = f".agentoria-tmp-{uuid.uuid4().hex}"
             try:
@@ -475,6 +486,14 @@ class Runner:
 
     def close(self):
         with self._lock:
+            for a in list(self.attempts.values()):
+                a.active = False
+                for proc in list(getattr(a, 'processes', [])):
+                    try:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, 9)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
             self._closed = True
             for fd in list(self._attempt_fds.values()) + list(self._root_fds.values()):
                 try: os.close(fd)
@@ -750,7 +769,12 @@ class Runner:
         tests only; it is not an execution sandbox (see module docstring
         and os_isolation.py -- OS isolation remains BLOCKED)."""
         with self._lock:
-            self._validate(a); target = self._path(a, rel)
+            self._validate(a); self._verify_roots()
+            _ws = os.stat(a.workspace, follow_symlinks=False)
+            _pinned = os.fstat(self._attempt_fds[a.attempt_id])
+            if (_ws.st_dev, _ws.st_ino) != (_pinned.st_dev, _pinned.st_ino):
+                raise IsolationError('workspace identity changed; refusing spawn')
+            target = self._path(a, rel)
             if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
                 raise IsolationError("invalid delay")
             a.processes = [q for q in a.processes if q.poll() is None]

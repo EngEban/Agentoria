@@ -474,3 +474,14 @@ def test_d2_session_cookie_and_datastore_files_not_seeded(env):
  for n in ['auth.py','session.py','schema.sql','config.json','settings.py']:
   assert (a.workspace/n).exists(),n
  with pytest.raises(IsolationError): r.write(a,'cookies.json','x')
+
+def test_01r10_secret_classes_and_content(tmp_path):
+    orig=tmp_path/'orig'; orig.mkdir()
+    for n in ['wallet.json','oauth.json','npmrc','shadow.txt','totp.txt','key.age','backup.zip','dump.json']:
+        (orig/n).write_text('x\n')
+    (orig/'notes.txt').write_text('token ghp_' + 'A'*36 + '\n')
+    (orig/'main.py').write_text('print(1)\n')
+    r=Runner(tmp_path/'root', orig); a=r.create_attempt('run')
+    for n in ['wallet.json','oauth.json','npmrc','shadow.txt','totp.txt','key.age','backup.zip','dump.json','notes.txt']:
+        assert not (a.workspace/n).exists(), n
+    assert (a.workspace/'main.py').exists()
