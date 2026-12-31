@@ -112,5 +112,6 @@ def test_n10_runner_serve_bounded_and_unknown_command():
 def test_n10_desktop_backend_status_honest():
  import pathlib
  main_rs=(pathlib.Path(__file__).parents[2]/'desktop-shell/src-tauri/src/main.rs').read_text()
- assert 'managed-by-native-layer' not in main_rs
- assert 'placeholder-until-sidecar-proof' in main_rs
+ assert 'placeholder-until-sidecar-proof' not in main_rs
+ assert 'backend_status' in main_rs  # real lifecycle status command
+ assert 'AGENTORIA_VALIDATION_SESSION' in main_rs  # secret via stdin, stripped from child env

@@ -51,9 +51,11 @@ def test_reject_non_loopback():
  assert r.returncode!=0 and 'only 127.0.0.1' in (r.stdout+r.stderr)
 def test_frontend_has_no_secret_or_shell():
  shell=ROOT/'spikes/desktop-shell'
- text='\n'.join(x.read_text(errors='ignore') for x in [shell/'src/main.tsx',shell/'src-tauri/capabilities/default.json',shell/'src-tauri/src/main.rs'])
- assert 'sessionSecret' not in text and 'X-Agentoria-Session' not in text
- assert 'shell:' not in text and 'allow-execute' not in text and 'fs:' not in text
+ # WebView + capabilities must never see the session secret/header;
+ # the native layer (main.rs) legitimately holds it outside the WebView.
+ webview='\n'.join(x.read_text(errors='ignore') for x in [shell/'src/main.tsx',shell/'src-tauri/capabilities/default.json'])
+ assert 'sessionSecret' not in webview and 'X-Agentoria-Session' not in webview
+ assert 'shell:' not in webview and 'allow-execute' not in webview and 'fs:' not in webview
 def test_occupied_port_fails():
  # 01R.7 M8: valid stdio config (real secret, explicit port) so startup
  # reaches the bind step; assert the BIND failure specifically. The old
