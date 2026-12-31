@@ -925,3 +925,86 @@ class ResourceManager:
 
     def can_start(self, available_mb=None):
         return self.active < self.max_concurrent and self._memory_ok(available_mb)
+
+class SharedResourceManager:
+    """Cross-process capacity leases backed by SQLite (01R.10 CP-D).
+
+    Root cause of the previous boundary: in-memory leases cannot limit
+    independent processes. This manager stores leases in a shared SQLite
+    database; every acquire/heartbeat/release runs in a BEGIN IMMEDIATE
+    transaction so capacity check + insert are atomic across processes.
+    Fencing: each lease carries a monotonically increasing generation;
+    heartbeat/release require the exact (token, generation, owner).
+    Admission accounting only -- NOT OS resource enforcement.
+    """
+    def __init__(self, db_path, max_concurrent=2):
+        if not _is_int(max_concurrent) or max_concurrent < 1:
+            raise ValueError('max_concurrent must be a positive integer')
+        self.db_path = str(db_path); self.max_concurrent = max_concurrent
+        import sqlite3
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('CREATE TABLE IF NOT EXISTS resource_leases '
+                         '(token TEXT PRIMARY KEY, owner TEXT NOT NULL, '
+                         'generation INTEGER NOT NULL, expires REAL NOT NULL)')
+            conn.execute('CREATE TABLE IF NOT EXISTS resource_meta '
+                         '(id INTEGER PRIMARY KEY CHECK (id=1), generation INTEGER NOT NULL)')
+            conn.execute('INSERT OR IGNORE INTO resource_meta VALUES (1, 0)')
+            conn.commit()
+        finally: conn.close()
+
+    def _txn(self, fn):
+        import sqlite3
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            out = fn(conn); conn.commit(); return out
+        except BaseException:
+            conn.rollback(); raise
+        finally: conn.close()
+
+    def acquire(self, owner, ttl_s=60, now=None):
+        _valid_lease(ttl_s)
+        if now is not None: _valid_now(now)
+        if not isinstance(owner, str) or not owner.strip(): raise ValueError('owner required')
+        now = time.time() if now is None else now
+        def fn(conn):
+            conn.execute('DELETE FROM resource_leases WHERE expires <= ?', (now,))
+            n = conn.execute('SELECT COUNT(*) FROM resource_leases').fetchone()[0]
+            if n >= self.max_concurrent: return None
+            conn.execute('UPDATE resource_meta SET generation = generation + 1 WHERE id=1')
+            gen = conn.execute('SELECT generation FROM resource_meta WHERE id=1').fetchone()[0]
+            token = uuid.uuid4().hex
+            conn.execute('INSERT INTO resource_leases VALUES (?,?,?,?)',
+                         (token, owner, gen, now + ttl_s))
+            return token, gen
+        return self._txn(fn)
+
+    def heartbeat(self, token, generation, owner, ttl_s=60, now=None):
+        _valid_lease(ttl_s)
+        if now is not None: _valid_now(now)
+        now = time.time() if now is None else now
+        def fn(conn):
+            r = conn.execute(
+                'UPDATE resource_leases SET expires = MAX(expires, ?) '
+                'WHERE token=? AND generation=? AND owner=? AND expires > ?',
+                (now + ttl_s, token, generation, owner, now))
+            return r.rowcount == 1
+        return self._txn(fn)
+
+    def release(self, token, generation, owner):
+        def fn(conn):
+            r = conn.execute('DELETE FROM resource_leases WHERE token=? AND generation=? AND owner=?',
+                             (token, generation, owner))
+            return r.rowcount == 1
+        return self._txn(fn)
+
+    @property
+    def active(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            return conn.execute('SELECT COUNT(*) FROM resource_leases WHERE expires > ?',
+                                (time.time(),)).fetchone()[0]
+        finally: conn.close()
