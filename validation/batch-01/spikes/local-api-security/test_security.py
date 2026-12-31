@@ -22,6 +22,16 @@ def test_packaged_backend_security():
   assert client.get(base+'/health',headers={'Host':'evil.example'}).status_code==400
   assert client.get(base+'/health',headers={'Origin':'https://evil.example'}).status_code==403
   assert client.post(base+'/api/tasks',content=b'x'*20000,headers={'X-Agentoria-Session':secret,'Content-Type':'application/json'}).status_code==413
+  # Oversized chunked body (no Content-Length) must not bypass the cap.
+  with socket.create_connection(('127.0.0.1',port),timeout=5) as s:
+   s.sendall((f"POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agentoria-Session: {secret}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").encode())
+   chunk=b'x'*20000
+   s.sendall(b'%x\r\n'%len(chunk)+chunk+b'\r\n0\r\n\r\n')
+   assert b'413' in s.recv(4096)
+  # Malformed Content-Length must be rejected, not crash/500.
+  with socket.create_connection(('127.0.0.1',port),timeout=5) as s:
+   s.sendall((f"POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agentoria-Session: {secret}\r\nContent-Length: not-a-number\r\nConnection: close\r\n\r\n{{}}").encode())
+   resp=s.recv(4096); assert b'400' in resp or b'413' in resp,resp
   assert secret not in ' '.join(psutil.Process(p.pid).cmdline())
  finally:
   try:

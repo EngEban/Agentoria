@@ -9,3 +9,20 @@ def test_ready_version(): assert c.get('/ready').json()['ready']; assert c.get('
 def test_auth_required(): assert c.get('/api/status').status_code==401
 def test_auth_ok(): assert c.get('/api/status',headers={'X-Agentoria-Session':'test-secret-not-real'}).status_code==200
 def test_task(): assert c.post('/api/tasks',json={'title':'x'},headers={'X-Agentoria-Session':'test-secret-not-real'}).json()['status']=='todo'
+def test_oversized_chunked_body_rejected():
+ def gen():
+  for _ in range(20): yield b'x'*2000
+ r=c.post('/api/tasks',content=gen(),headers={'X-Agentoria-Session':'test-secret-not-real','Content-Type':'application/json'})
+ assert r.status_code==413
+def test_small_chunked_body_accepted():
+ def gen(): yield b'{"title":'; yield b'"chunked"}'
+ r=c.post('/api/tasks',content=gen(),headers={'X-Agentoria-Session':'test-secret-not-real','Content-Type':'application/json'})
+ assert r.status_code==200 and r.json()['title']=='chunked'
+def test_malformed_content_length_rejected():
+ import asyncio
+ sent=[]
+ async def receive(): return {'type':'http.request','body':b'{}','more_body':False}
+ async def send(m): sent.append(m)
+ scope={'type':'http','method':'POST','path':'/api/tasks','headers':[(b'host',b'127.0.0.1:8765'),(b'content-length',b'not-a-number')],'server':('127.0.0.1',8765),'query_string':b''}
+ asyncio.run(backend.app(scope,receive,send))
+ assert sent[0]['status']==400
