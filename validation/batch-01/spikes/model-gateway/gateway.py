@@ -64,7 +64,18 @@ class Adapter:
         t = time.time()
         if self.delay_s > req.timeout_s:
             # Honor the deadline instead of waiting for the full delay.
-            time.sleep(req.timeout_s)
+            # Sleep until the monotonic deadline, not for timeout_s:
+            # a single time.sleep can undershoot on coarse timer
+            # granularity (Windows), which would leave phantom
+            # "remaining" time for a fallback the deadline should
+            # have excluded. The loop makes deadline consumption
+            # deterministic on every platform.
+            deadline = time.monotonic() + req.timeout_s
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(remaining)
             raise ProviderError(f'provider timed out after {req.timeout_s}s',
                                 retryable=True, kind='timeout')
         if self.delay_s:
