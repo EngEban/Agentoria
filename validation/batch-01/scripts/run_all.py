@@ -1,0 +1,27 @@
+"""Run validation test groups. Usage: python scripts/run_all.py [unit|integration|packaging|all]
+unit: source-level spikes. integration: packaged backend security (builds
+binaries first if missing). packaging: Linux bundle (builds bundle first).
+Windows/native Tauri tests are BLOCKED in this environment and not run."""
+import pathlib, subprocess, sys
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+GROUPS = {
+ 'unit': ['spikes/runner-isolation/test_isolation.py',
+          'spikes/reliability/test_reliability.py',
+          'spikes/model-gateway/test_gateway.py',
+          'spikes/python-sidecars/tests/test_backend.py',
+          'spikes/langgraph/test_langgraph_spike.py'],
+ 'integration': ['spikes/local-api-security/test_security.py'],
+ 'packaging': ['spikes/linux-packaging/test_linux_bundle.py'],
+}
+def main():
+    group = sys.argv[1] if len(sys.argv) > 1 else 'all'
+    names = list(GROUPS) if group == 'all' else [group]
+    for name in names:
+        print(f'=== {name} ===', flush=True)
+        r = subprocess.run([sys.executable, '-m', 'pytest', '-q'] +
+                           [str(ROOT / p) for p in GROUPS[name]])
+        if r.returncode != 0:
+            return r.returncode
+    return 0
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -1,6 +1,13 @@
 import json,os,pathlib,secrets,socket,subprocess,tarfile,time,urllib.request,psutil
 ROOT=pathlib.Path(__file__).resolve().parents[2]
-def test_bundle_extract_start_persist(tmp_path):
+def test_bundle_extract_start_filesystem_presence_across_restart(tmp_path):
+ # NOTE: the validation backend keeps no application state, so this checks
+ # filesystem presence of a data file across backend process restart --
+ # it does NOT prove application-state persistence.
+ tar_path=ROOT/'spikes/linux-packaging/agentoria-validation-linux-x86_64.tar.gz'
+ if not tar_path.exists():
+  import sys;sys.path.insert(0,str(ROOT/'scripts'))
+  from build_linux_bundle import build_bundle;build_bundle()
  tar=ROOT/'spikes/linux-packaging/agentoria-validation-linux-x86_64.tar.gz'
  with tarfile.open(tar) as t:t.extractall(tmp_path,filter='data')
  base=tmp_path/'agentoria-validation';backend=base/'bin/agentoria-backend-x86_64-unknown-linux-gnu';runner=base/'bin/agentoria-runner-x86_64-unknown-linux-gnu'
@@ -21,6 +28,20 @@ def test_bundle_extract_start_persist(tmp_path):
  finally:
   try:
    proc=psutil.Process(p.pid);tree=proc.children(recursive=True)+[proc]
+   for x in reversed(tree):
+    try:x.terminate()
+    except psutil.NoSuchProcess:pass
+   psutil.wait_procs(tree,timeout=5)
+  except psutil.NoSuchProcess:pass
+ assert data.read_text()=='persist-me'
+
+ # Restart backend once more; data file must still be present afterwards.
+ p2=subprocess.Popen([str(backend),'--stdio-config'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp')),start_new_session=True)
+ try:
+  p2.stdin.write(json.dumps({'port':port,'sessionSecret':secret})+'\n');p2.stdin.flush();time.sleep(1)
+ finally:
+  try:
+   proc=psutil.Process(p2.pid);tree=proc.children(recursive=True)+[proc]
    for x in reversed(tree):
     try:x.terminate()
     except psutil.NoSuchProcess:pass

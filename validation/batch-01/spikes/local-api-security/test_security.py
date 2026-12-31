@@ -3,6 +3,12 @@ import httpx,psutil
 client=httpx.Client(trust_env=False,timeout=5)
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 EXE=ROOT/'spikes/python-sidecars/dist/onefile/agentoria-backend'
+def _ensure_binary():
+ # Build prerequisite from source if absent (no committed binaries).
+ if not EXE.exists():
+  import sys;sys.path.insert(0,str(ROOT/'scripts'))
+  from build_linux_binaries import build;build()
+_ensure_binary()
 def free_port():
  s=socket.socket();s.bind(('127.0.0.1',0));p=s.getsockname()[1];s.close();return p
 def test_packaged_backend_security():
