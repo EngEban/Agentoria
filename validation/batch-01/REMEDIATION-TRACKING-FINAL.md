@@ -542,3 +542,13 @@ documented boundary (M9, L4); final fresh validation on tested source
 exit 0. Closure report: `BATCH-01-CLOSURE-REPORT.md` --
 READY FOR FINAL HUMAN APPROVAL. No merge; `main` untouched; PR #1
 content synchronized by snapshot sync commit (not SHA fast-forward).
+
+## 01R.10 addendum
+CP-A provenance PROVEN; CP-D cross-process capacity/fencing tests added;
+CP-E secret classes/setuid/spawn/close fixed; CP-F intent-first unknown;
+CP-G hash lockfile verified. BLOCKED: Windows/Tauri runtime, AppContainer
+OS isolation, CI landing (connector 403 on workflow files; browser route
+required). Open audit items: promotion cross-process claim, legacy
+multi-row/quarantine budget interaction, schema fingerprint, gateway
+metadata freezing, sidecar lifecycle/identity, Tauri sidecar integration,
+Cargo.lock. Recommendation: NOT READY — REMEDIATION REQUIRED. No merge.
