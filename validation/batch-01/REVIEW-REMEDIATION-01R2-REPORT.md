@@ -158,3 +158,33 @@ From `validation/batch-01` with the validation venv (Python 3.12.3, Node 24.22.1
 One organized commit for all Batch 01R.2 fixes, pushed to
 `review/batch-01-remediation`; PR #1 updated, still open and unmerged;
 `main` unchanged. No Critical or High finding in scope remains unresolved.
+
+## Addendum — late audit findings (same batch, second commit)
+Independent audit passes that completed after the first 01R.2 commit found
+additional High defects, fixed and pushed as a second organized commit:
+- `reservation_id=None` sentinel collision corrupted global ledger totals
+  (release/refund/settle of `None` acted on all reservations). All lifecycle
+  ops now require a non-empty string rid.
+- Caller could inflate its own budget; a configured store budget now caps
+  reserve/settle/adjust regardless of the caller-supplied value.
+- Refund/adjust now *require* an idempotency key; empty/non-string keys are
+  rejected everywhere (previously raw `IntegrityError`/aliasing).
+- Non-SQLite URLs are rejected explicitly: PostgreSQL ledger locking is
+  BLOCKED, not silently racy.
+- `claim(now=nan)` could steal a live lease; `now` is validated finite and
+  the claim CAS checks status eligibility (queued, or running+expired).
+- `save_tool_result`: status domain enforced, `request_hash` required,
+  optional attempt fencing validated before recording.
+- Resource leases: finite-`now` validation; heartbeat never shortens a lease.
+- Root ancestor swap (symlinked parent of attempts/promotion/original) escaped
+  the fd chain; root identities (dev+inode) are now pinned at construction
+  and verified on every operation.
+- Secret denylist bypasses (`.envrc`, `.npmrc`, `.git-credentials`,
+  `id_ecdsa`, `kubeconfig`, `.kube/`, `.docker/`, `.pypirc`) now excluded;
+  exclusion remains defense-in-depth, not a guarantee.
+- Backend secret comparison is byte-based (non-ASCII no longer 500s);
+  stdin config capped at 64 KiB; secret type validated.
+Remaining known limitations (documented, not claimed): reservations have no
+TTL/sweeper yet; resource leases are per-process admission accounting;
+DB-level check constraints/FKs and reservation ownership fencing are future
+hardening; `unknown` tool results have no reconciliation transition yet.

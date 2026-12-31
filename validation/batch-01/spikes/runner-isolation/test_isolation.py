@@ -117,3 +117,18 @@ def test_excluded_symlink_skipped_not_fatal(env):
  r,orig,tmp=env; (orig/'.env').symlink_to('/etc/hostname')
  a=r.create_attempt('run'); assert '.env' in a.excluded_files
  assert not (a.workspace/'.env').exists()
+def test_root_ancestor_swap_rejected(env):
+ r,orig,tmp=env; a=r.create_attempt('run')
+ evil=tmp/'evil'; evil.mkdir()
+ (tmp/'attempts').rename(tmp/'attempts.real'); (tmp/'attempts').symlink_to(evil)
+ with pytest.raises(IsolationError): r.write(a,'pwn.txt','x')
+ assert not (evil/a.attempt_id/'pwn.txt').exists()
+def test_secret_denylist_bypasses_not_seeded(env):
+ r,orig,tmp=env
+ for name in ['.envrc','.npmrc','.git-credentials','id_ecdsa','kubeconfig','.pypirc']:
+  (orig/name).write_text('secret\n')
+ (orig/'.kube').mkdir(); (orig/'.kube/config').write_text('secret\n')
+ (orig/'.docker').mkdir(); (orig/'.docker/config.json').write_text('secret\n')
+ a=r.create_attempt('run')
+ for name in ['.envrc','.npmrc','.git-credentials','id_ecdsa','kubeconfig','.pypirc','.kube/config','.docker/config.json']:
+  assert not (a.workspace/name).exists(), name

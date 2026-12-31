@@ -24,10 +24,12 @@ class IsolationError(Exception):
     pass
 
 # Explicit source-workspace copy policy: never seeded into an attempt.
-EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".gnupg", "__pycache__", "node_modules", ".venv"}
-EXCLUDED_NAME_PATTERNS = [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx",
-                          "id_rsa*", "id_ed25519*", "credentials*", "*secret*",
-                          "*.token", ".netrc"]
+EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".gnupg", "__pycache__", "node_modules", ".venv", ".kube", ".docker", ".azure", "gcloud"}
+EXCLUDED_NAME_PATTERNS = [".env", ".env.*", ".envrc", ".npmrc", ".pypirc",
+                          ".git-credentials", "kubeconfig", "auth.json",
+                          "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk", "*.keystore",
+                          "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*",
+                          "*secret*", "*.token", ".netrc"]
 
 def _is_excluded(rel: pathlib.Path) -> bool:
     if any(p.lower() in EXCLUDED_COMPONENTS for p in rel.parts):
@@ -183,6 +185,13 @@ class Runner:
         self._lock = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
         self.promotion_root.mkdir(parents=True, exist_ok=True)
+        # Pin root identities: an ancestor swapped for a symlink after
+        # construction changes the inode and is rejected on every use.
+        self._pinned = {}
+        for label, path in (('root',self.root),('original',self.original),
+                            ('promotion',self.promotion_root)):
+            st = os.stat(path)
+            self._pinned[label] = (st.st_dev, st.st_ino)
         self.attempts = {}; self.latest_token_by_run = {}; self.log = []
 
     @staticmethod
@@ -190,6 +199,7 @@ class Runner:
         return a == b or a in b.parents or b in a.parents
 
     def create_attempt(self, run_id):
+        self._verify_roots()
         with self._lock:
             aid = str(uuid.uuid4()); ws = self.root / aid; ws.mkdir(parents=True)
             baseline, excluded = {}, []
@@ -216,6 +226,13 @@ class Runner:
             a = Attempt(aid, run_id, ws, token, time.time(), baseline=baseline, excluded_files=excluded)
             self.attempts[aid] = a; return a
 
+    def _verify_roots(self):
+        for label, path in (('root',self.root),('original',self.original),
+                            ('promotion',self.promotion_root)):
+            st = os.stat(path)
+            if (st.st_dev, st.st_ino) != self._pinned[label]:
+                raise IsolationError(f"{label} root identity changed (possible ancestor swap)")
+
     def expire(self, a):
         a.active = False; a.lease_status = "expired"; self.cancel_processes(a)
         self.log.append(f"expired:{a.attempt_id}")
@@ -234,13 +251,13 @@ class Runner:
         return p
 
     def write(self, a, rel, content):
-        self._validate(a)
+        self._verify_roots(); self._validate(a)
         if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
         _safe_write_bytes(a.workspace, rel, content.encode())
         return a.workspace / rel
 
     def read(self, a, rel):
-        self._validate(a)
+        self._verify_roots(); self._validate(a)
         if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
         return _safe_read_bytes(a.workspace, rel).decode()
 
@@ -255,7 +272,7 @@ class Runner:
         d = self.diff_details(a); return d["changed"] + d["deleted"]
 
     def artifact(self, a, rel):
-        self._validate(a)
+        self._verify_roots(); self._validate(a)
         if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
         data = _safe_read_bytes(a.workspace, rel)
         return {"attempt_id": a.attempt_id, "path": rel,
@@ -281,7 +298,7 @@ class Runner:
     def promote(self, a, name=None):
         """Promote changed/deleted files into promotion_root/<name> only.
         The caller cannot choose an arbitrary destination directory."""
-        self._validate(a); target = self._promotion_target(a, name)
+        self._verify_roots(); self._validate(a); target = self._promotion_target(a, name)
         d = self.diff_details(a)
         # Snapshot first: content that changes between diff and promotion
         # must not be promoted unreviewed.
@@ -293,6 +310,7 @@ class Runner:
             snapshot[rel] = data
         if self.diff_details(a) != d:
             raise IsolationError("workspace changed during promotion; retry")
+        self._validate(a)  # fencing re-checked immediately before writing
         rel_parts = pathlib.Path(name).parts if name else (f"{a.run_id}-{a.attempt_id[:8]}",)
         fd = _open_chain(self.promotion_root, rel_parts, create=True); os.close(fd)
         for rel, data in snapshot.items():

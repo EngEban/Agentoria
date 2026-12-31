@@ -9,7 +9,7 @@ def test_claim_lease_fencing_stale_rejected(tmp_path):
  st.register_result(jid,b[0],b[1],'done','artifact://new',now=1025)
 def test_crash_recovery_and_tool_persistence(tmp_path):
  url=f"sqlite:///{tmp_path}/db.sqlite";st=Store(url);jid=st.create_job();a=st.claim(jid,'w1',lease_s=5,now=1000)
- st.save_tool_result(jid,'tool-1','succeeded','output');st.save_tool_result(jid,'unknown-op','unknown','')
+ st.save_tool_result(jid,'tool-1','succeeded','output',request_hash='h1');st.save_tool_result(jid,'unknown-op','unknown','',request_hash='h2')
  # Simulate restart with a new Store over same DB; expired lease recovers, tool result not re-run.
  st2=Store(url);assert st2.recover_expired(now=1010)==[jid];assert st2.tool_result(jid,'tool-1')==('succeeded','output');assert st2.tool_result(jid,'unknown-op')[0]=='unknown'
  b=st2.claim(jid,'w2',now=1011);st2.register_result(jid,b[0],b[1],'recovered',now=1012)
@@ -17,7 +17,7 @@ def test_ledger_reconcile_budget(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
  st.ledger_add('estimated',100,jid);rid=st.reserve(80,100,jid)
  with pytest.raises(BudgetExceeded):st.reserve(30,100,jid)
- st.settle_reservation(rid,70,100);st.adjust_reservation(rid,-5,100)
+ st.settle_reservation(rid,70,100);st.adjust_reservation(rid,-5,100,idempotency_key='adj-a')
  st.ledger_add('subscription',500);st.ledger_add('local_resource',12,jid)
  t=st.ledger_totals();assert t=={'estimated':100,'reserved':80,'actual':70,'released_reservation':80,'adjustment':-5,'subscription':500,'local_resource':12}
  assert st.committed_cents()==65
@@ -55,13 +55,13 @@ def test_concurrent_budget_reservations(tmp_path):
 
 def test_tool_result_scoped_and_conflict(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite");j1=st.create_job();j2=st.create_job()
- st.save_tool_result(j1,'tool-1','succeeded','one')
- st.save_tool_result(j2,'tool-1','succeeded','two')  # same key, other job: independent
+ st.save_tool_result(j1,'tool-1','succeeded','one',request_hash='h')
+ st.save_tool_result(j2,'tool-1','succeeded','two',request_hash='h')  # same key, other job: independent
  assert st.tool_result(j1,'tool-1')==('succeeded','one')
  assert st.tool_result(j2,'tool-1')==('succeeded','two')
- st.save_tool_result(j1,'tool-1','succeeded','one')  # idempotent replay
+ st.save_tool_result(j1,'tool-1','succeeded','one',request_hash='h')  # idempotent replay
  with pytest.raises(IdempotencyConflict):
-  st.save_tool_result(j1,'tool-1','failed','different')
+  st.save_tool_result(j1,'tool-1','failed','different',request_hash='h')
 
 # --- Batch 01R.1 recovery tests ---
 def test_reservation_lifecycle_and_idempotent_replay(tmp_path):
@@ -73,8 +73,8 @@ def test_reservation_lifecycle_and_idempotent_replay(tmp_path):
  st.settle_reservation(rid,50,100);st.settle_reservation(rid,50,100)  # idempotent
  with pytest.raises(IdempotencyConflict):st.settle_reservation(rid,51,100)
  assert st.committed_cents()==50
- st.refund_reservation(rid,20);assert st.committed_cents()==30
- with pytest.raises(LedgerError):st.refund_reservation(rid,31)
+ st.refund_reservation(rid,20,idempotency_key='ref-a');assert st.committed_cents()==30
+ with pytest.raises(LedgerError):st.refund_reservation(rid,31,idempotency_key='ref-b')
  rid2=st.reserve(70,100,jid);st.release_reservation(rid2);st.release_reservation(rid2)
  assert st.committed_cents()==30
  with pytest.raises(LedgerError):st.settle_reservation(rid2,10,100)
@@ -120,13 +120,13 @@ def test_ledger_adversarial_retries_and_types(tmp_path):
  assert st.committed_cents()==35
  with pytest.raises(IdempotencyConflict): st.refund_reservation(rid,11,idempotency_key='refund-1')
  with pytest.raises(IdempotencyConflict): st.reserve(100,100,idempotency_key='r1')  # settled, not an active hold
- with pytest.raises(LedgerError): st.refund_reservation(rid,1000)
+ with pytest.raises(LedgerError): st.refund_reservation(rid,1000,idempotency_key='ref-c')
 def test_tool_result_identity_no_cross_job_collision(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite"); j1=st.create_job(); j2=st.create_job()
- assert st.save_tool_result(j1,'a:b','ok','one')=='recorded'
- assert st.save_tool_result(j2,'a','ok','two')=='recorded'
- assert st.tool_result(j1,'a:b')==('ok','one'); assert st.tool_result(j2,'a')==('ok','two')
- with pytest.raises(LedgerError): st.save_tool_result('no-such-job','k','ok','x')
+ assert st.save_tool_result(j1,'a:b','succeeded','one',request_hash='h1')=='recorded'
+ assert st.save_tool_result(j2,'a','succeeded','two',request_hash='h2')=='recorded'
+ assert st.tool_result(j1,'a:b')==('succeeded','one'); assert st.tool_result(j2,'a')==('succeeded','two')
+ with pytest.raises(LedgerError): st.save_tool_result('no-such-job','k','succeeded','x',request_hash='h')
 def test_migration_populated_old_db(tmp_path):
  import sqlite3
  rel=os.path.dirname(__file__); db=tmp_path/'old.db'
@@ -153,3 +153,24 @@ def test_resource_lease_validation():
  assert rm.acquire('w2',ttl_s=60,now=1000,available_mb=99999) is None
  assert not rm.heartbeat(tok,ttl_s=60,now=1001,owner='someone-else')
  assert rm.heartbeat(tok,ttl_s=60,now=1001,owner='w1')
+
+def test_rid_none_and_key_validation(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); rid=st.reserve(80,100)
+ for bad in [None,'',123]:
+  with pytest.raises(LedgerError): st.release_reservation(bad)
+  with pytest.raises(LedgerError): st.settle_reservation(bad,10,100)
+  with pytest.raises(LedgerError): st.refund_reservation(bad,10,idempotency_key='x')
+ assert st.committed_cents()==80
+ with pytest.raises(LedgerError): st.reserve(10,100,idempotency_key='')
+ with pytest.raises(LedgerError): st.refund_reservation(rid,10)  # key required
+ st.release_reservation(rid); assert st.committed_cents()==0
+def test_store_budget_cannot_be_inflated_by_caller(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite",budget_cents=100)
+ st.reserve(80,100)
+ with pytest.raises(BudgetExceeded): st.reserve(80,1000)
+def test_non_sqlite_blocked_and_claim_now_validation(tmp_path):
+ with pytest.raises(LedgerError): Store('postgresql://localhost/db')
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); jid=st.create_job()
+ a=st.claim(jid,'w1',lease_s=100,now=1000); assert a
+ with pytest.raises(ValueError): st.claim(jid,'w2',now=float('nan'))
+ assert st.claim(jid,'w2',now=1001) is None  # live lease not stolen

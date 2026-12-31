@@ -20,12 +20,29 @@ class LedgerError(Exception): pass
 def _is_int(v): return isinstance(v, int) and not isinstance(v, bool)
 def _valid_budget(b):
     if not _is_int(b) or b <= 0: raise LedgerError('budget must be a positive integer (cents)')
+def _valid_rid(rid):
+    if not isinstance(rid,str) or not rid: raise LedgerError('reservation_id must be a non-empty string')
+def _valid_key(key, required=False):
+    if key is None:
+        if required: raise LedgerError('idempotency_key is required for this financial operation')
+        return
+    if not isinstance(key,str) or not key or len(key)>256:
+        raise LedgerError('idempotency_key must be a non-empty bounded string')
+def _valid_now(now):
+    if isinstance(now,bool) or not isinstance(now,(int,float)) or not math.isfinite(now):
+        raise ValueError('now must be finite')
 def _valid_lease(lease_s):
     if isinstance(lease_s, bool) or not isinstance(lease_s,(int,float)) or not math.isfinite(lease_s) or lease_s <= 0:
         raise ValueError('lease_s must be positive and finite')
 
 class Store:
-    def __init__(self, url):
+    def __init__(self, url, budget_cents=None):
+        if not url.startswith('sqlite'):
+            # Ledger atomicity is proven only on SQLite (BEGIN IMMEDIATE);
+            # silently accepting PostgreSQL would race. Explicitly BLOCKED.
+            raise LedgerError('only SQLite is supported in this spike; PostgreSQL ledger locking is BLOCKED/unverified')
+        if budget_cents is not None: _valid_budget(budget_cents)
+        self._budget_cents = budget_cents
         # timeout lets concurrent writers queue instead of erroring on SQLite locks.
         connect_args = {'timeout': 30} if url.startswith('sqlite') else {}
         self.engine = create_engine(url, connect_args=connect_args)
@@ -41,11 +58,12 @@ class Store:
 
     def claim(self, jid, worker, lease_s=30, now=None):
         _valid_lease(lease_s)
+        if now is not None: _valid_now(now)
         if not isinstance(worker,str) or not worker.strip(): raise ValueError('worker required')
         now = time.time() if now is None else now
         with self.S() as s:
             job = s.get(Job, jid)
-            if job is None or job.status == 'completed':
+            if job is None or job.status not in ('queued','running'):
                 return None
             if job.status == 'running' and job.lease_expires and job.lease_expires > now:
                 return None
@@ -53,7 +71,8 @@ class Store:
             # Conditional update: only one concurrent claimant wins.
             r = s.execute(update(Job).where(
                 Job.id == jid, Job.fencing_token == old_token,
-                Job.status != 'completed').values(
+                (Job.status == 'queued') |
+                ((Job.status == 'running') & (Job.lease_expires <= now))).values(
                 status='running', fencing_token=token, lease_owner=worker,
                 lease_expires=now + lease_s))
             if r.rowcount != 1:
@@ -110,7 +129,7 @@ class Store:
             s.add(Event(job_id=jid, kind='completed', detail=artifact_ref or ''))
             s.commit()
 
-    def save_tool_result(self, jid, tool_key, status, output='', request_hash=''):
+    def save_tool_result(self, jid, tool_key, status, output='', request_hash='', aid=None, token=None, now=None):
         """Atomically record a tool result per (job, key).
 
         Insert-first against the unique constraint (not check-then-insert),
@@ -119,12 +138,18 @@ class Store:
         or raises IdempotencyConflict. Guarantee: at-most-once *recording*;
         external execution may still have happened more than once / be
         unknown after a crash -- never exactly-once."""
+        if status not in ('succeeded','failed','unknown'):
+            raise LedgerError('status must be succeeded|failed|unknown')
+        if not request_hash:
+            raise LedgerError('request_hash is required to detect conflicting reuse')
         if not all(isinstance(x,str) for x in (jid,tool_key,status,output,request_hash)) or not jid or not tool_key:
             raise LedgerError('tool result fields must be non-empty strings')
         if len(output) > 1_000_000 or len(tool_key) > 512:
             raise LedgerError('tool result exceeds size limit')
         with self.S() as s:
             if s.get(Job, jid) is None: raise LedgerError('unknown job')
+            if aid is not None:
+                self._check(s, jid, aid, token, time.time() if now is None else now)
         # Length-delimited identity: 'a:b'+'c' must not collide with 'a'+'b:c'.
         scoped_id = hashlib.sha256(json.dumps([jid,tool_key]).encode()).hexdigest()
         payload_hash = hashlib.sha256(json.dumps([request_hash,status,output]).encode()).hexdigest()
@@ -199,6 +224,10 @@ class Store:
                              .group_by(LedgerEntry.kind)).all()
             return {k: int(v) for k, v in rows}
 
+    def _effective_budget(self, caller_budget):
+        # A configured store budget cannot be inflated by the caller.
+        return self._budget_cents if self._budget_cents is not None else caller_budget
+
     def _ledger_txn(self, fn):
         """Run fn(conn) inside one write transaction (BEGIN IMMEDIATE on
         SQLite serializes writers; other dialects need equivalent locking --
@@ -242,7 +271,7 @@ class Store:
         """Atomically hold `amount` against the budget; returns reservation_id.
         Replay with the same idempotency_key and parameters returns the same
         reservation without double-holding; different parameters conflict."""
-        _valid_budget(budget_cents)
+        _valid_budget(budget_cents); _valid_key(idempotency_key)
         if not _is_int(amount) or amount <= 0:
             raise LedgerError('reservation amount must be a positive integer (cents)')
         def fn(conn):
@@ -257,7 +286,7 @@ class Store:
                     if held <= 0:
                         raise IdempotencyConflict('reservation already settled/released; replay is not an active hold')
                     return row[0]
-            if self._committed(self._totals_conn(conn)) + amount > budget_cents:
+            if self._committed(self._totals_conn(conn)) + amount > self._effective_budget(budget_cents):
                 raise BudgetExceeded('budget exhausted')
             rid = str(uuid.uuid4())
             self._insert(conn, 'reserved', amount, jid, aid, rid, idempotency_key)
@@ -285,7 +314,7 @@ class Store:
         """Convert a hold into actual cost, releasing the remainder.
         Idempotent for the same actual amount; a different amount conflicts.
         Actual above the hold still respects the total budget invariant."""
-        _valid_budget(budget_cents)
+        _valid_rid(rid); _valid_budget(budget_cents)
         if not _is_int(actual_cents) or actual_cents < 0:
             raise LedgerError('actual must be a non-negative integer (cents)')
         def fn(conn):
@@ -296,7 +325,7 @@ class Store:
                 return rid
             if held <= 0:
                 raise LedgerError('reservation already released; cannot settle')
-            if self._committed(self._totals_conn(conn)) - held + actual_cents > budget_cents:
+            if self._committed(self._totals_conn(conn)) - held + actual_cents > self._effective_budget(budget_cents):
                 raise BudgetExceeded('settlement would exceed budget')
             self._insert(conn, 'actual', actual_cents, rid=rid)
             self._insert(conn, 'released_reservation', held, rid=rid)
@@ -305,6 +334,7 @@ class Store:
 
     def release_reservation(self, rid):
         """Free an unsettled hold. Idempotent once fully released."""
+        _valid_rid(rid)
         def fn(conn):
             t, held = self._reservation_state(conn, rid)
             if 'actual' in t:
@@ -315,6 +345,7 @@ class Store:
         return self._ledger_txn(fn)
 
     def refund_reservation(self, rid, amount, idempotency_key=None):
+        _valid_rid(rid); _valid_key(idempotency_key, required=True)
         if not _is_int(amount) or amount <= 0:
             raise LedgerError('refund must be a positive integer (cents)')
         def fn(conn):
@@ -331,7 +362,7 @@ class Store:
     def adjust_reservation(self, rid, delta_cents, budget_cents, idempotency_key=None):
         """Signed correction to a settled actual, bounded so neither the
         reservation net nor total committed can go negative / over budget."""
-        _valid_budget(budget_cents)
+        _valid_rid(rid); _valid_key(idempotency_key, required=True); _valid_budget(budget_cents)
         if not _is_int(delta_cents) or delta_cents == 0:
             raise LedgerError('adjustment must be a non-zero integer (cents)')
         def fn(conn):
@@ -343,7 +374,7 @@ class Store:
             net = t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
             if net + delta_cents < 0:
                 raise LedgerError('adjustment would make reservation net negative')
-            if self._committed(self._totals_conn(conn)) + delta_cents > budget_cents:
+            if self._committed(self._totals_conn(conn)) + delta_cents > self._effective_budget(budget_cents):
                 raise BudgetExceeded('adjustment would exceed budget')
             self._insert(conn, 'adjustment', delta_cents, rid=rid, idem=idempotency_key)
             return rid
@@ -378,6 +409,7 @@ class ResourceManager:
 
     def acquire(self, owner, ttl_s=60, now=None, available_mb=None):
         _valid_lease(ttl_s)
+        if now is not None: _valid_now(now)
         if not isinstance(owner,str) or not owner.strip(): raise ValueError('owner required')
         now = time.time() if now is None else now
         with self._lock:
@@ -392,6 +424,7 @@ class ResourceManager:
 
     def heartbeat(self, token, ttl_s=60, now=None, owner=None):
         _valid_lease(ttl_s)
+        if now is not None: _valid_now(now)
         now = time.time() if now is None else now
         with self._lock:
             lease = self._leases.get(token)
@@ -400,7 +433,7 @@ class ResourceManager:
                 self._leases.pop(token, None); return False
             if owner is not None and lease['owner'] != owner:
                 return False  # do not destroy another owner's lease
-            lease['expires'] = now + ttl_s; return True
+            lease['expires'] = max(lease['expires'], now + ttl_s); return True
 
     def release(self, token):
         with self._lock:

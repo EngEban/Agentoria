@@ -67,7 +67,7 @@ class GuardMiddleware:
 app.add_middleware(GuardMiddleware)
 
 def require_session(value:str|None):
-    if not SESSION_SECRET or not value or not secrets.compare_digest(value,SESSION_SECRET):
+    if not SESSION_SECRET or not value or not secrets.compare_digest(value.encode('utf-8','surrogatepass'),SESSION_SECRET.encode()):
         raise HTTPException(401,"unauthorized")
 
 @app.get("/health")
@@ -94,11 +94,13 @@ def main():
     if a.host!="127.0.0.1": raise SystemExit("only 127.0.0.1 is allowed")
     port=a.port
     if a.stdio_config:
-        cfg=json.loads(sys.stdin.readline()); SESSION_SECRET=cfg["sessionSecret"]; port=int(cfg.get("port",port))
+        raw=sys.stdin.readline(65537)
+        if len(raw)>65536: raise SystemExit("config too large")
+        cfg=json.loads(raw); SESSION_SECRET=cfg["sessionSecret"]; port=int(cfg.get("port",port))
     else:
         SESSION_SECRET=os.environ.get("AGENTORIA_VALIDATION_SESSION","")
     if not isinstance(port,int) or isinstance(port,bool) or not 1<=port<=65535: raise SystemExit("explicit valid port required")
-    if len(SESSION_SECRET)<16: raise SystemExit("session secret must be at least 16 characters")
+    if not isinstance(SESSION_SECRET,str) or len(SESSION_SECRET)<16: raise SystemExit("session secret must be a string of at least 16 characters")
     print(json.dumps({"event":"starting","host":a.host,"port":port,"version":VERSION}),flush=True)
     uvicorn.run(app,host=a.host,port=port,log_level="warning",access_log=False)
 if __name__=="__main__": main()
