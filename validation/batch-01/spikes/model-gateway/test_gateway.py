@@ -96,3 +96,42 @@ def test_m7_contract_violations_rejected():
  g=default_gateway()
  assert g.generate('gemini',Request('x',structured=True)).structured=={'answer':'ok'}
  assert g.generate('gemini',Request('x')).structured is None
+
+# --- Batch 01R.8 Checkpoint C: N7 ---
+def test_n7_request_type_validation():
+ g=default_gateway()
+ for req in [Request('x',classification=['public']),Request('x',classification=None),
+             Request('x',structured='false'),Request('x',tools='search'),
+             Request('x',timeout_s='10')]:
+  with pytest.raises(ProviderError) as e: g.generate('gemini',req)
+  assert e.value.kind in ('invalid_request','classification')
+ # Adapter registry metadata is validated, not trusted.
+ with pytest.raises(ValueError):
+  Gateway([Adapter('bad','m',True,False,-1,{'public'})])
+ with pytest.raises(ValueError):
+  Gateway([Adapter('bad','m',True,False,None,set())])
+ with pytest.raises(ValueError):
+  Gateway([Adapter('bad','m',True,False,None,{'public'},fail_kind='whatever')])
+
+def test_n7_contract_bounds_and_deadline():
+ cases=[
+  (lambda r: setattr(r,'latency_s',999), Request('x',timeout_s=0.1)),
+  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':1,'currency':'usd'}), Request('x')),
+  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':1,'currency':'12$'}), Request('x')),
+  (lambda r: setattr(r,'usage',{}), Request('x')),
+  (lambda r: setattr(r,'usage',{'inputTokens':10**30,'outputTokens':1}), Request('x')),
+  (lambda r: setattr(r,'text','x'*2_000_000), Request('x')),
+ ]
+ for mutate,req in cases:
+  with pytest.raises(ProviderError) as e: _evil_gateway(mutate).generate('evil',req)
+  assert e.value.kind=='invalid_response'
+ # A blocking adapter that overruns the deadline: late response refused
+ # (preemption itself remains BLOCKED; acceptance no longer lies).
+ import time
+ a=Adapter('slow','m',True,False,None,{'public'}); orig=a.generate
+ def slow(req):
+  time.sleep(0.6); return orig(req)
+ a.generate=slow
+ with pytest.raises(ProviderError) as e:
+  Gateway([a]).generate('slow',Request('x',timeout_s=0.1))
+ assert e.value.kind=='timeout'

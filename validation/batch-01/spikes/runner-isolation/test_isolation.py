@@ -370,3 +370,88 @@ def test_m9_single_process_boundary_documented():
  sys.path.insert(0,os.path.join(os.path.dirname(__file__),'..','reliability'))
  from service import ResourceManager
  assert 'SINGLE-PROCESS BOUNDARY' in ResourceManager.__doc__
+
+# --- Batch 01R.8 Checkpoint C: N1/N9 ---
+def test_n1_double_extension_and_variant_secrets_not_seeded(env):
+ r,orig,tmp=env
+ rejected=['prod.env.txt','cert.p12.txt','key.pem.txt','token.json.txt',
+  'wallet.dat.txt','signing.p12.bak.txt','prod.env.local',
+  'config.env.production','kubeconfig.yaml','kube-config.yaml',
+  'terraform.tfstate','prod.tfvars','authkey.p8','deploy_key.json',
+  'signing-key.json','key.json','ssh_key','access-key.json','shadow',
+  'envrc.txt','prod.env/config.txt','id_rsa/config.txt']
+ accepted=['monkey.json','keyboard.json','tokenizer.json','environment.txt',
+  'envelope.txt','config.json','hockey.json','token.py','key.py']
+ for name in rejected+accepted:
+  p=orig/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('x\n')
+ a=r.create_attempt('run')
+ for name in rejected:
+  assert not (a.workspace/name).exists(), name
+ for name in accepted:
+  assert (a.workspace/name).exists(), name
+ for name in ['prod.env.txt','prod.env/config.txt','id_rsa/config.txt']:
+  with pytest.raises(IsolationError): r.write(a,name,'x')
+  with pytest.raises(IsolationError): r.read(a,name)
+
+def test_n9_promote_partial_failure_retry_same_attempt(env,monkeypatch):
+ import isolation as iso,json
+ r,orig,tmp=env;a=r.create_attempt('run')
+ r.write(a,'one.txt','1');r.write(a,'two.txt','2')
+ real=iso._safe_write_bytes
+ def flaky(root,rel,data):
+  if rel=='two.txt': raise iso.IsolationError('simulated disk full')
+  return real(root,rel,data)
+ monkeypatch.setattr(iso,'_safe_write_bytes',flaky)
+ with pytest.raises(IsolationError): r.promote(a,'stage')
+ marker=json.loads((r.promotion_root/'stage/.agentoria-promotion.json').read_text())
+ assert marker['attempt_id']==a.attempt_id and marker['status']=='in-progress'
+ monkeypatch.setattr(iso,'_safe_write_bytes',real)
+ # Same attempt completes its partial promotion; content is whole.
+ assert sorted(r.promote(a,'stage'))==['one.txt','two.txt']
+ assert (r.promotion_root/'stage/two.txt').read_text()=='2'
+ marker=json.loads((r.promotion_root/'stage/.agentoria-promotion.json').read_text())
+ assert marker['status']=='complete'
+ # Another attempt is still refused.
+ b=r.create_attempt('run');r.write(b,'one.txt','other')
+ with pytest.raises(IsolationError): r.promote(b,'stage')
+ # Promote onto an existing file is a typed error, not NotADirectoryError.
+ (r.promotion_root/'afile').write_text('z')
+ with pytest.raises(IsolationError): r.promote(b,'afile')
+
+def test_n9_runner_lifecycle_typed_errors(env,tmp_path):
+ import isolation as iso,os
+ r,orig,tmp=env;a=r.create_attempt('run')
+ with pytest.raises(IsolationError): r.write(a,'b.txt',b'bytes')
+ (a.workspace/'bin.dat').write_bytes(b'\xff\xfe')
+ with pytest.raises(IsolationError): r.read(a,'bin.dat')
+ assert r.artifact(a,'bin.dat')['bytes']==2  # binary via artifact still works
+ with pytest.raises(IsolationError): r.create_attempt('../escape')
+ with pytest.raises(IsolationError): r.create_attempt('')
+ # Missing original: no directories created, no fd leaked.
+ before=len(os.listdir('/proc/self/fd'))
+ with pytest.raises(IsolationError):
+  iso.Runner(tmp_path/'att',tmp_path/'missing',tmp_path/'promo')
+ assert not (tmp_path/'att').exists() and not (tmp_path/'promo').exists()
+ assert len(os.listdir('/proc/self/fd'))==before
+ # Foreign expire is refused and does not touch the attempt.
+ r2=iso.Runner(tmp_path/'att2',orig,tmp_path/'promo2');a2=r2.create_attempt('run')
+ with pytest.raises(IsolationError): r.expire(a2)
+ assert a2.active; r2.write(a2,'ok.txt','still mine')
+ # Use after close is typed.
+ r2.close()
+ with pytest.raises(IsolationError): r2.write(a2,'x.txt','y')
+ with pytest.raises(IsolationError): r2.create_attempt('run')
+ with pytest.raises(IsolationError): r2.diff(a2)
+
+def test_n9_file_count_and_depth_caps(env,monkeypatch):
+ import isolation as iso
+ r,orig,tmp=env
+ for i in range(20): (orig/f'f{i}.txt').write_text('x')
+ monkeypatch.setattr(iso,'MAX_FILES',10)
+ with pytest.raises(IsolationError): r.create_attempt('run')
+ monkeypatch.setattr(iso,'MAX_FILES',10000)
+ deep=orig
+ for i in range(20): deep=deep/'d';deep.mkdir()
+ (deep/'f.txt').write_text('x')
+ monkeypatch.setattr(iso,'MAX_DEPTH',5)
+ with pytest.raises(IsolationError): r.create_attempt('run2')

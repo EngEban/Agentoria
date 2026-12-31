@@ -690,3 +690,122 @@ def test_m5_store_schema_verification_no_silent_mutation(tmp_path):
  # Fully migrated DB opens normally.
  assert alembic('upgrade','head').returncode==0
  Store(f'sqlite:///{legacy}').configure_budget(100)
+
+# --- Batch 01R.8 Checkpoint C: N2/N5/N6 ---
+def test_n2_expire_key_namespace_cannot_block_ttl(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");st.configure_budget(10000)
+ rid=st.reserve(500,ttl_s=10,now=1000);rid2=st.reserve(100,now=1000)
+ st.settle_reservation(rid2,100)
+ # User keys in the sweeper namespace are refused outright now.
+ with pytest.raises(LedgerError):
+  st.adjust_reservation(rid2,1,idempotency_key=f'expire:{rid}')
+ with pytest.raises(LedgerError):
+  st.reserve(50,now=1000,idempotency_key=f'expire:{rid}')
+ # A pre-N2 row that already claimed the key must not block expiry.
+ from sqlalchemy import text
+ with st.engine.begin() as c:
+  c.execute(text("INSERT INTO ledger_entries(kind,amount_cents,note,reservation_id,idempotency_key,scope) "
+                 "VALUES('adjustment',1,'',:r,:k,'global')"),{'r':rid2,'k':f'expire:{rid}'})
+ assert st.expire_reservations(now=2000)==[rid]
+ assert st.expire_reservations(now=2000)==[]  # exactly once
+ assert st.committed_cents()==101
+
+def test_n2_reserve_replay_scope_mismatch_conflicts(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");st.configure_budget(10000)
+ st.configure_budget(10000,scope='team')
+ rid=st.reserve(100,idempotency_key='k1',scope='global')
+ assert st.reserve(100,idempotency_key='k1',scope='global')==rid  # true replay
+ with pytest.raises(IdempotencyConflict):
+  st.reserve(100,idempotency_key='k1',scope='team')
+
+def test_n5_amounts_beyond_int64_typed_errors(tmp_path):
+ with pytest.raises(LedgerError): Store(f"sqlite:///{tmp_path}/a.db",budget_cents=10**30)
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");st.configure_budget(10000)
+ with pytest.raises(LedgerError): st.change_budget(10**30)
+ with pytest.raises(LedgerError): st.ledger_add('estimated',10**30)
+ with pytest.raises(LedgerError): st.reserve(10**30)
+ rid=st.reserve(100)
+ with pytest.raises(LedgerError): st.settle_reservation(rid,10**30)
+ st.settle_reservation(rid,100)
+ with pytest.raises(LedgerError): st.refund_reservation(rid,10**30,idempotency_key='r1')
+ with pytest.raises(LedgerError): st.adjust_reservation(rid,-(10**30),idempotency_key='a1')
+
+def test_n6_clock_token_and_null_lease_recovery(tmp_path):
+ import math
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
+ aid,tok=st.claim(jid,'w',lease_s=30,now=1000)
+ with pytest.raises(ValueError): st.renew(jid,aid,tok,now='x')
+ with pytest.raises(ValueError): st.renew(jid,aid,tok,now=math.nan)
+ with pytest.raises(ValueError): st.register_result(jid,aid,tok,'done',now=math.inf)
+ with pytest.raises(ValueError): st.recover_expired(now=math.nan)
+ with pytest.raises(StaleWorker): st.renew(jid,aid,True,now=1001)
+ with pytest.raises(StaleWorker): st.renew(jid,aid,1.0,now=1001)
+ st.renew(jid,aid,tok,now=1001)  # legitimate renew still works
+ # Running job with NULL lease expiry is recoverable and claimable.
+ from sqlalchemy import text
+ with st.engine.begin() as c:
+  c.execute(text("UPDATE jobs SET lease_expires=NULL WHERE id=:j"),{'j':jid})
+ assert st.recover_expired(now=2000)==[jid]
+ assert st.claim(jid,'w2',now=2001) is not None
+ # ResourceManager memory parameters validated.
+ with pytest.raises(ValueError): ResourceManager(min_available_mb=-5)
+ with pytest.raises(ValueError): ResourceManager(min_available_mb=math.nan)
+ with pytest.raises(ValueError): ResourceManager().acquire('o',available_mb='lots')
+ with pytest.raises(ValueError): ResourceManager().acquire('o',available_mb=math.nan)
+
+# --- Batch 01R.8 Checkpoint C: N3/N4 ---
+def test_n3_quarantine_downgrade_id_reuse_preserves_amount(tmp_path):
+ import sqlite3
+ db=tmp_path/'q.db'; alembic=_alembic_env(db)
+ assert alembic('upgrade','0003_ledger_reservation').returncode==0
+ c=sqlite3.connect(db)
+ c.execute("insert into ledger_entries(kind,amount_cents,note) values('reserved',100,'')")
+ c.execute("insert into ledger_entries(kind,amount_cents,note) values('reserved',-777,'')")
+ c.commit(); c.close()
+ assert alembic('upgrade','0004_persistent_budget').returncode==0
+ c=sqlite3.connect(db)
+ assert c.execute("select id,amount_cents from ledger_quarantine").fetchall()==[(2,-777)]
+ cur=c.execute("insert into ledger_entries(kind,amount_cents,note) values('estimated',5,'')")
+ assert cur.lastrowid==2  # SQLite reused the quarantined id
+ c.commit(); c.close()
+ r=alembic('downgrade','0003_ledger_reservation'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ rows=c.execute("select kind,amount_cents from ledger_entries order by amount_cents").fetchall()
+ assert ('reserved',-777) in rows and ('estimated',5) in rows and ('reserved',100) in rows
+ c.close()
+
+def test_n3_partial_0006_upgrade_resumable(tmp_path):
+ import sqlite3
+ db=tmp_path/'m6.db'; alembic=_alembic_env(db)
+ assert alembic('upgrade','0005_legacy_recon').returncode==0
+ c=sqlite3.connect(db)
+ # Simulate a crash mid-0006: one column added, version unstamped.
+ c.execute("alter table ledger_entries add column scope varchar not null default 'global'")
+ c.execute("alter table tool_results add column resolved_status varchar")
+ c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ Store(f'sqlite:///{db}').configure_budget(100)
+
+def test_n4_shape_only_db_without_constraints_refused(tmp_path):
+ import sqlite3
+ from service import SchemaError
+ from models import Base
+ db=tmp_path/'shape.db'; c=sqlite3.connect(db)
+ for t in Base.metadata.sorted_tables:
+  cols=', '.join(f'"{col.name}"' for col in t.columns)
+  c.execute(f'create table "{t.name}" ({cols})')
+ c.execute("create table alembic_version (version_num varchar(32) not null)")
+ c.execute("insert into alembic_version values ('0006_scope_ttl_resolution')")
+ c.commit(); c.close()
+ with pytest.raises(SchemaError) as e: Store(f'sqlite:///{db}')
+ assert 'constraint' in str(e.value) or 'foreign key' in str(e.value)
+
+def test_n4_foreign_keys_enforced(tmp_path):
+ from sqlalchemy import text
+ from sqlalchemy.exc import IntegrityError
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite")
+ with pytest.raises(IntegrityError):
+  with st.engine.begin() as c:
+   c.execute(text("insert into attempts(id,job_id,worker,fencing_token,status) "
+                  "values('a1','no-such-job','w',1,'running')"))
+ jid=st.create_job(); assert st.claim(jid,'w',now=1000)  # legit path intact

@@ -7,7 +7,13 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 class State(TypedDict,total=False):
     request:str; plan:str; tasks:list[str]; review:str; approval:str; result:str; trace:list[str]
 
-def planner(s): return {'plan':f"Plan for {s['request']}",'trace':s.get('trace',[])+['planner']}
+def planner(s):
+    # A new request on a reused thread must not inherit the previous
+    # run's approval/result (01R.8 N10): reset them at planning time so
+    # state readers never see stale 'approved'/'executed' for work that
+    # has not been approved yet.
+    return {'plan':f"Plan for {s['request']}",'approval':'','result':'',
+            'trace':s.get('trace',[])+['planner']}
 def structurer(s): return {'tasks':['implement health check','run tests'],'trace':s['trace']+['structurer']}
 def reviewer(s): return {'review':'ready-for-owner','trace':s['trace']+['reviewer']}
 def approval(s):
@@ -39,14 +45,39 @@ def test_rejection_does_not_execute(tmp_path):
     app.invoke({'request':'x'},cfg); out=app.invoke(Command(resume='rejected'),cfg)
     assert out['result']=='rejected-or-cancelled'; conn.close()
 
-def test_company_state_boundary():
-    # Control Plane owns task status independently; graph approval alone does not mutate it.
+def test_company_state_boundary(tmp_path):
+    # Control Plane owns task status independently; graph approval alone
+    # does not mutate it. Drives the REAL graph (the previous form only
+    # asserted on a local dict and could not fail -- 01R.8 N10).
     company={'task_status':'awaiting_owner','side_effects':0}
-    graph_result={'approval':'approved'}
-    assert company['task_status']=='awaiting_owner' and company['side_effects']==0
-    # Only an explicit Control Plane transition may change company state.
-    if graph_result['approval']=='approved': company['task_status']='approved'
-    assert company['task_status']=='approved'
+    app,conn=build(str(tmp_path/'boundary.sqlite'))
+    cfg={'configurable':{'thread_id':'boundary-1'}}
+    out=app.invoke({'request':'x'},cfg)
+    assert '__interrupt__' in out
+    assert company=={'task_status':'awaiting_owner','side_effects':0}
+    resumed=app.invoke(Command(resume='approved'),cfg)
+    assert resumed['result']=='executed-after-approval'
+    # Even after graph approval, company state changes only via an
+    # explicit Control Plane transition.
+    assert company['task_status']=='awaiting_owner'
+    if resumed['approval']=='approved': company['task_status']='approved'
+    assert company['task_status']=='approved'; conn.close()
+
+def test_thread_reuse_does_not_carry_stale_approval(tmp_path):
+    app,conn=build(str(tmp_path/'reuse.sqlite'))
+    cfg={'configurable':{'thread_id':'reuse-1'}}
+    app.invoke({'request':'first'},cfg)
+    done=app.invoke(Command(resume='approved'),cfg)
+    assert done['approval']=='approved' and done['result']=='executed-after-approval'
+    # Re-invoking the same thread with a NEW request: approval/result
+    # from the first run must not leak into the second.
+    out=app.invoke({'request':'second'},cfg)
+    assert '__interrupt__' in out
+    state=app.get_state(cfg)
+    assert state.values['approval']=='' and state.values['result']==''
+    rejected=app.invoke(Command(resume='rejected'),cfg)
+    assert rejected['result']=='rejected-or-cancelled'
+    conn.close()
 
 def test_failed_node_surfaces_error(tmp_path):
     class S(TypedDict,total=False): x:int

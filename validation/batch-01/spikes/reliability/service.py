@@ -26,8 +26,14 @@ class SchemaError(LedgerError):
 EXPECTED_ALEMBIC_HEAD = '0006_scope_ttl_resolution'
 
 def _is_int(v): return isinstance(v, int) and not isinstance(v, bool)
+# Amounts are stored in SQLite INTEGER (int64); anything beyond that used
+# to leak a raw OverflowError from the driver (01R.8 N5).
+MAX_CENTS = 2**63 - 1
+def _valid_cents(v, what='amount'):
+    if not _is_int(v) or abs(v) > MAX_CENTS:
+        raise LedgerError(f'{what} must be an integer within +/-{MAX_CENTS} cents')
 def _valid_budget(b):
-    if not _is_int(b) or b <= 0: raise LedgerError('budget must be a positive integer (cents)')
+    if not _is_int(b) or b <= 0 or b > MAX_CENTS: raise LedgerError('budget must be a positive integer (cents) within int64 range')
 def _valid_rid(rid):
     if not isinstance(rid,str) or not rid: raise LedgerError('reservation_id must be a non-empty string')
 def _valid_key(key, required=False):
@@ -36,6 +42,11 @@ def _valid_key(key, required=False):
         return
     if not isinstance(key,str) or not key or len(key)>256:
         raise LedgerError('idempotency_key must be a non-empty bounded string')
+    if key.startswith('expire:'):
+        # Reserved for the TTL sweeper (01R.8 N2): a user key in this
+        # namespace could pre-claim a hold's expiry key and block its
+        # release forever.
+        raise LedgerError("idempotency_key prefix 'expire:' is reserved")
 def _valid_now(now):
     if isinstance(now,bool) or not isinstance(now,(int,float)) or not math.isfinite(now):
         raise ValueError('now must be finite')
@@ -71,6 +82,14 @@ class Store:
         # timeout lets concurrent writers queue instead of erroring on SQLite locks.
         connect_args = {'timeout': 30} if url.startswith('sqlite') else {}
         self.engine = create_engine(url, connect_args=connect_args)
+        # SQLite FK enforcement is per-connection and off by default
+        # (01R.8 N4): without this, attempts.job_id -> jobs.id is
+        # decorative and orphan attempts insert silently.
+        from sqlalchemy import event as _event
+        @_event.listens_for(self.engine, 'connect')
+        def _fk_on(dbapi_conn, _record):
+            cur = dbapi_conn.cursor()
+            cur.execute('PRAGMA foreign_keys=ON'); cur.close()
         self._verify_or_bootstrap_schema(bootstrap_schema)
         self.S = sessionmaker(bind=self.engine, expire_on_commit=False)
         self._reserve_lock = threading.Lock()
@@ -107,6 +126,36 @@ class Store:
                 missing = sorted(cols - have)
                 if missing:
                     problems.append(f'table {table} missing columns {missing}')
+        # Constraints are part of the shape (01R.8 N4): a DB with the
+        # right columns but no check/unique constraints or FK was
+        # previously accepted, and duplicate idempotency keys / negative
+        # reserved rows could then be inserted. Unique NAMES differ
+        # between create_all and migrated DBs, so compare column sets.
+        def _checks(table):
+            return {c['name'] for c in insp.get_check_constraints(table)} \
+                if table in existing else set()
+        def _uniques(table):
+            return {tuple(u['column_names'])
+                    for u in insp.get_unique_constraints(table)} \
+                if table in existing else set()
+        for table, required in (
+                ('ledger_entries', {'ck_ledger_amount_by_kind'}),
+                ('budget_config', {'ck_budget_positive', 'ck_budget_status',
+                                   'ck_budget_currency'})):
+            missing = sorted(required - _checks(table))
+            if missing:
+                problems.append(f'table {table} missing check constraints {missing}')
+        for table, required in (
+                ('ledger_entries', {('idempotency_key',), ('legacy_entry_id',)}),
+                ('tool_results', {('job_id', 'tool_key')})):
+            missing = sorted(required - _uniques(table))
+            if missing:
+                problems.append(f'table {table} missing unique constraints {missing}')
+        if 'attempts' in existing:
+            fks = {(tuple(f['constrained_columns']), f['referred_table'])
+                   for f in insp.get_foreign_keys('attempts')}
+            if (('job_id',), 'jobs') not in fks:
+                problems.append('table attempts missing foreign key job_id -> jobs')
         if 'alembic_version' in existing:
             with self.engine.connect() as conn:
                 versions = [r[0] for r in conn.execute(
@@ -143,7 +192,8 @@ class Store:
             r = s.execute(update(Job).where(
                 Job.id == jid, Job.fencing_token == old_token,
                 (Job.status == 'queued') |
-                ((Job.status == 'running') & (Job.lease_expires <= now))).values(
+                ((Job.status == 'running') &
+                 ((Job.lease_expires <= now) | (Job.lease_expires.is_(None))))).values(
                 status='running', fencing_token=token, lease_owner=worker,
                 lease_expires=now + lease_s))
             if r.rowcount != 1:
@@ -178,6 +228,8 @@ class Store:
 
     def renew(self, jid, aid, token, lease_s=30, now=None):
         _valid_lease(lease_s)
+        if now is not None: _valid_now(now)
+        if not _is_int(token): raise StaleWorker('fencing token must be an integer')
         now = time.time() if now is None else now
         with self.S() as s:
             job, att = self._check(s, jid, aid, token, now)  # expired -> rejected
@@ -186,6 +238,12 @@ class Store:
             s.commit()
 
     def register_result(self, jid, aid, token, result, artifact_ref=None, now=None):
+        if now is not None: _valid_now(now)
+        if not _is_int(token): raise StaleWorker('fencing token must be an integer')
+        if not isinstance(result,str) or len(result)>1_000_000:
+            raise LedgerError('result must be a bounded string')
+        if artifact_ref is not None and (not isinstance(artifact_ref,str) or len(artifact_ref)>4096):
+            raise LedgerError('artifact_ref must be a bounded string')
         now = time.time() if now is None else now
         with self.S() as s:
             job, att = self._check(s, jid, aid, token, now)  # expired -> rejected
@@ -217,7 +275,7 @@ class Store:
             raise LedgerError('request_hash is required to detect conflicting reuse')
         if not all(isinstance(x,str) for x in (jid,tool_key,status,output,request_hash)) or not jid or not tool_key:
             raise LedgerError('tool result fields must be non-empty strings')
-        if len(output) > 1_000_000 or len(tool_key) > 512:
+        if len(output) > 1_000_000 or len(tool_key) > 512 or len(jid) > 512 or len(request_hash) > 512:
             raise LedgerError('tool result exceeds size limit')
         if not aid or not _is_int(token):
             raise StaleWorker('attempt identity and fencing token are required')
@@ -311,11 +369,16 @@ class Store:
         return self._ledger_txn(fn)
 
     def recover_expired(self, now=None):
+        if now is not None: _valid_now(now)
         now = time.time() if now is None else now
         recovered = []
         with self.S() as s:
+            # A running job with NO lease expiry (legacy/crashed state)
+            # is recoverable too (01R.8 N6): previously it could neither
+            # be claimed nor recovered and was stuck forever.
             rows = s.execute(select(Job.id, Job.fencing_token, Job.lease_expires).where(
-                    Job.status == 'running', Job.lease_expires <= now)).all()
+                    Job.status == 'running',
+                    (Job.lease_expires <= now) | (Job.lease_expires.is_(None)))).all()
             for jid, token, expires in rows:
                 # CAS on the exact observed lease: a concurrent renew/reclaim
                 # must not be overwritten by recovery.
@@ -343,11 +406,11 @@ class Store:
     def ledger_add(self, kind, amount, jid=None, aid=None, note='', scope='global'):
         if kind not in self._INFO_KINDS:
             raise LedgerError(f'kind {kind!r} must go through the reservation lifecycle API')
-        if not _is_int(amount) or amount < 0:
-            raise LedgerError('informational amount must be a non-negative integer (cents)')
+        if not _is_int(amount) or amount < 0 or amount > MAX_CENTS:
+            raise LedgerError('informational amount must be a non-negative integer (cents) within int64 range')
         if kind == 'unavailable' and amount != 0:
             raise LedgerError('unavailable cost has no amount; use estimated with a dated price')
-        if not isinstance(scope,str) or not scope: raise LedgerError('scope required')
+        if not isinstance(scope,str) or not scope or len(scope)>128: raise LedgerError('scope required (bounded string)')
         with self.S() as s:
             s.add(LedgerEntry(kind=kind, amount_cents=amount, job_id=jid,
                               attempt_id=aid, note=note, scope=scope)); s.commit()
@@ -370,7 +433,7 @@ class Store:
         _valid_budget(amount_cents)
         if not isinstance(currency,str) or len(currency)!=3 or not currency.isalpha() or currency!=currency.upper():
             raise LedgerError('currency must be ISO-4217 alpha-3 uppercase')
-        if not isinstance(scope,str) or not scope: raise LedgerError('scope required')
+        if not isinstance(scope,str) or not scope or len(scope)>128: raise LedgerError('scope required (bounded string)')
         def fn(conn):
             row = conn.execute(text('SELECT amount_cents FROM budget_config WHERE scope=:s'),{'s':scope}).first()
             if row is not None:
@@ -505,8 +568,17 @@ class Store:
             held = t.get('reserved', 0) - t.get('released_reservation', 0)
             if held <= 0 or 'actual' in t: continue
             key = f'expire:{rid}'
-            if conn.execute(text('SELECT COUNT(*) FROM ledger_entries WHERE idempotency_key=:i'),
-                            {'i':key}).scalar(): continue
+            existing = conn.execute(text(
+                'SELECT kind, reservation_id FROM ledger_entries WHERE idempotency_key=:i'),
+                {'i':key}).first()
+            if existing is not None:
+                if tuple(existing) == ('released_reservation', rid):
+                    continue  # this hold was already expiry-released
+                # Key pre-claimed by a different operation (pre-N2 rows):
+                # expiry must not be blocked forever (N2). The held>0
+                # recheck inside this serialized transaction is the
+                # double-release guard; use a unique key for the release.
+                key = f'expire:{rid}:{uuid.uuid4().hex}'
             scope = conn.execute(text(
                 "SELECT scope FROM ledger_entries WHERE reservation_id=:r AND kind='reserved' "
                 'ORDER BY id LIMIT 1'), {'r':rid}).scalar() or 'global'
@@ -531,9 +603,9 @@ class Store:
         the hold's life (M6) -- expired holds are swept opportunistically
         here and via expire_reservations(), freeing headroom exactly once."""
         _valid_key(idempotency_key)
-        if not _is_int(amount) or amount <= 0:
-            raise LedgerError('reservation amount must be a positive integer (cents)')
-        if not isinstance(scope,str) or not scope: raise LedgerError('scope required')
+        if not _is_int(amount) or amount <= 0 or amount > MAX_CENTS:
+            raise LedgerError('reservation amount must be a positive integer (cents) within int64 range')
+        if not isinstance(scope,str) or not scope or len(scope)>128: raise LedgerError('scope required (bounded string)')
         if ttl_s is not None: _valid_lease(ttl_s, MAX_RESERVATION_TTL_S)
         now = time.time() if now is None else now
         _valid_now(now)
@@ -541,10 +613,10 @@ class Store:
             self._expire_conn(conn, now)
             if idempotency_key:
                 row = conn.execute(text(
-                    'SELECT reservation_id, amount_cents, job_id FROM ledger_entries '
+                    'SELECT reservation_id, amount_cents, job_id, scope FROM ledger_entries '
                     'WHERE idempotency_key = :i'), {'i': idempotency_key}).first()
                 if row is not None:
-                    if row[1] != amount or row[2] != jid:
+                    if row[1] != amount or row[2] != jid or row[3] != scope:
                         raise IdempotencyConflict('idempotency key reused with different reservation')
                     t, held, _scope = self._reservation_state(conn, row[0])
                     if held <= 0:
@@ -629,8 +701,8 @@ class Store:
         Idempotent for the same actual amount; a different amount conflicts.
         Actual above the hold still respects the total budget invariant."""
         _valid_rid(rid)
-        if not _is_int(actual_cents) or actual_cents < 0:
-            raise LedgerError('actual must be a non-negative integer (cents)')
+        if not _is_int(actual_cents) or actual_cents < 0 or actual_cents > MAX_CENTS:
+            raise LedgerError('actual must be a non-negative integer (cents) within int64 range')
         def fn(conn):
             t, held, scope = self._reservation_state(conn, rid)
             if 'actual' in t:
@@ -691,8 +763,8 @@ class Store:
 
     def refund_reservation(self, rid, amount, idempotency_key=None):
         _valid_rid(rid); _valid_key(idempotency_key, required=True)
-        if not _is_int(amount) or amount <= 0:
-            raise LedgerError('refund must be a positive integer (cents)')
+        if not _is_int(amount) or amount <= 0 or amount > MAX_CENTS:
+            raise LedgerError('refund must be a positive integer (cents) within int64 range')
         def fn(conn):
             if idempotency_key and self._idem_replay(conn, idempotency_key, 'refunded', amount, rid):
                 return rid
@@ -708,8 +780,8 @@ class Store:
         """Signed correction to a settled actual, bounded so neither the
         reservation net nor total committed can go negative / over budget."""
         _valid_rid(rid); _valid_key(idempotency_key, required=True)
-        if not _is_int(delta_cents) or delta_cents == 0:
-            raise LedgerError('adjustment must be a non-zero integer (cents)')
+        if not _is_int(delta_cents) or delta_cents == 0 or abs(delta_cents) > MAX_CENTS:
+            raise LedgerError('adjustment must be a non-zero integer (cents) within int64 range')
         def fn(conn):
             if idempotency_key and self._idem_replay(conn, idempotency_key, 'adjustment', delta_cents, rid):
                 return rid
@@ -750,6 +822,10 @@ class ResourceManager:
     def __init__(self, max_concurrent=2, min_available_mb=512):
         if not _is_int(max_concurrent) or max_concurrent < 1:
             raise ValueError('max_concurrent must be a positive integer')
+        if (isinstance(min_available_mb,bool)
+                or not isinstance(min_available_mb,(int,float))
+                or not math.isfinite(min_available_mb) or min_available_mb < 0):
+            raise ValueError('min_available_mb must be finite and non-negative')
         self.max_concurrent = max_concurrent
         self.min_available_mb = min_available_mb
         self._leases = {}  # token -> {owner, expires}
@@ -809,6 +885,10 @@ class ResourceManager:
         return _cm()
 
     def _memory_ok(self, available_mb=None):
+        if available_mb is not None and (isinstance(available_mb,bool)
+                or not isinstance(available_mb,(int,float))
+                or not math.isfinite(available_mb) or available_mb < 0):
+            raise ValueError('available_mb must be finite and non-negative')
         avail = available_mb if available_mb is not None else psutil.virtual_memory().available // (1024 * 1024)
         return avail >= self.min_available_mb
 

@@ -15,8 +15,10 @@ and does not duplicate them.
 
 Downgrade loss (documented, L7): dropping budget_config discards trusted
 budget state (amount/status/currency). Quarantined rows are restored to
-ledger_entries with their original ids/amounts before the quarantine
-table is dropped, so downgrade is amount-lossless.
+ledger_entries before the quarantine table is dropped, so downgrade
+is amount-lossless; if SQLite reused a quarantined id for a new
+entry meanwhile, that row is restored under a fresh id with a note
+(01R.8 N3) instead of being silently dropped.
 """
 from alembic import op
 import sqlalchemy as sa
@@ -85,13 +87,33 @@ def upgrade():
         reason = _violation(row[1], row[2])
         if reason is None:
             continue
-        bind.execute(sa.text(
-            "INSERT OR IGNORE INTO ledger_quarantine "
-            "(id,kind,amount_cents,job_id,attempt_id,note,reservation_id,"
-            "idempotency_key,reason,quarantined_at) "
-            "VALUES (:id,:k,:a,:j,:t,:n,:r,:i,:reason,:now)"),
-            {"id": row[0], "k": row[1], "a": row[2], "j": row[3], "t": row[4],
-             "n": row[5], "r": row[6], "i": row[7], "reason": reason, "now": now})
+        existing = bind.execute(sa.text(
+            "SELECT kind, amount_cents, job_id, attempt_id, note, "
+            "reservation_id, idempotency_key FROM ledger_quarantine WHERE id=:id"),
+            {"id": row[0]}).first()
+        if existing is not None and tuple(existing) == tuple(row[1:]):
+            pass  # already quarantined verbatim (resumed upgrade)
+        elif existing is None:
+            bind.execute(sa.text(
+                "INSERT INTO ledger_quarantine "
+                "(id,kind,amount_cents,job_id,attempt_id,note,reservation_id,"
+                "idempotency_key,reason,quarantined_at) "
+                "VALUES (:id,:k,:a,:j,:t,:n,:r,:i,:reason,:now)"),
+                {"id": row[0], "k": row[1], "a": row[2], "j": row[3], "t": row[4],
+                 "n": row[5], "r": row[6], "i": row[7], "reason": reason, "now": now})
+        else:
+            # Quarantine id taken by DIFFERENT content (01R.8 N3): the old
+            # INSERT OR IGNORE + DELETE silently destroyed this row.
+            # Preserve it under a fresh quarantine id instead.
+            bind.execute(sa.text(
+                "INSERT INTO ledger_quarantine "
+                "(kind,amount_cents,job_id,attempt_id,note,reservation_id,"
+                "idempotency_key,reason,quarantined_at) "
+                "VALUES (:k,:a,:j,:t,:n,:r,:i,:reason,:now)"),
+                {"k": row[1], "a": row[2], "j": row[3], "t": row[4],
+                 "n": row[5], "r": row[6], "i": row[7],
+                 "reason": reason + f" (original id {row[0]} already quarantined with different content)",
+                 "now": now})
         bind.execute(sa.text("DELETE FROM ledger_entries WHERE id=:id"), {"id": row[0]})
     checks = {c["name"] for c in sa.inspect(bind).get_check_constraints("ledger_entries")}
     if "ck_ledger_amount_by_kind" not in checks:
@@ -105,10 +127,33 @@ def downgrade():
     with op.batch_alter_table("ledger_entries") as b:
         b.drop_constraint("ck_ledger_amount_by_kind", type_="check")
     if "ledger_quarantine" in sa.inspect(bind).get_table_names():
-        bind.execute(sa.text(
-            "INSERT OR IGNORE INTO ledger_entries "
-            "(id,kind,amount_cents,job_id,attempt_id,note,reservation_id,idempotency_key) "
-            "SELECT id,kind,amount_cents,job_id,attempt_id,note,reservation_id,"
-            "idempotency_key FROM ledger_quarantine"))
+        # Restore every quarantined row (01R.8 N3). SQLite may have
+        # REUSED a quarantined row's id for a new entry after deletion;
+        # INSERT OR IGNORE then dropped the quarantined amount when the
+        # table was dropped. Rows whose original id is taken are
+        # restored under a fresh id -- amount/kind/identity preserved,
+        # only the surrogate id changes, and the note records it.
+        qrows = bind.execute(sa.text(
+            "SELECT id,kind,amount_cents,job_id,attempt_id,note,"
+            "reservation_id,idempotency_key FROM ledger_quarantine ORDER BY id")).all()
+        for row in qrows:
+            taken = bind.execute(sa.text(
+                "SELECT COUNT(*) FROM ledger_entries WHERE id=:id"),
+                {"id": row[0]}).scalar()
+            if not taken:
+                bind.execute(sa.text(
+                    "INSERT INTO ledger_entries "
+                    "(id,kind,amount_cents,job_id,attempt_id,note,reservation_id,idempotency_key) "
+                    "VALUES (:id,:k,:a,:j,:t,:n,:r,:i)"),
+                    {"id": row[0], "k": row[1], "a": row[2], "j": row[3],
+                     "t": row[4], "n": row[5], "r": row[6], "i": row[7]})
+            else:
+                bind.execute(sa.text(
+                    "INSERT INTO ledger_entries "
+                    "(kind,amount_cents,job_id,attempt_id,note,reservation_id,idempotency_key) "
+                    "VALUES (:k,:a,:j,:t,:n,:r,:i)"),
+                    {"k": row[1], "a": row[2], "j": row[3], "t": row[4],
+                     "n": (row[5] or "") + f" [restored from quarantine; original id {row[0]} was reused]",
+                     "r": row[6], "i": row[7]})
         op.drop_table("ledger_quarantine")
     op.drop_table("budget_config")

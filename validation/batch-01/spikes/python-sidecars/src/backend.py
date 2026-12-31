@@ -21,12 +21,12 @@ class GuardMiddleware:
         raw_headers=[(k.decode("latin-1").lower(),v.decode("latin-1")) for k,v in scope.get("headers",[])]
         if len(raw_headers)>100 or any(len(k)+len(v)>8192 for k,v in raw_headers):
             await JSONResponse({"error":"headers_too_large"},status_code=431)(scope,receive,send); return
-        for critical in ("host","content-length","origin","transfer-encoding"):
+        for critical in ("host","content-length","origin","transfer-encoding","x-agentoria-session","content-type"):
             if sum(1 for k,_ in raw_headers if k==critical)>1:
                 await JSONResponse({"error":"duplicate_header"},status_code=400)(scope,receive,send); return
         headers=dict(raw_headers)
         port=scope.get("server",[None,None])[1]
-        if headers.get("host","") not in {f"127.0.0.1:{port}",f"localhost:{port}"}:
+        if headers.get("host","").lower() not in {f"127.0.0.1:{port}",f"localhost:{port}"}:
             await JSONResponse({"error":"invalid_host"},status_code=400)(scope,receive,send); return
         origin=headers.get("origin")
         if origin and origin not in {"tauri://localhost","http://tauri.localhost"}:
@@ -114,6 +114,12 @@ def main():
         SESSION_SECRET=os.environ.get("AGENTORIA_VALIDATION_SESSION","")
     if not isinstance(port,int) or isinstance(port,bool) or not 1<=port<=65535: raise SystemExit("explicit valid port required")
     if not isinstance(SESSION_SECRET,str) or len(SESSION_SECRET)<16: raise SystemExit("session secret must be a string of at least 16 characters")
+    # The secret must be sendable in an HTTP header value (01R.8 N8):
+    # a secret with control/non-latin-1 characters would start fine and
+    # then never authenticate. Refuse it cleanly at startup.
+    try: SESSION_SECRET.encode("latin-1")
+    except UnicodeEncodeError: raise SystemExit("session secret must be header-sendable (latin-1)") from None
+    if any(ord(c)<32 or ord(c)==127 for c in SESSION_SECRET): raise SystemExit("session secret must not contain control characters")
     print(json.dumps({"event":"starting","host":a.host,"port":port,"version":VERSION}),flush=True)
     uvicorn.run(app,host=a.host,port=port,log_level="warning",access_log=False)
 if __name__=="__main__": main()

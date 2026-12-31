@@ -60,13 +60,16 @@ SENSITIVE_DIRS = {".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
                   ".vault", "tokens", ".tokens", "keystore", ".keystore"}
 KEY_EXTENSIONS = {"pem", "key", "p12", "pfx", "ppk", "keystore", "jks",
                   "der", "asc", "gpg", "pgp", "kdbx", "keytab", "ovpn",
-                  "wallet", "seed", "mnemonic"}
+                  "wallet", "seed", "mnemonic", "p8", "jceks",
+                  # Terraform state/vars routinely embed plaintext secrets.
+                  "tfstate", "tfvars"}
 KNOWN_CREDENTIAL_FILES = {"kubeconfig", ".kubeconfig", "netrc", "_netrc",
                           ".netrc", "pgpass", ".pgpass", "auth.json",
                           "auth.yaml", "auth.yml", "wallet.dat",
                           "application_default_credentials.json",
                           ".git-credentials", "credentials.json",
-                          "service-account.json", "service_account.json"}
+                          "service-account.json", "service_account.json",
+                          "shadow", "gshadow"}
 # Phrases matched against the name with all separators removed, so
 # auth_token / auth-token / authToken / auth.token all collapse alike.
 CREDENTIAL_PHRASES = ("secret", "credential", "password", "passwd",
@@ -99,21 +102,22 @@ def _component_is_sensitive_dir(comp: str) -> bool:
     compact = _compact(comp)
     return any(p in compact for p in ("secret", "credential"))
 
-def _name_is_excluded(name: str) -> bool:
-    name = _strip_backup_suffixes(_normalize_component(name))
+def _core_name_is_excluded(name: str, from_strip: bool = False) -> bool:
     if not name:
         return True
-    if name in KNOWN_CREDENTIAL_FILES or name.endswith(".kubeconfig"):
+    if name in KNOWN_CREDENTIAL_FILES or "kubeconfig" in _compact(name):
         return True
-    # Env-file class, any prefix/case: prod.env, config.env, env.local,
-    # .env, .env.production, .envrc, prod.envrc.
-    if name == "env" or name.endswith(".env") or name.startswith("env.") \
-            or name.startswith(".env") or name.endswith("envrc"):
+    # Env-file class, any prefix/case/position: prod.env, config.env,
+    # env.local, prod.env.local, .env, .env.production, .envrc, envrc.txt.
+    segments = name.split(".")
+    if "env" in segments or "envrc" in segments or name.endswith("envrc"):
         return True
     # Hidden by default-deny, small safe allowlist.
     if name.startswith(".") and name not in SAFE_DOTFILES:
         return True
     stem, dot, ext = name.rpartition(".")
+    if not dot:
+        ext = ""  # rpartition puts the whole name in ext when no dot
     if dot and ext in KEY_EXTENSIONS:
         return True
     # SSH identities: id_rsa, id_dsa, id_ecdsa, id_ed25519, id_*.pub ...
@@ -126,11 +130,35 @@ def _name_is_excluded(name: str) -> bool:
     compact = _compact(name)
     if any(p in compact for p in CREDENTIAL_PHRASES):
         return True
-    # Bare token-bearing names: token.json, tokens.yaml (but not
-    # tokenizer.py / tokens.md documentation-style names with code/text
-    # extensions are still excluded only for data extensions).
-    if base in ("token", "tokens") and ext in ("json", "yaml", "yml", "txt", "toml", "ini", ""):
+    # Bare token/key-bearing data names: token.json, deploy_key.json,
+    # signing-key.yaml, key.json, ssh_key (but not tokenizer.py,
+    # keyboard.py, monkey.json, or code files like token.py/key.py --
+    # when reached by stripping an extension, a bare stem with no data
+    # extension of its own does not count).
+    data_ext = ext in ("json", "yaml", "yml", "txt", "toml", "ini", "dat", "")
+    if data_ext and not (from_strip and not dot):
+        if base in ("token", "tokens", "key"):
+            return True
+        if base.endswith(("_key", "-key")) or _compact(base) in (
+                "authkey", "masterkey", "signingkey", "deploykey",
+                "sshkey", "accesskey"):
+            return True
+    return False
+
+def _name_is_excluded(name: str) -> bool:
+    name = _strip_backup_suffixes(_normalize_component(name))
+    if _core_name_is_excluded(name):
         return True
+    # Double extensions (01R.8 N1): prod.env.txt, cert.p12.txt,
+    # token.json.txt, wallet.dat.txt, envrc.txt, kubeconfig.yaml are
+    # the same sensitive file with a trailing extension appended, so
+    # examine the name with trailing extensions stripped, recursively.
+    stem, dot, _ext = name.rpartition(".")
+    if dot and stem:
+        stem = _strip_backup_suffixes(stem)
+        if _core_name_is_excluded(stem, from_strip=True):
+            return True
+        return _name_is_excluded(stem) if "." in stem else False
     return False
 
 def _is_excluded(rel: pathlib.Path) -> bool:
@@ -146,6 +174,11 @@ def _is_excluded(rel: pathlib.Path) -> bool:
             return True
         if c.startswith(".") and c not in SAFE_DOTFILES:
             return True  # hidden directory at any depth
+        # A directory component that is itself a sensitive file name
+        # (prod.env/config.txt, id_rsa/config.txt) is excluded too (N1),
+        # so write/read agree with what seeding would have withheld.
+        if _name_is_excluded(comp):
+            return True
     return _name_is_excluded(parts[-1])
 
 _PRIVATE_KEY_RE = _re.compile(
@@ -197,6 +230,12 @@ def _split(rel):
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_SEED_BYTES = 64 * 1024 * 1024
+# Resource bounds (01R.8 N9): file count/depth and promote snapshot size
+# are capped so seeding/diff/promote cannot scale unboundedly in memory,
+# fds or disk. Exceeding a cap is a typed refusal, never silent truncation.
+MAX_FILES = 10000
+MAX_DEPTH = 128
+MAX_PROMOTE_BYTES = 64 * 1024 * 1024
 
 def _safe_read_bytes(root, rel):
     parts = _split(rel); parent = _open_chain(root, parts[:-1])
@@ -293,33 +332,58 @@ def _safe_unlink(root, rel):
     finally: os.close(parent)
 
 def _walk_files(root, skip_excluded=False, excluded_out=None):
-    """Yield relative paths of regular files under root without following
-    symlinks; raise on any symlink or multi-link file encountered."""
-    out = []
-    def rec(fd, prefix):
-        for entry in sorted(os.scandir(fd), key=lambda e: e.name):
-            rel = f"{prefix}{entry.name}"
-            if skip_excluded and _is_excluded(pathlib.Path(rel)):
-                if excluded_out is not None: excluded_out.append(rel)
-                continue
-            st = entry.stat(follow_symlinks=False)
-            if _stat.S_ISLNK(st.st_mode):
-                raise IsolationError(f"symbolic link rejected: {rel}")
-            if _stat.S_ISDIR(st.st_mode):
-                sub = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                try: rec(sub, rel + "/")
-                finally: os.close(sub)
-            elif _stat.S_ISREG(st.st_mode):
-                if st.st_nlink > 1:
-                    raise IsolationError(f"multi-link file rejected: {rel}")
-                out.append(rel)
-            else:
-                raise IsolationError(f"non-regular file rejected: {rel}")
+    """Return relative paths of regular files under root without following
+    symlinks; raise on any symlink or multi-link file encountered.
+    Iterative (no recursion-depth crash on deep trees) with file-count
+    and depth caps (N9)."""
     _require_posix_fd()
-    fd = os.dup(root) if isinstance(root, int) else _open_root(root)
-    try: rec(fd, "")
-    finally: os.close(fd)
-    return out
+    out = []
+    root_fd = os.dup(root) if isinstance(root, int) else _open_root(root)
+    # Stack of (fd, prefix, depth); fds are owned by the stack and closed
+    # when their directory is exhausted.
+    stack = [(root_fd, "", 0)]
+    try:
+        while stack:
+            fd, prefix, depth = stack.pop()
+            subdirs = []
+            try:
+                entries = sorted(os.scandir(fd), key=lambda e: e.name)
+                for entry in entries:
+                    rel = f"{prefix}{entry.name}"
+                    if skip_excluded and _is_excluded(pathlib.Path(rel)):
+                        if excluded_out is not None: excluded_out.append(rel)
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if _stat.S_ISLNK(st.st_mode):
+                        raise IsolationError(f"symbolic link rejected: {rel}")
+                    if _stat.S_ISDIR(st.st_mode):
+                        if depth + 1 > MAX_DEPTH:
+                            raise IsolationError(f"directory depth exceeds limit: {rel}")
+                        sub = os.open(entry.name,
+                                      os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                      dir_fd=fd)
+                        subdirs.append((sub, rel + "/", depth + 1))
+                    elif _stat.S_ISREG(st.st_mode):
+                        if st.st_nlink > 1:
+                            raise IsolationError(f"multi-link file rejected: {rel}")
+                        out.append(rel)
+                        if len(out) > MAX_FILES:
+                            raise IsolationError("file count exceeds limit")
+                    else:
+                        raise IsolationError(f"non-regular file rejected: {rel}")
+                stack.extend(reversed(subdirs))
+            except BaseException:
+                for sub, _rel, _d in subdirs:
+                    try: os.close(sub)
+                    except OSError: pass
+                raise
+            finally:
+                os.close(fd)
+    finally:
+        for fd, _prefix, _depth in stack:
+            try: os.close(fd)
+            except OSError: pass
+    return sorted(out)
 
 @dataclass
 class Attempt:
@@ -366,26 +430,50 @@ class Runner:
         # RLock, not Lock: promote->diff_details and create/expire->
         # cancel_processes re-enter on the same thread (H2).
         self._lock = threading.RLock()
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.promotion_root.mkdir(parents=True, exist_ok=True)
-        # Pin trusted root directory descriptors (Batch 01R.3): every
-        # filesystem operation traverses from these fds, so an ancestor
-        # swapped after construction cannot redirect reads/writes.
-        # _verify_roots additionally rejects use if the path no longer
-        # resolves to the pinned inode.
+        self._closed = False
+        # Validate/pin the original BEFORE creating anything (N9): a
+        # missing original must not create root/promotion directories
+        # or leak the fds opened before the failure.
         self._root_fds = {}
-        for label, path in (('root',self.root),('original',self.original),
-                            ('promotion',self.promotion_root)):
-            self._root_fds[label] = _open_root(path)
+        try:
+            try:
+                self._root_fds['original'] = _open_root(self.original)
+            except OSError as e:
+                raise IsolationError(
+                    f"original workspace unavailable: {e.strerror}") from e
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.promotion_root.mkdir(parents=True, exist_ok=True)
+            # Pin trusted root directory descriptors (Batch 01R.3): every
+            # filesystem operation traverses from these fds, so an ancestor
+            # swapped after construction cannot redirect reads/writes.
+            # _verify_roots additionally rejects use if the path no longer
+            # resolves to the pinned inode.
+            for label, path in (('root',self.root),
+                                ('promotion',self.promotion_root)):
+                self._root_fds[label] = _open_root(path)
+        except BaseException:
+            for fd in self._root_fds.values():
+                try: os.close(fd)
+                except OSError: pass
+            self._root_fds.clear(); raise
         self._attempt_fds = {}
         self.attempts = {}; self.latest_token_by_run = {}; self.log = []
 
     def close(self):
         with self._lock:
+            self._closed = True
             for fd in list(self._attempt_fds.values()) + list(self._root_fds.values()):
                 try: os.close(fd)
                 except OSError: pass
             self._attempt_fds.clear(); self._root_fds.clear()
+
+    def _ensure_open(self):
+        if self._closed:
+            raise IsolationError("runner is closed")
+
+    def _own_attempt(self, a):
+        if self.attempts.get(getattr(a, "attempt_id", None)) is not a:
+            raise IsolationError("attempt does not belong to this runner")
 
     @staticmethod
     def _overlaps(a, b):
@@ -393,6 +481,11 @@ class Runner:
 
     def create_attempt(self, run_id):
         with self._lock:
+            self._ensure_open()
+            if (not isinstance(run_id, str) or not run_id.strip()
+                    or len(run_id) > 128 or "/" in run_id or "\\" in run_id
+                    or any(ord(c) < 32 for c in run_id)):
+                raise IsolationError("run_id must be a bounded name without path separators")
             self._verify_roots()
             aid = str(uuid.uuid4()); ws = self.root / aid
             os.mkdir(aid, 0o700, dir_fd=self._root_fds['root'])
@@ -428,6 +521,7 @@ class Runner:
             self.attempts[aid] = a; return a
 
     def _verify_roots(self):
+        self._ensure_open()
         for label, path in (('root',self.root),('original',self.original),
                             ('promotion',self.promotion_root)):
             pinned = os.fstat(self._root_fds[label])
@@ -446,6 +540,7 @@ class Runner:
 
     def expire(self, a):
         with self._lock:
+            self._own_attempt(a)
             a.active = False; a.lease_status = "expired"; self.cancel_processes(a)
             self._close_attempt_fd(a)
             self.log.append(f"expired:{a.attempt_id}")
@@ -472,11 +567,14 @@ class Runner:
             return reaped
 
     def _validate(self, a):
+        self._ensure_open(); self._own_attempt(a)
         if not a.active or a.fencing_token != self.latest_token_by_run.get(a.run_id):
             self.log.append(f"rejected-stale:{a.attempt_id}")
             raise IsolationError("stale attempt")
 
     def _path(self, a, rel):
+        if not isinstance(rel, (str, os.PathLike)):
+            raise IsolationError("path must be a string")
         rel_path = pathlib.Path(rel)
         if rel_path.is_absolute(): raise IsolationError("path escape")
         if _is_excluded(rel_path): raise IsolationError("excluded sensitive path")
@@ -487,21 +585,34 @@ class Runner:
     def write(self, a, rel, content):
         with self._lock:
             self._verify_roots(); self._validate(a)
+            if not isinstance(rel, (str, os.PathLike)):
+                raise IsolationError("path must be a string")
+            if not isinstance(content, str):
+                raise IsolationError("content must be text (str)")
             if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-            if _contains_private_key_material(content.encode()):
+            try: data = content.encode()
+            except UnicodeEncodeError as e:
+                raise IsolationError("content is not encodable as UTF-8") from e
+            if _contains_private_key_material(data):
                 raise IsolationError("refusing to write private-key material")
-            _safe_write_bytes(self._attempt_fds[a.attempt_id], rel, content.encode())
+            _safe_write_bytes(self._attempt_fds[a.attempt_id], rel, data)
             return a.workspace / rel
 
     def read(self, a, rel):
         with self._lock:
             self._verify_roots(); self._validate(a)
+            if not isinstance(rel, (str, os.PathLike)):
+                raise IsolationError("path must be a string")
             if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-            return _safe_read_bytes(self._attempt_fds[a.attempt_id], rel).decode()
+            try:
+                return _safe_read_bytes(self._attempt_fds[a.attempt_id], rel).decode()
+            except UnicodeDecodeError as e:
+                raise IsolationError(
+                    "file is not UTF-8 text; use artifact() for binary files") from e
 
     def diff_details(self, a):
         with self._lock:
-            self._validate(a)
+            self._verify_roots(); self._validate(a)
             ws_fd = self._attempt_fds[a.attempt_id]
             current = {rel: hashlib.sha256(_safe_read_bytes(ws_fd, rel)).hexdigest()
                        for rel in _walk_files(ws_fd)}
@@ -514,6 +625,8 @@ class Runner:
     def artifact(self, a, rel):
         with self._lock:
             self._verify_roots(); self._validate(a)
+            if not isinstance(rel, (str, os.PathLike)):
+                raise IsolationError("path must be a string")
             if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
             data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
             return {"attempt_id": a.attempt_id, "path": rel,
@@ -546,23 +659,30 @@ class Runner:
             another attempt's marker is refused unless allow_reuse=True
             is passed explicitly, so promotions cannot silently merge
             into/overwrite an earlier promotion. Re-promoting by the SAME
-            attempt (e.g. applying deletions) remains allowed."""
+            attempt (e.g. applying deletions, or completing a partial
+            promotion after a mid-write failure -- marker status
+            in-progress) remains allowed."""
             self._verify_roots(); self._validate(a); target = self._promotion_target(a, name)
             d = self.diff_details(a)
             # Snapshot first: content that changes between diff and promotion
             # must not be promoted unreviewed.
-            snapshot = {}
+            snapshot = {}; snapshot_bytes = 0
             for rel in d["changed"]:
                 if _is_excluded(pathlib.Path(rel)):
                     raise IsolationError(f"refusing to promote excluded file: {rel}")
                 data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
                 if _contains_private_key_material(data):
                     raise IsolationError(f"refusing to promote private-key material: {rel}")
+                snapshot_bytes += len(data)
+                if snapshot_bytes > MAX_PROMOTE_BYTES:
+                    raise IsolationError("promotion exceeds snapshot size limit")
                 snapshot[rel] = data
             if self.diff_details(a) != d:
                 raise IsolationError("workspace changed during promotion; retry")
             self._validate(a)  # still current: whole promote is one critical section (H2)
             rel_parts = pathlib.Path(name).parts if name else (f"{a.run_id}-{a.attempt_id[:8]}",)
+            if target.exists() and not target.is_dir():
+                raise IsolationError("promotion target exists and is not a directory")
             if target.exists() and any(target.iterdir()) and not allow_reuse:
                 marker = target / ".agentoria-promotion.json"
                 owner = None
@@ -580,13 +700,24 @@ class Runner:
             # an ancestor of the promotion path was substituted meanwhile.
             target_fd = _open_chain(self._root_fds['promotion'], rel_parts, create=True)
             try:
+                import json as _json
+                # Ownership marker FIRST, status in-progress (N9): if the
+                # write loop fails part-way (disk full, crash), the target
+                # is recognizably this attempt's partial promotion and a
+                # retry by the same attempt can complete it, instead of
+                # being refused as foreign content. Other attempts remain
+                # refused. The final marker flips status to complete.
+                _safe_write_bytes(target_fd, ".agentoria-promotion.json",
+                    _json.dumps({"attempt_id": a.attempt_id, "run_id": a.run_id,
+                                 "status": "in-progress",
+                                 "promoted_at": time.time()}).encode())
                 for rel, data in snapshot.items():
                     _safe_write_bytes(target_fd, rel, data)
                 for rel in d["deleted"]:
                     _safe_unlink(target_fd, rel)
-                import json as _json
                 _safe_write_bytes(target_fd, ".agentoria-promotion.json",
                     _json.dumps({"attempt_id": a.attempt_id, "run_id": a.run_id,
+                                 "status": "complete",
                                  "promoted_at": time.time()}).encode())
             finally: os.close(target_fd)
             changed = d["changed"] + d["deleted"]
@@ -600,19 +731,22 @@ class Runner:
         privileges: it is NOT capability-confined, fencing does not apply
         to it once running, and cancellation is best-effort process-group
         kill (a child that ignores signals or double-forks can still
-        write late). This models an untrusted writer for cancellation
+        write late; the killpg path also carries a pid-reuse race if the
+        leader exits between poll and kill). This models an untrusted writer for cancellation
         tests only; it is not an execution sandbox (see module docstring
         and os_isolation.py -- OS isolation remains BLOCKED)."""
         with self._lock:
             self._validate(a); target = self._path(a, rel)
             if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
                 raise IsolationError("invalid delay")
+            a.processes = [q for q in a.processes if q.poll() is None]
             code = f"import time,pathlib;time.sleep({float(delay)!r});pathlib.Path({str(target)!r}).write_text('late-write')"
             p = subprocess.Popen(["python3", "-c", code], start_new_session=True)
             a.processes.append(p); return p
 
     def cancel_processes(self, a):
         with self._lock:
+            self._own_attempt(a)
             for p in a.processes:
                 if p.poll() is None:
                     try: os.killpg(p.pid, 15)
@@ -623,3 +757,4 @@ class Runner:
                         except Exception: p.kill()
                         try: p.wait(timeout=3)
                         except Exception: pass
+            a.processes = [p for p in a.processes if p.poll() is None]

@@ -14,6 +14,8 @@ GROUPS = {
  'packaging': ['spikes/linux-packaging/test_linux_bundle.py'],
 }
 def main():
+    if len(sys.argv) > 2:
+        print(f'unknown arguments {sys.argv[2:]!r}; choose unit|integration|packaging|all'); return 2
     group = sys.argv[1] if len(sys.argv) > 1 else 'all'
     if group != 'all' and group not in GROUPS:
         print(f'unknown group {group!r}; choose unit|integration|packaging|all'); return 2

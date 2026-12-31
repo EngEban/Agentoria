@@ -22,15 +22,25 @@ branch_labels = None
 depends_on = None
 
 def upgrade():
+    # Resumable (01R.8 N3): a partially applied upgrade (columns added,
+    # version unstamped after a crash) must re-run cleanly instead of
+    # failing with a raw duplicate-column error.
+    bind = op.get_bind()
+    ledger_cols = {c["name"] for c in sa.inspect(bind).get_columns("ledger_entries")}
+    tool_cols = {c["name"] for c in sa.inspect(bind).get_columns("tool_results")}
     with op.batch_alter_table("ledger_entries") as b:
-        b.add_column(sa.Column("scope", sa.String(), nullable=False,
-                               server_default="global"))
-        b.add_column(sa.Column("expires_at", sa.Float(), nullable=True))
+        if "scope" not in ledger_cols:
+            b.add_column(sa.Column("scope", sa.String(), nullable=False,
+                                   server_default="global"))
+        if "expires_at" not in ledger_cols:
+            b.add_column(sa.Column("expires_at", sa.Float(), nullable=True))
     with op.batch_alter_table("tool_results") as b:
-        b.add_column(sa.Column("resolved_status", sa.String(), nullable=True))
-        b.add_column(sa.Column("resolved_output", sa.String(), nullable=True))
-        b.add_column(sa.Column("resolution_evidence", sa.String(), nullable=True))
-        b.add_column(sa.Column("resolved_at", sa.Float(), nullable=True))
+        for col in ("resolved_status", "resolved_output",
+                    "resolution_evidence"):
+            if col not in tool_cols:
+                b.add_column(sa.Column(col, sa.String(), nullable=True))
+        if "resolved_at" not in tool_cols:
+            b.add_column(sa.Column("resolved_at", sa.Float(), nullable=True))
 
 def downgrade():
     with op.batch_alter_table("tool_results") as b:

@@ -75,3 +75,42 @@ def test_stdio_config_parsing_clean_errors(monkeypatch,capsys):
   monkeypatch.setattr('sys.stdin',io.StringIO(raw+'\n'))
   with pytest.raises(SystemExit) as e: backend.main()
   assert secret not in str(e.value) and secret not in capsys.readouterr().out
+
+def test_n8_duplicate_auth_headers_and_host_case():
+ base=[(b'host',b'127.0.0.1:8765')]
+ for headers in [
+   base+[(b'x-agentoria-session',b'test-secret-not-real'),(b'x-agentoria-session',b'wrong')],
+   base+[(b'x-agentoria-session',b'wrong'),(b'x-agentoria-session',b'test-secret-not-real')],
+   base+[(b'x-agentoria-session',b'test-secret-not-real'),(b'content-type',b'text/plain'),(b'content-type',b'application/json')],
+ ]:
+  status,body=_raw_asgi(headers)
+  assert status==400 and body.get('error')=='duplicate_header',(headers,status,body)
+ # Hostnames are case-insensitive: uppercase LOCALHOST is the same host.
+ status,body=_raw_asgi([(b'host',b'LOCALHOST:8765'),(b'x-agentoria-session',b'test-secret-not-real')])
+ # Past the guard (422 is the {} task body, not invalid_host).
+ assert status==422 and body.get('error')!='invalid_host',(status,body)
+
+def test_n8_secret_must_be_header_sendable(monkeypatch):
+ import io,pytest
+ for secret in ['x'*15+'\U0001f600','x'*15+'\n']:
+  monkeypatch.setattr('sys.argv',['backend','--stdio-config'])
+  monkeypatch.setattr('sys.stdin',io.StringIO('{"sessionSecret":'+__import__('json').dumps(secret)+',"port":8765}\n'))
+  with pytest.raises(SystemExit): backend.main()
+
+def test_n10_runner_serve_bounded_and_unknown_command():
+ import subprocess,json as _json,pathlib
+ runner=pathlib.Path(__file__).parent.parent/'src'/'runner.py'
+ p=subprocess.Popen([__import__('sys').executable,str(runner),'serve'],
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+ assert _json.loads(p.stdout.readline())['event']=='ready'
+ p.stdin.write('bogus\n');p.stdin.flush()
+ assert _json.loads(p.stdout.readline())=={'event':'error','error':'unknown_command'}
+ p.stdin.write('x'*70000+'\n');p.stdin.flush()
+ assert _json.loads(p.stdout.readline())=={'event':'error','error':'line_too_large'}
+ p.wait(timeout=5)
+
+def test_n10_desktop_backend_status_honest():
+ import pathlib
+ main_rs=(pathlib.Path(__file__).parents[2]/'desktop-shell/src-tauri/src/main.rs').read_text()
+ assert 'managed-by-native-layer' not in main_rs
+ assert 'placeholder-until-sidecar-proof' in main_rs

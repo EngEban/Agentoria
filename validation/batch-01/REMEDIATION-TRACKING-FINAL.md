@@ -321,3 +321,167 @@ Original finding text below for traceability.
   multi-process fencing/capacity.
 - Commits/pushes: see Checkpoint B report (local/remote SHA per group,
   each verified via list_commits head + adjacent sync record).
+
+## Checkpoint C evidence (01R.8: fresh adversarial review, new findings N1–N10)
+Fresh review of the complete implementation (all spikes, code only for
+desktop-shell), not limited to H/M/L findings. Every finding below was
+reproduced by execution against local HEAD `9ca3d5a` before being
+recorded; unproven suspicions were dropped, not recorded.
+
+### N1 — Secret-name policy bypassed by double extensions and ordinary variants — FIXED (Checkpoint C)
+- Severity: Medium. `spikes/runner-isolation/isolation.py`
+  (`_name_is_excluded`, `_is_excluded`).
+- Reproduced: `_is_excluded` returned False for `prod.env.txt`,
+  `cert.p12.txt`, `key.pem.txt`, `token.json.txt`, `wallet.dat.txt`,
+  `signing.p12.bak.txt` (only the final extension was examined),
+  `prod.env.local` / `config.env.production` (env not at an edge),
+  `kubeconfig.yaml` / `kube-config.yaml`, `terraform.tfstate`,
+  `prod.tfvars`, `authkey.p8`, `deploy_key.json` / `signing-key.json` /
+  `key.json` / `ssh_key` / `access-key.json`, bare `shadow`, and
+  directory components that are themselves sensitive files
+  (`prod.env/config.txt`, `id_rsa/config.txt` via write/read paths).
+- Fix: examine the name with trailing extensions stripped recursively,
+  env as any dot-segment, kubeconfig variants, tfstate/tfvars/p8 key
+  extensions, key-bearing data names, known `shadow`, and apply the
+  file-name predicate to every directory component. Legitimate names
+  (`monkey.json`, `keyboard.json`, `tokenizer.json`, `environment.txt`,
+  `config.json`, `settings.py`) must still seed. Residual: secrets
+  inside generically named config (`database.yml`, `settings.py`) are
+  not name-detectable; documented, not claimed.
+
+### N2 — User idempotency keys can block reservation TTL expiry; reserve replay ignores scope — FIXED (Checkpoint C)
+- Severity: Medium. `spikes/reliability/service.py` (`_expire_conn`,
+  `_valid_key`, `reserve`).
+- Reproduced: settling/adjusting another reservation with
+  `idempotency_key='expire:<open-rid>'` (or reserving with that key)
+  makes the sweeper skip that hold forever (sweep `[]`, committed
+  unchanged) — internal expire keys and user keys share one namespace.
+  Replaying `reserve` with the same key but a different `scope`
+  silently returned the original reservation in the other scope.
+- Fix: reserve the `expire:` prefix (reject user keys), sweeper
+  proceeds with a unique key when its key was pre-claimed by a
+  different operation (held-recheck in the serialized transaction is
+  the double-release guard), replay checks scope.
+
+### N3 — Migration 0004 downgrade loses quarantined rows on id reuse; 0006 not resumable — FIXED (Checkpoint C)
+- Severity: Medium. `alembic/versions/0004_persistent_budget.py`,
+  `0006_scope_ttl_resolution.py` (same class in 0002/0003).
+- Reproduced: quarantined row id=2 (`reserved -777`) deleted from
+  ledger; a new entry reused id=2 (SQLite rowid reuse); downgrade
+  `INSERT OR IGNORE` then dropped the quarantine table — the -777 row
+  was permanently lost, contradicting "amount-lossless downgrade".
+  Upgrade 0004 likewise deletes a dirty row even if quarantine insert
+  was ignored due to a conflicting pre-existing id. A partially
+  applied 0006 (scope column added, version unstamped) fails re-run
+  with raw `duplicate column name: scope`.
+- Fix: restore/quarantine preserves amounts under a fresh id when the
+  original id is taken by different content; 0002/0003/0006 upgrades
+  check existing columns/constraints/indexes before adding.
+
+### N4 — Store schema verification accepts constraint-free shape; FKs not enforced — FIXED (Checkpoint C)
+- Severity: Medium. `service.py` (`_verify_or_bootstrap_schema`,
+  engine creation).
+- Reproduced: tables with exactly the model columns but no check/
+  unique constraints and a stamped head were accepted; a duplicate
+  idempotency key and a negative `reserved` row could then be
+  inserted (committed -400). `attempts.job_id` FK is decorative:
+  SQLite `foreign_keys` pragma never enabled, orphan attempt inserted.
+- Fix: verify required check constraints, unique column sets and the
+  attempts FK (names differ between create_all/migrated, column sets
+  do not); enable `PRAGMA foreign_keys=ON` on every connection.
+
+### N5 — Amounts beyond SQLite int64 leak raw OverflowError — FIXED (Checkpoint C)
+- Severity: Low. `service.py` budget/ledger amount validation.
+- Reproduced: `Store(budget_cents=10**30)` and
+  `ledger_add('estimated', 10**30)` raise raw `OverflowError`.
+- Fix: one documented cents bound (int64) enforced with LedgerError
+  on budget/reserve/settle/refund/adjust/ledger_add paths.
+
+### N6 — Clock/token validation gaps; NULL-lease running job stuck forever — FIXED (Checkpoint C)
+- Severity: Low. `service.py` (`renew`, `register_result`,
+  `recover_expired`, `claim`, `ResourceManager`).
+- Reproduced: `renew(now='x')` raw TypeError; `recover_expired(now=nan)`
+  silently recovers nothing; fencing token `True`/`1.0` accepted as
+  token 1 by renew; a `running` job with `lease_expires=NULL` can
+  neither be claimed nor recovered; `ResourceManager(min_available_mb=-5)`
+  disables the memory floor, `available_mb='lots'` raw TypeError.
+- Fix: `_valid_now` on every clock-taking API, int-only fencing
+  tokens, NULL-lease running jobs recoverable/claimable, validated
+  memory parameters.
+
+### N7 — Gateway deadline/contract gaps beyond M7 — FIXED (Checkpoint C)
+- Severity: Medium. `spikes/model-gateway/gateway.py`.
+- Reproduced: adapter sleeping 1.0s under `timeout_s=0.1` was accepted
+  (deadline only bounded fallback); `latency_s=999`, currency `usd`/
+  `12$`, `usage={}`, `usage={'inputTokens':10**30}`, 5MB text all
+  accepted; `classification=['public']` raw TypeError (unhashable),
+  `structured='false'` treated as structured request.
+- Fix: request validated before the adapter (types), elapsed-time
+  deadline check on success (a blocking adapter cannot be preempted —
+  that remains BLOCKED, but its late response is no longer accepted),
+  latency bounded by the request deadline, ISO currency shape, usage
+  keys/bounds, text/structured size caps, adapter registry validation.
+
+### N8 — Duplicate session/content-type headers ambiguous; Host case — FIXED (Checkpoint C)
+- Severity: Low. `spikes/python-sidecars/src/backend.py` GuardMiddleware.
+- Reproduced: duplicated `X-Agentoria-Session` (right-then-wrong)
+  authenticated — guard dict and FastAPI header parsing disagree on
+  which value wins; duplicated Content-Type likewise accepted;
+  `Host: LOCALHOST:<port>` rejected though hostnames are
+  case-insensitive. A session secret containing characters that cannot
+  be sent in a header (e.g. emoji) is accepted at startup and then
+  can never authenticate.
+- Fix: session/content-type join the duplicate-header guard, Host
+  compared case-insensitively, secret validated as header-sendable.
+
+### N9 — Runner lifecycle/promote-recovery/resource gaps — FIXED (Checkpoint C)
+- Severity: Low. `spikes/runner-isolation/isolation.py`.
+- Reproduced: promote failing mid-write leaves a non-empty markerless
+  target; retry by the SAME attempt is refused as foreign content
+  (no recovery path). Promote onto an existing file raises raw
+  NotADirectoryError. `write` with bytes / `read` of non-UTF8 raise
+  raw AttributeError/UnicodeDecodeError. Use after `close()` raises
+  raw KeyError. `Runner` with a missing original leaks an fd and
+  creates root/promotion dirs before failing. `expire` via a
+  DIFFERENT Runner expires another Runner's attempt. No file-count
+  bound: seeding/diff/promote scale unboundedly (2000-file seed
+  accepted; promote snapshots all changed content in memory).
+- Fix: ownership marker written first with in-progress/complete
+  status (same-attempt retry recovers, other attempts still refused),
+  typed errors, closed-state guard, init validates original before
+  creating/pinning anything and closes fds on failure, expire/cancel
+  ownership check, documented file-count/depth/snapshot caps with an
+  iterative walk. Residual: killpg pid-reuse race and pathname child
+  remain documented limits (OS isolation BLOCKED).
+
+### N10 — LangGraph stale approval across thread reuse; tautology test; desktop status claim; sidecar line bound — FIXED (Checkpoint C)
+- Severity: Low. `spikes/langgraph/test_langgraph_spike.py`,
+  `spikes/desktop-shell/src-tauri/src/main.rs`,
+  `spikes/python-sidecars/src/runner.py`, `scripts/run_all.py`.
+- Reproduced: re-invoking a completed thread with a new request
+  carries `approval='approved'` and `result='executed-after-approval'`
+  into the new run's state before any new approval.
+  `test_company_state_boundary` asserted on a local dict only and
+  could not fail. Desktop `app_info` claimed
+  `backend_status='managed-by-native-layer'` while no sidecar
+  management exists (`backend_status` command says placeholder).
+  Runner `serve` reads unbounded stdin lines and silently ignores
+  unknown commands. `run_all.py` silently ignores extra arguments.
+- Fix: planner resets approval/result for a new request, boundary
+  test drives the real graph, desktop status states the placeholder
+  honestly, bounded serve lines with explicit unknown-command error,
+  run_all rejects extra args.
+
+Blocked/out-of-scope confirmed again in this review (documented, not
+claimed): OS sandbox/untrusted-code execution, Windows/native Tauri,
+PostgreSQL ledger locking, live providers, exactly-once external
+execution, cross-process Runner/ResourceManager fencing, preempting a
+blocking in-process adapter, killpg pid-reuse race, plaintext secrets
+in generically named files.
+
+Checkpoint C gate evidence and push status are recorded in the
+Checkpoint C report (unit/integration/packaging counts, local SHAs).
+Push note: snapshot-push approval for the first Checkpoint C group
+timed out unanswered, so no Checkpoint C commit was pushed and the
+push was not retried; remote head remains the Checkpoint B head
+until the owner approves a push of the accumulated local commits.
