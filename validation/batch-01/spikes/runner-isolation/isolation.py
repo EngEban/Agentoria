@@ -18,7 +18,7 @@ source files are rejected during seeding/promotion because a hardlink can
 alias content outside the workspace under an innocuous name.
 """
 from dataclasses import dataclass, field
-import fnmatch, hashlib, os, pathlib, shutil, subprocess, time, uuid
+import fnmatch, hashlib, math, os, pathlib, shutil, stat as _stat, subprocess, threading, time, uuid
 
 class IsolationError(Exception):
     pass
@@ -68,36 +68,50 @@ def _split(rel):
         raise IsolationError("path escape")
     return parts
 
+MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_SEED_BYTES = 64 * 1024 * 1024
+
 def _safe_read_bytes(root, rel):
     parts = _split(rel); parent = _open_chain(root, parts[:-1])
     try:
         try:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         except OSError as e:
             raise IsolationError(f"unsafe file {parts[-1]!r}: {e.strerror}") from e
         try:
             st = os.fstat(fd)
             if not os.path.isfile(fd) or st.st_nlink > 1:
                 raise IsolationError("refusing non-regular or multi-link file")
-            chunks = []
+            if st.st_size > MAX_FILE_BYTES:
+                raise IsolationError("file exceeds size limit")
+            chunks = []; total = 0
             while True:
                 b = os.read(fd, 65536)
                 if not b: break
+                total += len(b)
+                if total > MAX_FILE_BYTES:
+                    raise IsolationError("file exceeds size limit")
                 chunks.append(b)
             return b"".join(chunks)
         finally: os.close(fd)
     finally: os.close(parent)
 
 def _safe_write_bytes(root, rel, data):
+    if len(data) > MAX_FILE_BYTES:
+        raise IsolationError("file exceeds size limit")
     parts = _split(rel); parent = _open_chain(root, parts[:-1], create=True)
     try:
         try:
-            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            # No O_TRUNC yet: truncating before the hardlink/regular checks
+            # would destroy an outside file aliased by a hardlink.
+            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
         except OSError as e:
             raise IsolationError(f"unsafe file {parts[-1]!r}: {e.strerror}") from e
         try:
-            if os.fstat(fd).st_nlink > 1:
-                raise IsolationError("refusing to write multi-link file")
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                raise IsolationError("refusing to write non-regular or multi-link file")
+            os.ftruncate(fd, 0)
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view):]
@@ -110,7 +124,7 @@ def _safe_unlink(root, rel):
     except FileNotFoundError: return False
     try:
         st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-        if os.path.isdir(os.path.join(root, rel)) and not os.path.islink(os.path.join(root, rel)):
+        if _stat.S_ISDIR(st.st_mode):
             raise IsolationError("refusing to unlink directory")
         os.unlink(parts[-1], dir_fd=parent)  # unlinks the link itself, never follows
         return True
@@ -118,15 +132,17 @@ def _safe_unlink(root, rel):
         return False
     finally: os.close(parent)
 
-def _walk_files(root):
+def _walk_files(root, skip_excluded=False, excluded_out=None):
     """Yield relative paths of regular files under root without following
     symlinks; raise on any symlink or multi-link file encountered."""
     out = []
     def rec(fd, prefix):
         for entry in sorted(os.scandir(fd), key=lambda e: e.name):
             rel = f"{prefix}{entry.name}"
+            if skip_excluded and _is_excluded(pathlib.Path(rel)):
+                if excluded_out is not None: excluded_out.append(rel)
+                continue
             st = entry.stat(follow_symlinks=False)
-            import stat as _stat
             if _stat.S_ISLNK(st.st_mode):
                 raise IsolationError(f"symbolic link rejected: {rel}")
             if _stat.S_ISDIR(st.st_mode):
@@ -162,6 +178,9 @@ class Runner:
                                if promotion_root else self.root.parent / "promotion")
         if self._overlaps(self.promotion_root, self.original):
             raise IsolationError("promotion root must not overlap the original project")
+        if self._overlaps(self.root, self.original) or self._overlaps(self.root, self.promotion_root):
+            raise IsolationError("attempt root must not overlap original/promotion roots")
+        self._lock = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
         self.promotion_root.mkdir(parents=True, exist_ok=True)
         self.attempts = {}; self.latest_token_by_run = {}; self.log = []
@@ -171,22 +190,31 @@ class Runner:
         return a == b or a in b.parents or b in a.parents
 
     def create_attempt(self, run_id):
-        token = self.latest_token_by_run.get(run_id, 0) + 1
-        self.latest_token_by_run[run_id] = token
-        for other in self.attempts.values():
-            if other.run_id == run_id and other.active:
-                other.active = False; other.lease_status = "superseded"
-                self.cancel_processes(other)
-        aid = str(uuid.uuid4()); ws = self.root / aid; ws.mkdir(parents=True)
-        baseline, excluded = {}, []
-        for rel in _walk_files(self.original):
-            if _is_excluded(pathlib.Path(rel)):
-                excluded.append(rel); continue
-            data = _safe_read_bytes(self.original, rel)
-            _safe_write_bytes(ws, rel, data)
-            baseline[rel] = hashlib.sha256(data).hexdigest()
-        a = Attempt(aid, run_id, ws, token, time.time(), baseline=baseline, excluded_files=excluded)
-        self.attempts[aid] = a; return a
+        with self._lock:
+            aid = str(uuid.uuid4()); ws = self.root / aid; ws.mkdir(parents=True)
+            baseline, excluded = {}, []
+            try:
+                total = 0
+                for rel in _walk_files(self.original, skip_excluded=True, excluded_out=excluded):
+                    data = _safe_read_bytes(self.original, rel)
+                    total += len(data)
+                    if total > MAX_SEED_BYTES:
+                        raise IsolationError("source workspace exceeds seed size limit")
+                    _safe_write_bytes(ws, rel, data)
+                    baseline[rel] = hashlib.sha256(data).hexdigest()
+            except BaseException:
+                shutil.rmtree(ws, ignore_errors=True)
+                raise
+            # Only after seeding succeeds does the new attempt supersede the
+            # old one; a failed seed must not invalidate a working attempt.
+            token = self.latest_token_by_run.get(run_id, 0) + 1
+            self.latest_token_by_run[run_id] = token
+            for other in self.attempts.values():
+                if other.run_id == run_id and other.active:
+                    other.active = False; other.lease_status = "superseded"
+                    self.cancel_processes(other)
+            a = Attempt(aid, run_id, ws, token, time.time(), baseline=baseline, excluded_files=excluded)
+            self.attempts[aid] = a; return a
 
     def expire(self, a):
         a.active = False; a.lease_status = "expired"; self.cancel_processes(a)
@@ -217,6 +245,7 @@ class Runner:
         return _safe_read_bytes(a.workspace, rel).decode()
 
     def diff_details(self, a):
+        self._validate(a)
         current = {rel: hashlib.sha256(_safe_read_bytes(a.workspace, rel)).hexdigest()
                    for rel in _walk_files(a.workspace)}
         return {"changed": sorted(r for r, h in current.items() if a.baseline.get(r) != h),
@@ -253,14 +282,21 @@ class Runner:
         """Promote changed/deleted files into promotion_root/<name> only.
         The caller cannot choose an arbitrary destination directory."""
         self._validate(a); target = self._promotion_target(a, name)
-        target.mkdir(parents=True, exist_ok=True)
         d = self.diff_details(a)
+        # Snapshot first: content that changes between diff and promotion
+        # must not be promoted unreviewed.
+        snapshot = {}
         for rel in d["changed"]:
             if _is_excluded(pathlib.Path(rel)):
                 raise IsolationError(f"refusing to promote excluded file: {rel}")
-            # fd-relative read+write: symlink swaps in source or destination
-            # are rejected at open time (O_NOFOLLOW), not followed.
-            _safe_write_bytes(target, rel, _safe_read_bytes(a.workspace, rel))
+            data = _safe_read_bytes(a.workspace, rel)
+            snapshot[rel] = data
+        if self.diff_details(a) != d:
+            raise IsolationError("workspace changed during promotion; retry")
+        rel_parts = pathlib.Path(name).parts if name else (f"{a.run_id}-{a.attempt_id[:8]}",)
+        fd = _open_chain(self.promotion_root, rel_parts, create=True); os.close(fd)
+        for rel, data in snapshot.items():
+            _safe_write_bytes(target, rel, data)
         for rel in d["deleted"]:
             _safe_unlink(target, rel)
         changed = d["changed"] + d["deleted"]
@@ -269,7 +305,9 @@ class Runner:
 
     def spawn_writer(self, a, rel, delay=0.2):
         self._validate(a); target = self._path(a, rel)
-        code = f"import time,pathlib;time.sleep({delay});pathlib.Path({str(target)!r}).write_text('late-write')"
+        if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
+            raise IsolationError("invalid delay")
+        code = f"import time,pathlib;time.sleep({float(delay)!r});pathlib.Path({str(target)!r}).write_text('late-write')"
         p = subprocess.Popen(["python3", "-c", code], start_new_session=True)
         a.processes.append(p); return p
 
@@ -282,3 +320,5 @@ class Runner:
                 except Exception:
                     try: os.killpg(p.pid, 9)
                     except Exception: p.kill()
+                    try: p.wait(timeout=3)
+                    except Exception: pass

@@ -9,3 +9,14 @@ build/
 .env
 *.pem
 *.key
+bundle-stage/
+*.tsbuildinfo
+.env.*
+!.env.example
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+credentials*.json
+*.db
+*.sqlite*

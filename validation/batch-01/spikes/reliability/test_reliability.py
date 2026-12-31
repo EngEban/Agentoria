@@ -106,3 +106,50 @@ def test_resource_lease_expiry_reclaim_and_ownership():
  assert rm.release(tok2)
  with rm.lease('w3',available_mb=4096):assert rm.active==1
  assert rm.active==0
+def test_ledger_adversarial_retries_and_types(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite")
+ with pytest.raises(LedgerError): st.reserve(True,100)
+ with pytest.raises(LedgerError): st.reserve(10,0)
+ with pytest.raises(LedgerError): st.reserve(10,100.5)
+ rid=st.reserve(100,100,idempotency_key='r1'); st.settle_reservation(rid,40,100)
+ st.refund_reservation(rid,10,idempotency_key='refund-1')
+ st.refund_reservation(rid,10,idempotency_key='refund-1')  # retry: no double refund
+ assert st.committed_cents()==30
+ st.adjust_reservation(rid,5,100,idempotency_key='adj-1')
+ st.adjust_reservation(rid,5,100,idempotency_key='adj-1')  # retry: no double adjust
+ assert st.committed_cents()==35
+ with pytest.raises(IdempotencyConflict): st.refund_reservation(rid,11,idempotency_key='refund-1')
+ with pytest.raises(IdempotencyConflict): st.reserve(100,100,idempotency_key='r1')  # settled, not an active hold
+ with pytest.raises(LedgerError): st.refund_reservation(rid,1000)
+def test_tool_result_identity_no_cross_job_collision(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); j1=st.create_job(); j2=st.create_job()
+ assert st.save_tool_result(j1,'a:b','ok','one')=='recorded'
+ assert st.save_tool_result(j2,'a','ok','two')=='recorded'
+ assert st.tool_result(j1,'a:b')==('ok','one'); assert st.tool_result(j2,'a')==('ok','two')
+ with pytest.raises(LedgerError): st.save_tool_result('no-such-job','k','ok','x')
+def test_migration_populated_old_db(tmp_path):
+ import sqlite3
+ rel=os.path.dirname(__file__); db=tmp_path/'old.db'
+ env=dict(os.environ,VALIDATION_DB_URL=f'sqlite:///{db}')
+ def alembic(*a):
+  return subprocess.run([sys.executable,'-m','alembic','-c',rel+'/alembic.ini',*a],
+                        cwd=rel,env=env,capture_output=True,text=True,timeout=60)
+ assert alembic('upgrade','0001_initial').returncode==0
+ c=sqlite3.connect(db)
+ c.executemany("insert into tool_results values (?,?,?,?)",
+               [('k1','job1','ok','a'),('k2','job1','ok','b')])
+ c.execute("insert into ledger_entries(kind,amount_cents) values('reserved',100)"); c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ assert c.execute("select tool_key from tool_results order by id").fetchall()==[('k1',),('k2',)]
+ assert c.execute("select count(*) from ledger_entries").fetchone()[0]==1
+ r=alembic('downgrade','0001_initial'); assert r.returncode==0, r.stderr
+ assert c.execute("select count(*) from tool_results").fetchone()[0]==2
+def test_resource_lease_validation():
+ with pytest.raises(ValueError): ResourceManager(max_concurrent=0)
+ rm=ResourceManager(max_concurrent=1)
+ with pytest.raises(ValueError): rm.acquire('w',ttl_s=-1)
+ tok=rm.acquire('w1',ttl_s=60,now=1000,available_mb=99999); assert tok
+ assert rm.acquire('w2',ttl_s=60,now=1000,available_mb=99999) is None
+ assert not rm.heartbeat(tok,ttl_s=60,now=1001,owner='someone-else')
+ assert rm.heartbeat(tok,ttl_s=60,now=1001,owner='w1')

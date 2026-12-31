@@ -1,11 +1,11 @@
-import argparse, json, os, secrets, sys, time
+import argparse, asyncio, json, os, re, secrets, sys, time
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 VERSION="0.1.0"; START=time.time(); SESSION_SECRET=""
-app=FastAPI(title="Agentoria Validation Backend",version=VERSION)
+app=FastAPI(title="Agentoria Validation Backend",version=VERSION,docs_url=None,redoc_url=None,openapi_url=None)
 
 MAX_BODY_BYTES=16384
 
@@ -18,7 +18,13 @@ class GuardMiddleware:
     async def __call__(self,scope,receive,send):
         if scope["type"]!="http":
             await self.app(scope,receive,send); return
-        headers={k.decode("latin-1").lower():v.decode("latin-1") for k,v in scope.get("headers",[])}
+        raw_headers=[(k.decode("latin-1").lower(),v.decode("latin-1")) for k,v in scope.get("headers",[])]
+        if len(raw_headers)>100 or any(len(k)+len(v)>8192 for k,v in raw_headers):
+            await JSONResponse({"error":"headers_too_large"},status_code=431)(scope,receive,send); return
+        for critical in ("host","content-length","origin","transfer-encoding"):
+            if sum(1 for k,_ in raw_headers if k==critical)>1:
+                await JSONResponse({"error":"duplicate_header"},status_code=400)(scope,receive,send); return
+        headers=dict(raw_headers)
         port=scope.get("server",[None,None])[1]
         if headers.get("host","") not in {f"127.0.0.1:{port}",f"localhost:{port}"}:
             await JSONResponse({"error":"invalid_host"},status_code=400)(scope,receive,send); return
@@ -26,17 +32,21 @@ class GuardMiddleware:
         if origin and origin not in {"tauri://localhost","http://tauri.localhost"}:
             await JSONResponse({"error":"invalid_origin"},status_code=403)(scope,receive,send); return
         raw_length=headers.get("content-length")
+        if raw_length is not None and "transfer-encoding" in headers:
+            await JSONResponse({"error":"ambiguous_framing"},status_code=400)(scope,receive,send); return
         if raw_length is not None:
-            try: length=int(raw_length)
-            except ValueError:
+            if not re.fullmatch(r"0|[1-9][0-9]*",raw_length):
                 await JSONResponse({"error":"invalid_content_length"},status_code=400)(scope,receive,send); return
-            if length<0:
-                await JSONResponse({"error":"invalid_content_length"},status_code=400)(scope,receive,send); return
+            length=int(raw_length)
             if length>MAX_BODY_BYTES:
                 await JSONResponse({"error":"request_too_large"},status_code=413)(scope,receive,send); return
         body=b""; more=True
+        deadline=asyncio.get_running_loop().time()+10
         while more:
-            message=await receive()
+            try:
+                message=await asyncio.wait_for(receive(),timeout=max(0,deadline-asyncio.get_running_loop().time()))
+            except asyncio.TimeoutError:
+                await JSONResponse({"error":"body_timeout"},status_code=408)(scope,receive,send); return
             if message["type"]=="http.disconnect":
                 return
             if message["type"]!="http.request":
@@ -69,7 +79,9 @@ def version(): return {"version":VERSION}
 @app.get("/api/status")
 def status(x_agentoria_session:str|None=Header(default=None)):
     require_session(x_agentoria_session); return {"status":"protected-ok"}
-class TaskIn(BaseModel): title:str
+class TaskIn(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    title:str=Field(min_length=1,max_length=500)
 @app.post("/api/tasks")
 def create_task(body:TaskIn,x_agentoria_session:str|None=Header(default=None)):
     require_session(x_agentoria_session)
@@ -85,7 +97,8 @@ def main():
         cfg=json.loads(sys.stdin.readline()); SESSION_SECRET=cfg["sessionSecret"]; port=int(cfg.get("port",port))
     else:
         SESSION_SECRET=os.environ.get("AGENTORIA_VALIDATION_SESSION","")
-    if port<=0: raise SystemExit("explicit free port required")
+    if not isinstance(port,int) or isinstance(port,bool) or not 1<=port<=65535: raise SystemExit("explicit valid port required")
+    if len(SESSION_SECRET)<16: raise SystemExit("session secret must be at least 16 characters")
     print(json.dumps({"event":"starting","host":a.host,"port":port,"version":VERSION}),flush=True)
     uvicorn.run(app,host=a.host,port=port,log_level="warning",access_log=False)
 if __name__=="__main__": main()

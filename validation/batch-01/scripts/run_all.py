@@ -15,6 +15,8 @@ GROUPS = {
 }
 def main():
     group = sys.argv[1] if len(sys.argv) > 1 else 'all'
+    if group != 'all' and group not in GROUPS:
+        print(f'unknown group {group!r}; choose unit|integration|packaging|all'); return 2
     names = list(GROUPS) if group == 'all' else [group]
     for name in names:
         print(f'=== {name} ===', flush=True)

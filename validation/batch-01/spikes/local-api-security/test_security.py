@@ -4,16 +4,15 @@ client=httpx.Client(trust_env=False,timeout=5)
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 EXE=ROOT/'spikes/python-sidecars/dist/onefile/agentoria-backend'
 def _ensure_binary():
- # Build prerequisite from source if absent (no committed binaries).
- if not EXE.exists():
-  import sys;sys.path.insert(0,str(ROOT/'scripts'))
-  from build_linux_binaries import build;build()
+ # Always rebuild from current source: a stale binary must never produce PASS.
+ import sys;sys.path.insert(0,str(ROOT/'scripts'))
+ from build_linux_binaries import build;build()
 _ensure_binary()
 def free_port():
  s=socket.socket();s.bind(('127.0.0.1',0));p=s.getsockname()[1];s.close();return p
 def test_packaged_backend_security():
  port=free_port(); secret=secrets.token_urlsafe(32)
- env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp'))
+ env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp'),NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost')
  p=subprocess.Popen([str(EXE),'--stdio-config'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,start_new_session=True)
  try:
   p.stdin.write(json.dumps({'port':port,'sessionSecret':secret})+'\n');p.stdin.flush()
@@ -48,7 +47,7 @@ def test_packaged_backend_security():
    psutil.wait_procs(tree,timeout=5)
   except psutil.NoSuchProcess:pass
 def test_reject_non_loopback():
- r=subprocess.run([str(EXE),'--host','0.0.0.0','--port','8765'],capture_output=True,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp')),timeout=20)
+ r=subprocess.run([str(EXE),'--host','0.0.0.0','--port','8765'],capture_output=True,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp'),NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost'),timeout=20)
  assert r.returncode!=0 and 'only 127.0.0.1' in (r.stdout+r.stderr)
 def test_frontend_has_no_secret_or_shell():
  shell=ROOT/'spikes/desktop-shell'
@@ -58,6 +57,6 @@ def test_frontend_has_no_secret_or_shell():
 def test_occupied_port_fails():
  s=socket.socket();s.bind(('127.0.0.1',0));s.listen(1);port=s.getsockname()[1]
  try:
-  r=subprocess.run([str(EXE),'--port',str(port)],capture_output=True,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp')),timeout=20)
+  r=subprocess.run([str(EXE),'--port',str(port)],capture_output=True,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp'),NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost'),timeout=20)
   assert r.returncode!=0
  finally:s.close()

@@ -26,3 +26,14 @@ def test_malformed_content_length_rejected():
  scope={'type':'http','method':'POST','path':'/api/tasks','headers':[(b'host',b'127.0.0.1:8765'),(b'content-length',b'not-a-number')],'server':('127.0.0.1',8765),'query_string':b''}
  asyncio.run(backend.app(scope,receive,send))
  assert sent[0]['status']==400
+def test_duplicate_and_ambiguous_headers_rejected():
+ import httpx
+ transport=httpx.ASGITransport(app=backend.app)
+ async def run():
+  async with httpx.AsyncClient(transport=transport,base_url='http://127.0.0.1') as ac:
+   r=await ac.post('/api/tasks',content=b'{}',headers=[('Host','127.0.0.1'),('Content-Length','5_0'),('X-Agentoria-Session','test-secret-not-real')])
+   return r.status_code
+ import asyncio; assert asyncio.run(run()) in (400,422)
+def test_docs_not_exposed():
+ assert c.get('/docs').status_code==404
+ assert c.get('/openapi.json').status_code==404

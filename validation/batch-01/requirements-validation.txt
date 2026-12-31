@@ -1,10 +1,12 @@
 # Pinned validation dependencies (Python 3.12). Direct dependencies only;
-# transitive versions resolve from these pins.
+# NOTE: transitive versions are NOT yet hash-locked; reproducibility of
+# the full environment is Partially Proven until a hashed lockfile exists.
 alembic==1.20.1
 fastapi==0.170.8
 httpx==0.29.0
 langgraph==1.3.6
 langgraph-checkpoint-sqlite==3.2.0
+pydantic==2.14.4
 psutil==7.2.2
 pyinstaller==6.22.3
 pytest==9.2.0

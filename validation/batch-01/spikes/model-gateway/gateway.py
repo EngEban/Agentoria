@@ -2,7 +2,7 @@
 integration is implemented or claimed. Capability metadata describes only
 what the mock contract actually implements/tests."""
 from dataclasses import dataclass
-import json, time
+import dataclasses, json, math, time
 
 class ProviderError(Exception):
     def __init__(self, msg, retryable=False, rate_limited=False, kind='provider'):
@@ -33,10 +33,21 @@ class Adapter:
     price_per_1k_input: float | None = None   # dated official price, if known
     price_per_1k_output: float | None = None
     currency: str | None = None
+    price_date: str | None = None
+    price_source: str | None = None
+    reports_usage: bool = True
 
     def generate(self, req: Request) -> Response:
-        if req.timeout_s <= 0:
-            raise ProviderError('timeout_s must be positive', kind='invalid_request')
+        if (isinstance(req.timeout_s,bool) or not isinstance(req.timeout_s,(int,float))
+                or not math.isfinite(req.timeout_s) or req.timeout_s <= 0):
+            raise ProviderError('timeout_s must be positive and finite', kind='invalid_request')
+        if not isinstance(req.prompt,str) or len(req.prompt) > 1_000_000:
+            raise ProviderError('prompt invalid or too large', kind='invalid_request')
+        if self.context_tokens is not None and len(req.prompt) > self.context_tokens * 4:
+            raise ProviderError('prompt exceeds adapter context budget', kind='invalid_request')
+        if (isinstance(self.delay_s,bool) or not isinstance(self.delay_s,(int,float))
+                or not math.isfinite(self.delay_s) or self.delay_s < 0):
+            raise ProviderError('adapter delay misconfigured', kind='invalid_request')
         if req.classification not in self.allowed_classifications:
             raise ProviderError('classification not allowed for provider',
                                 kind='classification')
@@ -62,9 +73,9 @@ class Adapter:
                                 retryable=True, kind='timeout')
         if self.delay_s:
             time.sleep(self.delay_s)
-        text = json.dumps({'answer': 'ok', 'echo': req.prompt[:40]}) if req.structured else 'ok'
+        text = json.dumps({'answer': 'ok'}) if req.structured else 'ok'
         structured = json.loads(text) if req.structured else None
-        usage = {'inputTokens': 10, 'outputTokens': 5} if self.name != 'grok' else None
+        usage = {'inputTokens': 10, 'outputTokens': 5} if self.reports_usage else None
         cost = self._cost(usage)
         return Response(self.name, self.model, text, structured, usage,
                         round(time.time() - t, 4), cost)
@@ -72,7 +83,10 @@ class Adapter:
     def _cost(self, usage):
         # 'estimated' only when an actual amount can be computed from a known
         # price; otherwise the cost is explicitly unavailable, not estimated.
-        if usage and self.price_per_1k_input is not None and self.price_per_1k_output is not None:
+        prices_ok = all(isinstance(x,(int,float)) and not isinstance(x,bool)
+                        and math.isfinite(x) and x >= 0
+                        for x in (self.price_per_1k_input, self.price_per_1k_output))
+        if usage and prices_ok and self.currency and self.price_date and self.price_source:
             amount = (usage['inputTokens'] / 1000 * self.price_per_1k_input
                       + usage['outputTokens'] / 1000 * self.price_per_1k_output)
             return {'kind': 'estimated', 'amount': round(amount, 8),
@@ -82,18 +96,56 @@ class Adapter:
 
 class Gateway:
     def __init__(self, adapters):
+        names = [a.name for a in adapters]
+        if not names or len(names) != len(set(names)):
+            raise ValueError('duplicate or empty adapter registry')
+        if any(a.live for a in adapters):
+            raise ValueError('live adapters are not implemented in this mock gateway')
         self.adapters = {a.name: a for a in adapters}
 
+    @staticmethod
+    def _validate(adapter, resp):
+        if resp.provider != adapter.name or resp.model != adapter.model:
+            raise ProviderError('adapter response identity mismatch', kind='invalid_response')
+        if resp.structured is not None and not isinstance(resp.structured, dict):
+            raise ProviderError('structured response is not an object', kind='invalid_response')
+        if resp.usage is not None:
+            if not isinstance(resp.usage, dict) or any(
+                    not isinstance(v,int) or isinstance(v,bool) or v < 0
+                    for v in resp.usage.values()):
+                raise ProviderError('usage is malformed', kind='invalid_response')
+        if not isinstance(resp.cost, dict) or resp.cost.get('kind') not in ('estimated','unavailable'):
+            raise ProviderError('cost is malformed', kind='invalid_response')
+        return resp
+
+    def _adapter(self, name):
+        try: return self.adapters[name]
+        except KeyError:
+            raise ProviderError(f'unknown provider {name!r}', kind='unknown_provider') from None
+
     def generate(self, provider, req, fallback=None):
+        if fallback is not None and fallback == provider:
+            raise ProviderError('fallback must differ from provider', kind='invalid_request')
+        self._adapter(provider)
+        if fallback: self._adapter(fallback)
+        started = time.monotonic()
         try:
-            return self.adapters[provider].generate(req)
+            return self._validate(self._adapter(provider), self._adapter(provider).generate(req))
         except ProviderError as e:
             # Fallback only when policy allows: retryable or rate-limited.
             # Non-retryable, classification, and unsupported-capability
             # failures must surface, not silently fall back.
             if not fallback or not (e.retryable or e.rate_limited):
                 raise
-            return self.adapters[fallback].generate(req)
+            # The deadline is for the whole request, not per attempt: the
+            # fallback only gets the time that remains.
+            remaining = req.timeout_s - (time.monotonic() - started)
+            if remaining <= 0:
+                raise ProviderError('request deadline exhausted before fallback',
+                                    retryable=True, kind='timeout') from e
+            fb = self._adapter(fallback)
+            return self._validate(fb, fb.generate(
+                dataclasses.replace(req, timeout_s=remaining)))
 
 def default_gateway():
     # tool_calling=False everywhere: the mocks do not implement tool calls,
@@ -103,5 +155,5 @@ def default_gateway():
                 {'public', 'internal', 'sensitive'}),
         Adapter('gemini', 'gemini-model-placeholder', True, False, None,
                 {'public', 'internal'}),
-        Adapter('grok', 'grok-model-placeholder', True, False, None, {'public'}),
+        Adapter('grok', 'grok-model-placeholder', True, False, None, {'public'}, reports_usage=False),
     ])

@@ -5,7 +5,7 @@ per (job, tool key) and rejects stale/expired workers. It does NOT provide
 exactly-once external execution: a crash after an external side effect but
 before recording leaves the operation in 'unknown' state for reconciliation.
 """
-import hashlib, threading, time, uuid
+import hashlib, json, math, threading, time, uuid
 import psutil
 from sqlalchemy import create_engine, select, update, func, text
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +16,13 @@ class StaleWorker(Exception): pass
 class BudgetExceeded(Exception): pass
 class IdempotencyConflict(Exception): pass
 class LedgerError(Exception): pass
+
+def _is_int(v): return isinstance(v, int) and not isinstance(v, bool)
+def _valid_budget(b):
+    if not _is_int(b) or b <= 0: raise LedgerError('budget must be a positive integer (cents)')
+def _valid_lease(lease_s):
+    if isinstance(lease_s, bool) or not isinstance(lease_s,(int,float)) or not math.isfinite(lease_s) or lease_s <= 0:
+        raise ValueError('lease_s must be positive and finite')
 
 class Store:
     def __init__(self, url):
@@ -33,6 +40,8 @@ class Store:
         return jid
 
     def claim(self, jid, worker, lease_s=30, now=None):
+        _valid_lease(lease_s)
+        if not isinstance(worker,str) or not worker.strip(): raise ValueError('worker required')
         now = time.time() if now is None else now
         with self.S() as s:
             job = s.get(Job, jid)
@@ -78,6 +87,7 @@ class Store:
             s.rollback(); raise StaleWorker('lease lost concurrently')
 
     def renew(self, jid, aid, token, lease_s=30, now=None):
+        _valid_lease(lease_s)
         now = time.time() if now is None else now
         with self.S() as s:
             job, att = self._check(s, jid, aid, token, now)  # expired -> rejected
@@ -109,8 +119,15 @@ class Store:
         or raises IdempotencyConflict. Guarantee: at-most-once *recording*;
         external execution may still have happened more than once / be
         unknown after a crash -- never exactly-once."""
-        scoped_id = f'{jid}:{tool_key}'
-        payload_hash = hashlib.sha256(f'{request_hash}\0{status}\0{output}'.encode()).hexdigest()
+        if not all(isinstance(x,str) for x in (jid,tool_key,status,output,request_hash)) or not jid or not tool_key:
+            raise LedgerError('tool result fields must be non-empty strings')
+        if len(output) > 1_000_000 or len(tool_key) > 512:
+            raise LedgerError('tool result exceeds size limit')
+        with self.S() as s:
+            if s.get(Job, jid) is None: raise LedgerError('unknown job')
+        # Length-delimited identity: 'a:b'+'c' must not collide with 'a'+'b:c'.
+        scoped_id = hashlib.sha256(json.dumps([jid,tool_key]).encode()).hexdigest()
+        payload_hash = hashlib.sha256(json.dumps([request_hash,status,output]).encode()).hexdigest()
         with self.S() as s:
             s.add(ToolResult(id=scoped_id, job_id=jid, tool_key=tool_key,
                              payload_hash=payload_hash, status=status, output=output))
@@ -119,7 +136,8 @@ class Store:
             except IntegrityError:
                 s.rollback()
         with self.S() as s:
-            existing = s.get(ToolResult, scoped_id)
+            existing = s.get(ToolResult, scoped_id) or s.scalar(select(ToolResult).where(
+                ToolResult.job_id==jid, ToolResult.tool_key==tool_key))
             if existing is None:
                 raise IdempotencyConflict('concurrent record vanished; retry required')
             if existing.payload_hash != payload_hash:
@@ -129,21 +147,30 @@ class Store:
 
     def tool_result(self, jid, tool_key):
         with self.S() as s:
-            r = s.get(ToolResult, f'{jid}:{tool_key}')
+            scoped_id = hashlib.sha256(json.dumps([jid,tool_key]).encode()).hexdigest()
+            r = s.get(ToolResult, scoped_id) or s.scalar(select(ToolResult).where(
+                ToolResult.job_id==jid, ToolResult.tool_key==tool_key))
             return None if not r else (r.status, r.output)
 
     def recover_expired(self, now=None):
         now = time.time() if now is None else now
         recovered = []
         with self.S() as s:
-            for job in s.scalars(select(Job).where(
-                    Job.status == 'running', Job.lease_expires <= now)):
-                job.status = 'queued'; job.lease_owner = None; job.lease_expires = None
+            rows = s.execute(select(Job.id, Job.fencing_token, Job.lease_expires).where(
+                    Job.status == 'running', Job.lease_expires <= now)).all()
+            for jid, token, expires in rows:
+                # CAS on the exact observed lease: a concurrent renew/reclaim
+                # must not be overwritten by recovery.
+                r = s.execute(update(Job).where(
+                    Job.id == jid, Job.status == 'running',
+                    Job.fencing_token == token, Job.lease_expires == expires)
+                    .values(status='queued', lease_owner=None, lease_expires=None))
+                if r.rowcount != 1: continue
                 s.execute(update(Attempt).where(
-                    Attempt.job_id == job.id, Attempt.status == 'running')
-                    .values(status='expired'))
-                recovered.append(job.id)
-                s.add(Event(job_id=job.id, kind='recovered'))
+                    Attempt.job_id == jid, Attempt.status == 'running',
+                    Attempt.fencing_token == token).values(status='expired'))
+                recovered.append(jid)
+                s.add(Event(job_id=jid, kind='recovered'))
             s.commit()
         return recovered
 
@@ -158,7 +185,7 @@ class Store:
     def ledger_add(self, kind, amount, jid=None, aid=None, note=''):
         if kind not in self._INFO_KINDS:
             raise LedgerError(f'kind {kind!r} must go through the reservation lifecycle API')
-        if not isinstance(amount, int) or amount < 0:
+        if not _is_int(amount) or amount < 0:
             raise LedgerError('informational amount must be a non-negative integer (cents)')
         if kind == 'unavailable' and amount != 0:
             raise LedgerError('unavailable cost has no amount; use estimated with a dated price')
@@ -215,7 +242,8 @@ class Store:
         """Atomically hold `amount` against the budget; returns reservation_id.
         Replay with the same idempotency_key and parameters returns the same
         reservation without double-holding; different parameters conflict."""
-        if not isinstance(amount, int) or amount <= 0:
+        _valid_budget(budget_cents)
+        if not _is_int(amount) or amount <= 0:
             raise LedgerError('reservation amount must be a positive integer (cents)')
         def fn(conn):
             if idempotency_key:
@@ -225,6 +253,9 @@ class Store:
                 if row is not None:
                     if row[1] != amount or row[2] != jid:
                         raise IdempotencyConflict('idempotency key reused with different reservation')
+                    t, held = self._reservation_state(conn, row[0])
+                    if held <= 0:
+                        raise IdempotencyConflict('reservation already settled/released; replay is not an active hold')
                     return row[0]
             if self._committed(self._totals_conn(conn)) + amount > budget_cents:
                 raise BudgetExceeded('budget exhausted')
@@ -232,6 +263,16 @@ class Store:
             self._insert(conn, 'reserved', amount, jid, aid, rid, idempotency_key)
             return rid
         return self._ledger_txn(fn)
+
+    @staticmethod
+    def _idem_replay(conn, key, kind, amount, rid):
+        row = conn.execute(text(
+            'SELECT kind, amount_cents, reservation_id FROM ledger_entries '
+            'WHERE idempotency_key = :i'), {'i': key}).first()
+        if row is None: return False
+        if tuple(row) != (kind, amount, rid):
+            raise IdempotencyConflict('idempotency key reused with different operation')
+        return True
 
     def _reservation_state(self, conn, rid):
         t = self._totals_conn(conn, rid)
@@ -244,7 +285,8 @@ class Store:
         """Convert a hold into actual cost, releasing the remainder.
         Idempotent for the same actual amount; a different amount conflicts.
         Actual above the hold still respects the total budget invariant."""
-        if not isinstance(actual_cents, int) or actual_cents < 0:
+        _valid_budget(budget_cents)
+        if not _is_int(actual_cents) or actual_cents < 0:
             raise LedgerError('actual must be a non-negative integer (cents)')
         def fn(conn):
             t, held = self._reservation_state(conn, rid)
@@ -272,24 +314,29 @@ class Store:
             return rid
         return self._ledger_txn(fn)
 
-    def refund_reservation(self, rid, amount):
-        if not isinstance(amount, int) or amount <= 0:
+    def refund_reservation(self, rid, amount, idempotency_key=None):
+        if not _is_int(amount) or amount <= 0:
             raise LedgerError('refund must be a positive integer (cents)')
         def fn(conn):
+            if idempotency_key and self._idem_replay(conn, idempotency_key, 'refunded', amount, rid):
+                return rid
             t, held = self._reservation_state(conn, rid)
             refundable = t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
             if amount > refundable:
                 raise LedgerError('refund exceeds settled actual')
-            self._insert(conn, 'refunded', amount, rid=rid)
+            self._insert(conn, 'refunded', amount, rid=rid, idem=idempotency_key)
             return rid
         return self._ledger_txn(fn)
 
-    def adjust_reservation(self, rid, delta_cents, budget_cents):
+    def adjust_reservation(self, rid, delta_cents, budget_cents, idempotency_key=None):
         """Signed correction to a settled actual, bounded so neither the
         reservation net nor total committed can go negative / over budget."""
-        if not isinstance(delta_cents, int) or delta_cents == 0:
+        _valid_budget(budget_cents)
+        if not _is_int(delta_cents) or delta_cents == 0:
             raise LedgerError('adjustment must be a non-zero integer (cents)')
         def fn(conn):
+            if idempotency_key and self._idem_replay(conn, idempotency_key, 'adjustment', delta_cents, rid):
+                return rid
             t, held = self._reservation_state(conn, rid)
             if 'actual' not in t:
                 raise LedgerError('only settled reservations can be adjusted')
@@ -298,7 +345,7 @@ class Store:
                 raise LedgerError('adjustment would make reservation net negative')
             if self._committed(self._totals_conn(conn)) + delta_cents > budget_cents:
                 raise BudgetExceeded('adjustment would exceed budget')
-            self._insert(conn, 'adjustment', delta_cents, rid=rid)
+            self._insert(conn, 'adjustment', delta_cents, rid=rid, idem=idempotency_key)
             return rid
         return self._ledger_txn(fn)
 
@@ -313,6 +360,8 @@ class ResourceManager:
     This is admission accounting, NOT OS resource enforcement (cgroup/Job
     Object limits remain BLOCKED platform work)."""
     def __init__(self, max_concurrent=2, min_available_mb=512):
+        if not _is_int(max_concurrent) or max_concurrent < 1:
+            raise ValueError('max_concurrent must be a positive integer')
         self.max_concurrent = max_concurrent
         self.min_available_mb = min_available_mb
         self._leases = {}  # token -> {owner, expires}
@@ -328,6 +377,8 @@ class ResourceManager:
             self._reclaim(time.time()); return len(self._leases)
 
     def acquire(self, owner, ttl_s=60, now=None, available_mb=None):
+        _valid_lease(ttl_s)
+        if not isinstance(owner,str) or not owner.strip(): raise ValueError('owner required')
         now = time.time() if now is None else now
         with self._lock:
             self._reclaim(now)
@@ -339,12 +390,16 @@ class ResourceManager:
             self._leases[token] = {'owner': owner, 'expires': now + ttl_s}
             return token
 
-    def heartbeat(self, token, ttl_s=60, now=None):
+    def heartbeat(self, token, ttl_s=60, now=None, owner=None):
+        _valid_lease(ttl_s)
         now = time.time() if now is None else now
         with self._lock:
             lease = self._leases.get(token)
-            if lease is None or lease['expires'] <= now:
+            if lease is None: return False
+            if lease['expires'] <= now:
                 self._leases.pop(token, None); return False
+            if owner is not None and lease['owner'] != owner:
+                return False  # do not destroy another owner's lease
             lease['expires'] = now + ttl_s; return True
 
     def release(self, token):

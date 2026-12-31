@@ -98,3 +98,22 @@ def test_os_isolation_claim_is_blocked_not_pass():
  assert rep['os_level_isolation']=='BLOCKED'
  assert rep['safe_untrusted_code_execution']=='BLOCKED'
  assert rep['git_worktree_is_sandbox'] is False
+
+def test_hardlink_write_does_not_truncate_outside(env):
+ r,orig,tmp=env; a=r.create_attempt('run')
+ outside=tmp/'outside.txt'; outside.write_text('outside-data')
+ import os; os.link(outside,a.workspace/'link.txt')
+ with pytest.raises(IsolationError): r.write(a,'link.txt','x')
+ assert outside.read_text()=='outside-data'
+def test_stale_attempt_cannot_diff(env):
+ r,orig,tmp=env; a=r.create_attempt('run'); r.expire(a)
+ with pytest.raises(IsolationError): r.diff(a)
+def test_failed_seed_preserves_previous_attempt(env):
+ r,orig,tmp=env; a=r.create_attempt('run')
+ (orig/'bad').symlink_to('/etc/hostname')
+ with pytest.raises(IsolationError): r.create_attempt('run')
+ assert a.active and r.write(a,'ok.txt','still-works')
+def test_excluded_symlink_skipped_not_fatal(env):
+ r,orig,tmp=env; (orig/'.env').symlink_to('/etc/hostname')
+ a=r.create_attempt('run'); assert '.env' in a.excluded_files
+ assert not (a.workspace/'.env').exists()
