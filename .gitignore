@@ -20,3 +20,12 @@ id_ed25519*
 credentials*.json
 *.db
 *.sqlite*
+
+# Tauri/Rust build outputs and generated sidecar/icon artifacts.
+# Icons are generated deterministically by src-tauri/build.rs if missing;
+# sidecar binaries are built by CI (PyInstaller) into src-tauri/binaries.
+validation/batch-01/spikes/desktop-shell/src-tauri/target/
+validation/batch-01/spikes/desktop-shell/src-tauri/binaries/
+validation/batch-01/spikes/desktop-shell/src-tauri/icons/
+validation/batch-01/spikes/desktop-shell/src-tauri/gen/
+validation/batch-01/spikes/desktop-shell/src-tauri/permissions/

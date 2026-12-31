@@ -1,0 +1,9 @@
+# Pinned Rust toolchain for Agentoria (Checkpoint L).
+# Placed at the repository root so rustup discovers it for every cargo
+# invocation inside the repo (including `cargo --manifest-path ...` run
+# from the root and `cargo tauri build` run from the desktop-shell dir).
+# rustfmt/clippy are required by the validation workflow gates.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
