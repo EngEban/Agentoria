@@ -48,3 +48,10 @@ class LedgerEntry(Base):
     job_id: Mapped[str | None] = mapped_column(String, nullable=True)
     attempt_id: Mapped[str | None] = mapped_column(String, nullable=True)
     note: Mapped[str] = mapped_column(String, default='')
+    # Financial lifecycle identity: every reserved/released/actual/refunded/
+    # adjustment entry for one reservation shares reservation_id, so the
+    # hold->settle->refund lifecycle is auditable per reservation, not just
+    # as global kind totals. idempotency_key makes reservation creation
+    # safely replayable under concurrent duplicate requests.
+    reservation_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)

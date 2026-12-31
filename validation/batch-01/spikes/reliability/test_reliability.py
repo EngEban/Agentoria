@@ -1,6 +1,6 @@
 import os,sys,time,subprocess,pytest
 sys.path.insert(0,os.path.dirname(__file__))
-from service import Store,StaleWorker,BudgetExceeded,IdempotencyConflict,ResourceManager
+from service import Store,StaleWorker,BudgetExceeded,IdempotencyConflict,ResourceManager,LedgerError
 def test_claim_lease_fencing_stale_rejected(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();a=st.claim(jid,'w1',lease_s=10,now=1000);assert a;assert st.claim(jid,'w2',now=1001) is None
  st.renew(jid,a[0],a[1],lease_s=10,now=1005)
@@ -15,15 +15,16 @@ def test_crash_recovery_and_tool_persistence(tmp_path):
  b=st2.claim(jid,'w2',now=1011);st2.register_result(jid,b[0],b[1],'recovered',now=1012)
 def test_ledger_reconcile_budget(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
- st.ledger_add('estimated',100,jid);st.reserve(80,100,jid)
+ st.ledger_add('estimated',100,jid);rid=st.reserve(80,100,jid)
  with pytest.raises(BudgetExceeded):st.reserve(30,100,jid)
- st.ledger_add('actual',70,jid);st.ledger_add('released_reservation',80,jid);st.ledger_add('adjustment',-5,jid)
+ st.settle_reservation(rid,70,100);st.adjust_reservation(rid,-5,100)
  st.ledger_add('subscription',500);st.ledger_add('local_resource',12,jid)
  t=st.ledger_totals();assert t=={'estimated':100,'reserved':80,'actual':70,'released_reservation':80,'adjustment':-5,'subscription':500,'local_resource':12}
- assert t['actual']+t['adjustment']==65
+ assert st.committed_cents()==65
 def test_resource_manager_limits():
  rm=ResourceManager(max_concurrent=1,min_available_mb=512);snap=rm.snapshot();assert snap['ramTotal']>0 and snap['cpuCount']>=1
- assert rm.can_start(available_mb=1024);assert not rm.can_start(available_mb=128);rm.active=1;assert not rm.can_start(available_mb=4096)
+ assert rm.can_start(available_mb=1024);assert not rm.can_start(available_mb=128)
+ tok=rm.acquire('w1',available_mb=4096);assert tok and rm.active==1;assert not rm.can_start(available_mb=4096);assert rm.release(tok);assert rm.active==0
 def test_alembic_upgrade(tmp_path):
  env=dict(os.environ,VALIDATION_DB_URL=f"sqlite:///{tmp_path}/migrated.sqlite")
  r=subprocess.run([sys.executable,'-m','alembic','-c','alembic.ini','upgrade','head'],cwd=os.path.dirname(__file__),env=env,capture_output=True,text=True)
@@ -61,3 +62,47 @@ def test_tool_result_scoped_and_conflict(tmp_path):
  st.save_tool_result(j1,'tool-1','succeeded','one')  # idempotent replay
  with pytest.raises(IdempotencyConflict):
   st.save_tool_result(j1,'tool-1','failed','different')
+
+# --- Batch 01R.1 recovery tests ---
+def test_reservation_lifecycle_and_idempotent_replay(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
+ rid=st.reserve(60,100,jid,idempotency_key='k1')
+ assert st.reserve(60,100,jid,idempotency_key='k1')==rid  # replay, no double hold
+ assert st.committed_cents()==60
+ with pytest.raises(IdempotencyConflict):st.reserve(61,100,jid,idempotency_key='k1')
+ st.settle_reservation(rid,50,100);st.settle_reservation(rid,50,100)  # idempotent
+ with pytest.raises(IdempotencyConflict):st.settle_reservation(rid,51,100)
+ assert st.committed_cents()==50
+ st.refund_reservation(rid,20);assert st.committed_cents()==30
+ with pytest.raises(LedgerError):st.refund_reservation(rid,31)
+ rid2=st.reserve(70,100,jid);st.release_reservation(rid2);st.release_reservation(rid2)
+ assert st.committed_cents()==30
+ with pytest.raises(LedgerError):st.settle_reservation(rid2,10,100)
+ with pytest.raises(LedgerError):st.ledger_add('actual',10,jid)  # lifecycle kinds gated
+ with pytest.raises(LedgerError):st.ledger_add('unavailable',10,jid)
+ st.ledger_add('unavailable',0,jid)
+def test_settle_above_hold_respects_budget(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
+ rid=st.reserve(90,100,jid)
+ with pytest.raises(BudgetExceeded):st.settle_reservation(rid,101,100)
+ st.settle_reservation(rid,100,100);assert st.committed_cents()==100
+def test_concurrent_tool_result_recording(tmp_path):
+ import threading
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();out=[]
+ def w():out.append(st.save_tool_result(jid,'t','succeeded','o',request_hash='r1'))
+ ts=[threading.Thread(target=w) for _ in range(8)];[t.start() for t in ts];[t.join() for t in ts]
+ assert sorted(out)==['recorded']+['replayed']*7
+ with pytest.raises(IdempotencyConflict):
+  st.save_tool_result(jid,'t','succeeded','o',request_hash='DIFFERENT-REQUEST')
+def test_resource_lease_expiry_reclaim_and_ownership():
+ rm=ResourceManager(max_concurrent=1,min_available_mb=1)
+ tok=rm.acquire('w1',ttl_s=5,now=1000,available_mb=4096);assert tok
+ assert rm.acquire('w2',now=1001,available_mb=4096) is None
+ assert rm.heartbeat(tok,ttl_s=5,now=1004)
+ assert rm.acquire('w2',now=1008,available_mb=4096) is None  # heartbeat extended
+ tok2=rm.acquire('w2',now=1010,available_mb=4096);assert tok2  # expired lease reclaimed
+ assert not rm.heartbeat(tok,now=1011)  # stale owner cannot revive
+ assert rm.acquire('w3',now=1011,available_mb=4096) is None  # capacity held by w2
+ assert rm.release(tok2)
+ with rm.lease('w3',available_mb=4096):assert rm.active==1
+ assert rm.active==0

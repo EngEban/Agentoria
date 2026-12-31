@@ -74,3 +74,27 @@ def test_deleted_files_in_diff_and_promotion(env):
  assert r.diff_details(a)=={'changed':[],'deleted':['README.md']}
  assert r.promote(a,'stage')==['README.md']
  assert not (target/'README.md').exists()
+
+# --- Batch 01R.1 recovery: TOCTOU / symlink / hardlink ---
+def test_write_through_final_symlink_rejected(env):
+ r,orig,tmp=env;a=r.create_attempt('run')
+ outside=tmp/'outside.txt';outside.write_text('secret\n')
+ (a.workspace/'evil.txt').symlink_to(outside)
+ with pytest.raises(IsolationError):r.write(a,'evil.txt','pwned\n')
+ assert outside.read_text()=='secret\n'
+def test_hardlinked_source_rejected(env):
+ r,orig,tmp=env;outside=tmp/'outside.txt';outside.write_text('secret\n')
+ os.link(outside,orig/'alias.txt')
+ with pytest.raises(IsolationError):r.create_attempt('run')
+def test_promotion_destination_symlink_component_rejected(env):
+ r,orig,tmp=env;a=r.create_attempt('run');r.write(a,'sub/feature.txt','new\n')
+ stage=r.promotion_root/'stage';stage.mkdir(parents=True)
+ (stage/'sub').symlink_to(orig,target_is_directory=True)
+ with pytest.raises(IsolationError):r.promote(a,'stage')
+ assert not (orig/'feature.txt').exists()
+def test_os_isolation_claim_is_blocked_not_pass():
+ from os_isolation import capability_report
+ rep=capability_report()
+ assert rep['os_level_isolation']=='BLOCKED'
+ assert rep['safe_untrusted_code_execution']=='BLOCKED'
+ assert rep['git_worktree_is_sandbox'] is False

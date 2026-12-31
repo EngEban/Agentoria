@@ -5,6 +5,17 @@ sandbox: a process running with the user's privileges can still read/write
 outside its workspace unless a real OS isolation mechanism (separate user,
 container, Windows Job Object + ACLs, etc.) is added. Git worktrees are
 likewise not a sandbox.
+
+TOCTOU posture (Batch 01R.1 recovery): on POSIX, file access is performed
+relative to directory file descriptors opened component-by-component with
+O_NOFOLLOW, so a path component swapped for a symlink after validation is
+rejected at open time rather than followed. This closes the check-then-use
+race for the operations implemented here on POSIX. It does NOT constrain a
+child process that receives a pathname, and it is NOT proven on Windows
+(no dir_fd/O_NOFOLLOW equivalent is used there) -- Windows filesystem
+isolation remains BLOCKED pending native proof. Multi-link (hardlinked)
+source files are rejected during seeding/promotion because a hardlink can
+alias content outside the workspace under an innocuous name.
 """
 from dataclasses import dataclass, field
 import fnmatch, hashlib, os, pathlib, shutil, subprocess, time, uuid
@@ -22,6 +33,116 @@ def _is_excluded(rel: pathlib.Path) -> bool:
     if any(p.lower() in EXCLUDED_COMPONENTS for p in rel.parts):
         return True
     return any(fnmatch.fnmatch(rel.name.lower(), pat) for pat in EXCLUDED_NAME_PATTERNS)
+
+# --- dir_fd based, symlink-safe filesystem primitives (POSIX) ---
+def _require_posix_fd():
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        raise IsolationError("dir_fd/O_NOFOLLOW unavailable: filesystem isolation BLOCKED on this platform")
+
+def _open_root(root):
+    _require_posix_fd()
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+def _open_chain(root, parts, create=False):
+    """Open root/parts as a directory fd, never following symlinks."""
+    fd = _open_root(root)
+    try:
+        for part in parts:
+            if part in ("", ".", ".."):
+                raise IsolationError("path escape")
+            if create:
+                try: os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError: pass
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                raise IsolationError(f"unsafe path component {part!r}: {e.strerror}") from e
+            os.close(fd); fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd); raise
+
+def _split(rel):
+    parts = pathlib.Path(rel).parts
+    if not parts or pathlib.Path(rel).is_absolute() or ".." in parts:
+        raise IsolationError("path escape")
+    return parts
+
+def _safe_read_bytes(root, rel):
+    parts = _split(rel); parent = _open_chain(root, parts[:-1])
+    try:
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        except OSError as e:
+            raise IsolationError(f"unsafe file {parts[-1]!r}: {e.strerror}") from e
+        try:
+            st = os.fstat(fd)
+            if not os.path.isfile(fd) or st.st_nlink > 1:
+                raise IsolationError("refusing non-regular or multi-link file")
+            chunks = []
+            while True:
+                b = os.read(fd, 65536)
+                if not b: break
+                chunks.append(b)
+            return b"".join(chunks)
+        finally: os.close(fd)
+    finally: os.close(parent)
+
+def _safe_write_bytes(root, rel, data):
+    parts = _split(rel); parent = _open_chain(root, parts[:-1], create=True)
+    try:
+        try:
+            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        except OSError as e:
+            raise IsolationError(f"unsafe file {parts[-1]!r}: {e.strerror}") from e
+        try:
+            if os.fstat(fd).st_nlink > 1:
+                raise IsolationError("refusing to write multi-link file")
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+        finally: os.close(fd)
+    finally: os.close(parent)
+
+def _safe_unlink(root, rel):
+    parts = _split(rel)
+    try: parent = _open_chain(root, parts[:-1])
+    except FileNotFoundError: return False
+    try:
+        st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        if os.path.isdir(os.path.join(root, rel)) and not os.path.islink(os.path.join(root, rel)):
+            raise IsolationError("refusing to unlink directory")
+        os.unlink(parts[-1], dir_fd=parent)  # unlinks the link itself, never follows
+        return True
+    except FileNotFoundError:
+        return False
+    finally: os.close(parent)
+
+def _walk_files(root):
+    """Yield relative paths of regular files under root without following
+    symlinks; raise on any symlink or multi-link file encountered."""
+    out = []
+    def rec(fd, prefix):
+        for entry in sorted(os.scandir(fd), key=lambda e: e.name):
+            rel = f"{prefix}{entry.name}"
+            st = entry.stat(follow_symlinks=False)
+            import stat as _stat
+            if _stat.S_ISLNK(st.st_mode):
+                raise IsolationError(f"symbolic link rejected: {rel}")
+            if _stat.S_ISDIR(st.st_mode):
+                sub = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try: rec(sub, rel + "/")
+                finally: os.close(sub)
+            elif _stat.S_ISREG(st.st_mode):
+                if st.st_nlink > 1:
+                    raise IsolationError(f"multi-link file rejected: {rel}")
+                out.append(rel)
+            else:
+                raise IsolationError(f"non-regular file rejected: {rel}")
+    fd = _open_root(root)
+    try: rec(fd, "")
+    finally: os.close(fd)
+    return out
 
 @dataclass
 class Attempt:
@@ -58,17 +179,12 @@ class Runner:
                 self.cancel_processes(other)
         aid = str(uuid.uuid4()); ws = self.root / aid; ws.mkdir(parents=True)
         baseline, excluded = {}, []
-        for p in sorted(self.original.rglob("*")):
-            rel = p.relative_to(self.original)
-            if p.is_symlink():
-                raise IsolationError(f"symbolic link in source workspace rejected: {rel}")
-            if _is_excluded(rel):
-                if p.is_file(): excluded.append(str(rel))
-                continue
-            if p.is_file():
-                dest = ws / rel; dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, dest)
-                baseline[str(rel)] = hashlib.sha256(dest.read_bytes()).hexdigest()
+        for rel in _walk_files(self.original):
+            if _is_excluded(pathlib.Path(rel)):
+                excluded.append(rel); continue
+            data = _safe_read_bytes(self.original, rel)
+            _safe_write_bytes(ws, rel, data)
+            baseline[rel] = hashlib.sha256(data).hexdigest()
         a = Attempt(aid, run_id, ws, token, time.time(), baseline=baseline, excluded_files=excluded)
         self.attempts[aid] = a; return a
 
@@ -90,23 +206,19 @@ class Runner:
         return p
 
     def write(self, a, rel, content):
-        self._validate(a); p = self._path(a, rel)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if a.workspace.resolve() not in p.resolve().parents:
-            raise IsolationError("path escape")
-        p.write_text(content); return p
+        self._validate(a)
+        if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
+        _safe_write_bytes(a.workspace, rel, content.encode())
+        return a.workspace / rel
 
     def read(self, a, rel):
-        self._validate(a); return self._path(a, rel).read_text()
+        self._validate(a)
+        if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
+        return _safe_read_bytes(a.workspace, rel).decode()
 
     def diff_details(self, a):
-        current = {}
-        for p in sorted(a.workspace.rglob("*")):
-            if p.is_symlink():
-                raise IsolationError(f"symbolic link in attempt workspace: {p}")
-            if p.is_file():
-                rel = str(p.relative_to(a.workspace))
-                current[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        current = {rel: hashlib.sha256(_safe_read_bytes(a.workspace, rel)).hexdigest()
+                   for rel in _walk_files(a.workspace)}
         return {"changed": sorted(r for r, h in current.items() if a.baseline.get(r) != h),
                 "deleted": sorted(r for r in a.baseline if r not in current)}
 
@@ -114,7 +226,9 @@ class Runner:
         d = self.diff_details(a); return d["changed"] + d["deleted"]
 
     def artifact(self, a, rel):
-        self._validate(a); p = self._path(a, rel); data = p.read_bytes()
+        self._validate(a)
+        if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
+        data = _safe_read_bytes(a.workspace, rel)
         return {"attempt_id": a.attempt_id, "path": rel,
                 "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
 
@@ -144,17 +258,11 @@ class Runner:
         for rel in d["changed"]:
             if _is_excluded(pathlib.Path(rel)):
                 raise IsolationError(f"refusing to promote excluded file: {rel}")
-            src = a.workspace / rel
-            if src.is_symlink():
-                raise IsolationError(f"refusing to promote symbolic link: {rel}")
-            dest = target / rel; dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.is_symlink() or target.resolve() not in dest.resolve().parents:
-                raise IsolationError("promotion destination escape")
-            shutil.copy2(src, dest)
+            # fd-relative read+write: symlink swaps in source or destination
+            # are rejected at open time (O_NOFOLLOW), not followed.
+            _safe_write_bytes(target, rel, _safe_read_bytes(a.workspace, rel))
         for rel in d["deleted"]:
-            dest = target / rel
-            if dest.is_symlink(): dest.unlink()
-            elif dest.is_file() and target.resolve() in dest.resolve().parents: dest.unlink()
+            _safe_unlink(target, rel)
         changed = d["changed"] + d["deleted"]
         self.log.append(f"promoted:{a.attempt_id}:{changed}")
         return changed
