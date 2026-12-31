@@ -1,8 +1,16 @@
 import os,sys,time,pytest,pathlib
 sys.path.insert(0,os.path.dirname(__file__))
 from isolation import Runner,IsolationError
+# Filesystem isolation is implemented on POSIX dir_fd/O_NOFOLLOW only.
+# On Windows those primitives do not exist, so the capability is BLOCKED
+# there (not silently weakened): Runner operations fail closed, proven by
+# test_isolation_fails_closed_without_posix_fd below, and the POSIX-only
+# behavior tests skip explicitly instead of erroring.
+POSIX_FD=hasattr(os,'O_NOFOLLOW') and os.open in os.supports_dir_fd
+SKIP_REASON='BLOCKED on this platform: dir_fd/O_NOFOLLOW unavailable (Windows filesystem isolation not implemented; Runner fails closed)'
 @pytest.fixture
 def env(tmp_path):
+ if not POSIX_FD: pytest.skip(SKIP_REASON)
  orig=tmp_path/'original';orig.mkdir();(orig/'app.py').write_text('print("hi")\n');(orig/'README.md').write_text('desk\n')
  return Runner(tmp_path/'attempts',orig),orig,tmp_path
 def test_stale_cannot_write_artifact_or_promote(env):
@@ -475,6 +483,7 @@ def test_d2_session_cookie_and_datastore_files_not_seeded(env):
   assert (a.workspace/n).exists(),n
  with pytest.raises(IsolationError): r.write(a,'cookies.json','x')
 
+@pytest.mark.skipif(not POSIX_FD,reason=SKIP_REASON)
 def test_01r10_secret_classes_and_content(tmp_path):
     orig=tmp_path/'orig'; orig.mkdir()
     for n in ['wallet.json','oauth.json','npmrc','shadow.txt','totp.txt','key.age','backup.zip','dump.json']:
@@ -485,3 +494,12 @@ def test_01r10_secret_classes_and_content(tmp_path):
     for n in ['wallet.json','oauth.json','npmrc','shadow.txt','totp.txt','key.age','backup.zip','dump.json','notes.txt']:
         assert not (a.workspace/n).exists(), n
     assert (a.workspace/'main.py').exists()
+
+def test_isolation_fails_closed_without_posix_fd(tmp_path,monkeypatch):
+ # Runs on every platform: without dir_fd/O_NOFOLLOW the Runner must
+ # refuse (IsolationError), never fall back to pathname-based access.
+ import isolation
+ monkeypatch.delattr(os,'O_NOFOLLOW',raising=False)
+ orig=tmp_path/'orig';orig.mkdir();(orig/'app.py').write_text('print(1)\n')
+ with pytest.raises(IsolationError):
+  r=Runner(tmp_path/'attempts',orig);r.create_attempt('run')

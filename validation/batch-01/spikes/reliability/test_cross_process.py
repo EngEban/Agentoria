@@ -27,7 +27,9 @@ def _tool(db, jid, aid, token, barrier, q):
     except Exception as e: q.put(('err', type(e).__name__))
 
 def _run(target, args_list):
-    ctx = mp.get_context('fork')
+    # spawn, not fork: fork does not exist on Windows. Workers are
+    # module-level and args picklable, so these genuinely run everywhere.
+    ctx = mp.get_context('spawn')
     barrier = ctx.Barrier(len(args_list)); q = ctx.Queue()
     ps = [ctx.Process(target=target, args=(*a, barrier, q)) for a in args_list]
     [p.start() for p in ps]
