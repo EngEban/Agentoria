@@ -1,0 +1,11 @@
+date_utc=2026-12-31T18:44:43Z
+tested_local_HEAD=9f39712cd555eeb58a22a3d14d40eebb686c0636
+tested_source_note=Checkpoint D fixes committed; evidence/report commit follows and adds only evidence+closure report
+pre_checkpointD_remote_final_closure=e132f3be862b588200fb989936288e4f92bfb41d (local 259b821, verified list_commits)
+main_remote=15b467b67be4f2fc628d63e12a1d56d1b282a51f (verified list_commits)
+pr1_head_before_sync=b95fbbcbf63a59901d4c7d455e836635b855e59f (verified pull_request_read)
+Linux htch-runtime 7.0.0-58-generic #1 SMP PREEMPT_DYNAMIC Thu Dec 17 13:49:52 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+Python 3.12.3
+v24.22.1
+10.9.4
+venv=/tmp/agentoria-01r9-venv (fresh, outside repo, from requirements-validation.txt; see pip-install.log)
