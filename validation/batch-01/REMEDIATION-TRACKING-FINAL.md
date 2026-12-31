@@ -205,7 +205,7 @@ stated instead of inventing detail.
   and assert the `duplicate_header` response. Tests are the fix; both
   must fail against a backend with the respective guard removed.
 
-### M9 — Runner/ResourceManager fencing & capacity are per-process, undocumented limit — OPEN
+### M9 — Runner/ResourceManager fencing & capacity are per-process, undocumented limit — FIXED as documented boundary (Checkpoint B); multi-process remains BLOCKED
 - Components: `isolation.py` (`Runner` in-memory attempts/tokens),
   `service.py` (`ResourceManager` in-memory `_leases`).
 - Verified in code: both keep state in process memory only. Two Runner
@@ -220,7 +220,15 @@ stated instead of inventing detail.
   implement cross-process state. Tests: doc assertions at minimum;
   two-process test if implemented.
 
-## Low (grouped; each OPEN unless noted)
+## Low (grouped) — Checkpoint B dispositions
+- L1 FIXED: MAX_LEASE_S=3600 (job/ResourceManager), MAX_RESERVATION_TTL_S=7d; over-ceiling refused.
+- L2 FIXED: ledger_entries.scope (0006), reserve(scope=) enforced per scope, settle/adjust/refund/release derive the reservation's scope, legacy deficit offsets global only.
+- L3 FIXED: promotion ownership marker; foreign/other-attempt non-empty target refused unless allow_reuse=True.
+- L4 DOCUMENTED (not fixable in spike scope): spawn_writer pathname limit stated in its docstring; OS isolation BLOCKED.
+- L5 FIXED: expire/supersede close the attempt fd; reap_inactive() drops records, optional workspace removal; tokens never reset.
+- L6 FIXED: stdio-config parsing clean/secret-free, strict int port.
+- L7 FIXED: downgrade losses documented in 0003/0004/0005/0006 docstrings (0004 restores quarantined rows).
+Original finding text below for traceability.
 - L1 Lease bounds without ceiling: `_valid_lease` (reliability) and
   ResourceManager TTL accept any positive finite value (e.g. 10^9 s),
   effectively disabling expiry. Add documented maxima.
@@ -281,3 +289,35 @@ stated instead of inventing detail.
   Partially proven: name-policy coverage is class-based, not exhaustive
   over every possible secret filename. Unverified: Windows. Blocked:
   OS sandbox, exactly-once, multi-process fencing (M9).
+
+## Checkpoint B evidence (01R.7: M1–M9 + Lows)
+- Design decisions: budget lowering/configuring to exactly effective
+  committed is allowed (zero headroom); closing a budget stops new
+  reservations only -- pre-existing holds settle/adjust/refund/release
+  after close, overage recorded with note='overage:closed-budget',
+  never dropped. Unknown results resolve only with evidence, original
+  recording preserved, conflicting re-resolution refused. Reservation
+  TTL expiry is by sweeper (explicit + opportunistic in reserve);
+  settle-before-sweep linearizes, settle-after-sweep refused; release
+  is exactly-once via held-recheck + per-reservation idempotency key.
+  Migration 0004 quarantines dirty rows verbatim (amounts preserved,
+  excluded from committed, restored on downgrade). Old-form 0005 rows
+  are converted in-migration and guarded in service for already-migrated
+  DBs; a legitimate singleton named legacy:<own row id> is
+  indistinguishable from old-form output and handled fail-safe
+  (documented). Store verifies schema read-only; create_all only on a
+  completely empty DB (opt-out via bootstrap_schema=False). M9 is a
+  documented single-process boundary, NOT implemented cross-process:
+  multi-process fencing/capacity and OS sandbox remain BLOCKED.
+- Gates (executed): unit 109 passed (was 94 at Checkpoint A),
+  integration 4 passed (packaged backend rebuilt; occupied-port test
+  now reaches bind with valid config and asserts the bind error),
+  packaging 1 passed. Duplicate-header test mutation-checked: with the
+  guard removed it fails (422, not 400 duplicate_header).
+- Proven: M1–M8 fixes and L1/L2/L3/L5/L6/L7 within POSIX/SQLite spike
+  scope. Partially proven: M4 fail-safe ambiguity above; M9/L4 are
+  documented limits, not implementations. Unverified: Windows,
+  PostgreSQL. Blocked: OS sandbox, exactly-once external execution,
+  multi-process fencing/capacity.
+- Commits/pushes: see Checkpoint B report (local/remote SHA per group,
+  each verified via list_commits head + adjacent sync record).

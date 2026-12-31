@@ -334,3 +334,39 @@ def test_h2_expire_blocks_until_write_linearizes(env,monkeypatch):
  state['t'].join(5); assert not state['t'].is_alive()
  assert (a.workspace/'app.py').read_text()=='written-while-current\n'
  with pytest.raises(IsolationError): r.write(a,'app.py','stale\n')
+
+# --- Batch 01R.7 Checkpoint B: M9/L3/L4/L5 ---
+def test_l3_promotion_target_reuse_refused(env):
+ r,orig,tmp=env;a=r.create_attempt('run');r.write(a,'feature.txt','new\n')
+ assert r.promote(a,'stage')==['feature.txt']
+ assert (r.promotion_root/'stage/.agentoria-promotion.json').exists()
+ b=r.create_attempt('run');r.write(b,'feature.txt','other\n')
+ with pytest.raises(IsolationError): r.promote(b,'stage')  # other attempt's target
+ assert (r.promotion_root/'stage/feature.txt').read_text()=='new\n'  # not overwritten
+ assert r.promote(b,'stage',allow_reuse=True)==['feature.txt']  # explicit reuse
+ # Foreign non-empty target without marker is refused too.
+ foreign=r.promotion_root/'foreign';foreign.mkdir();(foreign/'x.txt').write_text('x')
+ with pytest.raises(IsolationError): r.promote(b,'foreign')
+ assert (foreign/'x.txt').read_text()=='x'
+
+def test_l5_attempt_fd_and_reap(env):
+ r,orig,tmp=env;a=r.create_attempt('run');r.write(a,'f.txt','x')
+ assert a.attempt_id in r._attempt_fds
+ r.expire(a)
+ assert a.attempt_id not in r._attempt_fds  # fd released on expire
+ b=r.create_attempt('run');c=r.create_attempt('run')  # b superseded
+ assert b.attempt_id not in r._attempt_fds and c.attempt_id in r._attempt_fds
+ reaped=r.reap_inactive(remove_workspaces=True)
+ assert set(reaped)=={a.attempt_id,b.attempt_id}
+ assert not a.workspace.exists() and c.workspace.exists()
+ assert r.write(c,'ok.txt','still-current')  # fencing unaffected by reap
+ assert r.reap_inactive()==[]
+
+def test_m9_single_process_boundary_documented():
+ import isolation,sys,os
+ assert 'SINGLE-PROCESS BOUNDARY' in isolation.Runner.__doc__
+ assert 'BLOCKED' in isolation.Runner.__doc__
+ assert 'PATHNAME' in isolation.Runner.spawn_writer.__doc__
+ sys.path.insert(0,os.path.join(os.path.dirname(__file__),'..','reliability'))
+ from service import ResourceManager
+ assert 'SINGLE-PROCESS BOUNDARY' in ResourceManager.__doc__

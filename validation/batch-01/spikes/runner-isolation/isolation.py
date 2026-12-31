@@ -345,7 +345,15 @@ class Runner:
     Limits, stated plainly: this is in-process mutual exclusion only --
     it does not fence another process or a child holding a pathname
     (see M9), is NOT an OS sandbox, and does NOT provide exactly-once
-    execution of anything."""
+    execution of anything.
+    SINGLE-PROCESS BOUNDARY (01R.7 M9): attempts, fencing tokens and
+    leases live in THIS process's memory only. Two Runner processes over
+    the same roots do NOT fence each other (each has its own token
+    space; both can believe an attempt is current), and a restart loses
+    all attempt state. Proven scope is exactly one Runner process;
+    multi-process fencing needs shared state (DB/file locking or a
+    supervisor) and is BLOCKED/unverified until built. The same limit
+    applies to ResourceManager capacity (reliability/service.py)."""
     def __init__(self, root, original, promotion_root=None):
         self.root = pathlib.Path(root).resolve()
         self.original = pathlib.Path(original).resolve()
@@ -415,7 +423,7 @@ class Runner:
             for other in self.attempts.values():
                 if other.run_id == run_id and other.active:
                     other.active = False; other.lease_status = "superseded"
-                    self.cancel_processes(other)
+                    self.cancel_processes(other); self._close_attempt_fd(other)
             a = Attempt(aid, run_id, ws, token, time.time(), baseline=baseline, excluded_files=excluded)
             self.attempts[aid] = a; return a
 
@@ -429,10 +437,39 @@ class Runner:
             if (st.st_dev, st.st_ino) != (pinned.st_dev, pinned.st_ino):
                 raise IsolationError(f"{label} root identity changed (possible ancestor swap)")
 
+    def _close_attempt_fd(self, a):
+        # L5: an inactive attempt must not pin its workspace fd forever.
+        fd = self._attempt_fds.pop(a.attempt_id, None)
+        if fd is not None:
+            try: os.close(fd)
+            except OSError: pass
+
     def expire(self, a):
         with self._lock:
             a.active = False; a.lease_status = "expired"; self.cancel_processes(a)
+            self._close_attempt_fd(a)
             self.log.append(f"expired:{a.attempt_id}")
+
+    def reap_inactive(self, remove_workspaces=False):
+        """Drop superseded/expired attempts (01R.7 L5): closes any
+        remaining fds and forgets the attempt records so a long-lived
+        Runner does not leak fds/memory. Workspace directories are kept
+        for audit unless remove_workspaces=True (then removed, verified
+        under the attempt root). Fencing tokens are NOT reset, so a
+        reaped attempt can never become current again. Returns the
+        reaped attempt ids."""
+        with self._lock:
+            self._verify_roots()
+            reaped = []
+            for aid, a in list(self.attempts.items()):
+                if a.active: continue
+                self.cancel_processes(a); self._close_attempt_fd(a)
+                if remove_workspaces:
+                    ws = a.workspace.resolve()
+                    if self.root in ws.parents:
+                        shutil.rmtree(ws, ignore_errors=True)
+                del self.attempts[aid]; reaped.append(aid)
+            return reaped
 
     def _validate(self, a):
         if not a.active or a.fencing_token != self.latest_token_by_run.get(a.run_id):
@@ -499,10 +536,17 @@ class Runner:
                 raise IsolationError("promotion target contains a symbolic link")
         return target
 
-    def promote(self, a, name=None):
+    def promote(self, a, name=None, allow_reuse=False):
         with self._lock:
             """Promote changed/deleted files into promotion_root/<name> only.
-            The caller cannot choose an arbitrary destination directory."""
+            The caller cannot choose an arbitrary destination directory.
+            Target freshness (01R.7 L3): a promotion writes an ownership
+            marker (.agentoria-promotion.json: attempt/run/time). Writing
+            into a non-empty target with no marker (foreign content) or
+            another attempt's marker is refused unless allow_reuse=True
+            is passed explicitly, so promotions cannot silently merge
+            into/overwrite an earlier promotion. Re-promoting by the SAME
+            attempt (e.g. applying deletions) remains allowed."""
             self._verify_roots(); self._validate(a); target = self._promotion_target(a, name)
             d = self.diff_details(a)
             # Snapshot first: content that changes between diff and promotion
@@ -519,6 +563,18 @@ class Runner:
                 raise IsolationError("workspace changed during promotion; retry")
             self._validate(a)  # still current: whole promote is one critical section (H2)
             rel_parts = pathlib.Path(name).parts if name else (f"{a.run_id}-{a.attempt_id[:8]}",)
+            if target.exists() and any(target.iterdir()) and not allow_reuse:
+                marker = target / ".agentoria-promotion.json"
+                owner = None
+                try:
+                    import json as _json
+                    owner = _json.loads(marker.read_text()).get("attempt_id")
+                except Exception:
+                    owner = None
+                if owner != a.attempt_id:
+                    raise IsolationError(
+                        "promotion target already contains another promotion or "
+                        "foreign content; choose a fresh name or pass allow_reuse=True")
             # Promotion writes traverse only from the pinned promotion fd,
             # so they cannot land outside the pinned promotion root even if
             # an ancestor of the promotion path was substituted meanwhile.
@@ -528,12 +584,25 @@ class Runner:
                     _safe_write_bytes(target_fd, rel, data)
                 for rel in d["deleted"]:
                     _safe_unlink(target_fd, rel)
+                import json as _json
+                _safe_write_bytes(target_fd, ".agentoria-promotion.json",
+                    _json.dumps({"attempt_id": a.attempt_id, "run_id": a.run_id,
+                                 "promoted_at": time.time()}).encode())
             finally: os.close(target_fd)
             changed = d["changed"] + d["deleted"]
             self.log.append(f"promoted:{a.attempt_id}:{changed}")
             return changed
 
     def spawn_writer(self, a, rel, delay=0.2):
+        """Spawn a child that writes by PATHNAME (01R.7 L4, spike limit).
+
+        The child receives an absolute path and runs with the user's
+        privileges: it is NOT capability-confined, fencing does not apply
+        to it once running, and cancellation is best-effort process-group
+        kill (a child that ignores signals or double-forks can still
+        write late). This models an untrusted writer for cancellation
+        tests only; it is not an execution sandbox (see module docstring
+        and os_isolation.py -- OS isolation remains BLOCKED)."""
         with self._lock:
             self._validate(a); target = self._path(a, rel)
             if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
