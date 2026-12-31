@@ -552,3 +552,75 @@ required). Open audit items: promotion cross-process claim, legacy
 multi-row/quarantine budget interaction, schema fingerprint, gateway
 metadata freezing, sidecar lifecycle/identity, Tauri sidecar integration,
 Cargo.lock. Recommendation: NOT READY — REMEDIATION REQUIRED. No merge.
+
+## Checkpoint N/O evidence (01R.10 continuation, owner-authorized)
+Branch `review/batch-01r10-platform-closure`. No merge; `main` untouched.
+
+### N — Persistent cross-process Runner fencing + promotion — FIXED (tested scope)
+- `spikes/runner-isolation/fencing.py` (new) + `isolation.py`:
+  SQLite `runner_ownership` (run_id PK, monotonic generation, owner,
+  attempt_id, lease expiry, status) with atomic claim/renew/expire
+  CAS in BEGIN IMMEDIATE transactions; claim always advances the
+  generation, renew requires the exact unexpired generation, expire
+  CAS cannot touch a successor. `Runner(ownership_db=..., owner_id=...,
+  lease_s=...)` validates every protected operation against the
+  persistent row, so supersede/expire/lease-lapse by any process
+  fences stale attempts (write/read/diff/artifact/promote/spawn).
+- Promotion in cross-process mode writes a complete immutable staging
+  tree (unique name, read-only, manifest of file hashes) and swaps a
+  transactional publication pointer (`runner_publications` + history)
+  in one transaction that re-checks ownership: that transaction is
+  the linearization point, a stale publisher's pointer never moves,
+  readers resolve the whole old or whole new tree.
+  `publication()`/`resolve_publication(verify=True)` expose and verify
+  the pointer/manifest. Publication names belong to the first run;
+  takeover needs allow_reuse=True.
+- Tests (`test_cross_process_runner.py`, spawn): 4-process claim race
+  (generations 1-4, exactly the max generation writes/publishes),
+  lease-expiry reclaim fencing the old process's publish, 3-process
+  publication-name race (one winner), monotonic generation across
+  restart/close, renew/expire CAS, immutable staging + tamper
+  detection, name ownership, foreign ownership-DB shape refused,
+  in-process mode unchanged without ownership_db.
+- Limits: cooperative processes on one host sharing roots + ownership
+  DB; NOT an OS sandbox, pathname children unconstrained, no
+  exactly-once claim. Windows filesystem isolation remains BLOCKED.
+
+### O — Audit findings closure
+- Legacy multi-row/quarantine budget (reliability/service.py):
+  ungrouped legacy credits no longer net against holds/actuals before
+  owner review of EVERY legacy row (positive contributions only;
+  reviewed net floored at zero). Quarantined rows reserve
+  abs(amount) budget uncertainty; NULL/non-integer amounts are
+  unbounded and fail new financial operations closed, while
+  pre-existing holds still settle/adjust, recorded and flagged.
+  `effective_committed_cents()` / `budget_uncertainty()` expose the
+  conservative quantity; raw committed totals unchanged.
+- Schema fingerprint read-only verification: canonical whole-schema
+  fingerprint (tables, column affinity/nullability/PK/default, FKs,
+  uniques, check name+normalized SQL, indexes, views/triggers, table
+  options), exactly two accepted provenances (create_all, migrated
+  head) with enumerated allowances. Existing DBs are verified via
+  SQLite mode=ro before the engine connects; refusal leaves the file
+  byte-identical (tested incl. CHECK(1) weakening, extra
+  table/column/trigger/view/index, dropped index, head mismatch).
+- Gateway metadata deep immutability: adapter metadata frozen +
+  classifications frozenset-copied, Gateway snapshots adapters,
+  read-only registry, metadata fingerprint re-verified before
+  dispatch; Request/Response frozen with deep-frozen nested
+  containers; validation returns a snapshot immune to retained
+  adapter references. Simulation knobs remain mutable.
+- Secret ingestion explicit policy: `INGESTION_POLICY` decision table
+  + `ingestion_decision()` API in isolation.py; matrix tests cover
+  every policy row including deliberate allows (config.json,
+  settings.py, auth.py, tokenizer.json, schema.sql, safe dotfiles)
+  and seed/write/read/artifact/promote application. Residual stated:
+  plaintext secrets in generically named config are not detectable
+  by name; content layer covers known key/token shapes only.
+
+Still BLOCKED/unverified (unchanged): Windows/Tauri runtime,
+AppContainer OS isolation, CI landing via connector (403 workflows),
+PostgreSQL, live providers, exactly-once external execution.
+Recommendation remains NOT READY until those platform proofs land;
+N/O close the cross-process fencing/promotion and the four audit
+items above within the tested Linux/SQLite scope.

@@ -1,8 +1,49 @@
 """Model gateway contract spike. All adapters are MOCKS: no live provider
 integration is implemented or claimed. Capability metadata describes only
-what the mock contract actually implements/tests."""
+what the mock contract actually implements/tests.
+
+Metadata deep immutability (01R.10 Checkpoint O): adapter capability /
+classification / pricing metadata is frozen at construction (the
+classification set is copied into a frozenset), the Gateway snapshots
+adapters at registration and re-verifies a metadata fingerprint before
+every dispatch, the registry itself is a read-only mapping, and
+Request/Response are frozen dataclasses whose nested tools/structured/
+usage/cost containers are deep-frozen copies. Mutating the caller's
+original containers, or the adapter object after registration, cannot
+widen classifications, capabilities or prices, and mutating a response
+after validation cannot alter the validated snapshot that is returned.
+The mock simulation knobs (fail/fail_kind/delay_s) stay mutable: they
+simulate provider behavior and cannot widen any capability. This is
+aliasing/mutation hygiene inside one process, not a security boundary
+against code that deliberately bypasses it with object.__setattr__ --
+which is exactly why the Gateway fingerprint check exists."""
 from dataclasses import dataclass
-import dataclasses, json, math, time
+import copy, dataclasses, json, math, time
+from types import MappingProxyType
+
+class FrozenDict(dict):
+    """dict that refuses mutation (json.dumps/isinstance dict intact)."""
+    def _refuse(self, *a, **k):
+        raise TypeError('frozen mapping is immutable')
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = \
+        update = __ior__ = _refuse
+
+class FrozenList(list):
+    """list that refuses mutation."""
+    def _refuse(self, *a, **k):
+        raise TypeError('frozen sequence is immutable')
+    __setitem__ = __delitem__ = append = extend = insert = remove = \
+        pop = clear = sort = reverse = __iadd__ = __imul__ = _refuse
+
+def _deep_freeze(value):
+    """Deep-copy containers into immutable equivalents."""
+    if isinstance(value, dict):
+        return FrozenDict((k, _deep_freeze(v)) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return FrozenList(_deep_freeze(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_deep_freeze(v) for v in value)
+    return value
 
 class ProviderError(Exception):
     def __init__(self, msg, retryable=False, rate_limited=False, kind='provider'):
@@ -13,15 +54,25 @@ class UnsupportedCapability(ProviderError):
     def __init__(self, msg):
         super().__init__(msg, retryable=False, kind='unsupported_capability')
 
-@dataclass
+@dataclass(frozen=True)
 class Request:
     prompt: str; classification: str = 'public'; structured: bool = False
     timeout_s: float = 10; tools: list | None = None
 
-@dataclass
+    def __post_init__(self):
+        if isinstance(self.tools, (list, tuple)):
+            object.__setattr__(self, 'tools', _deep_freeze(self.tools))
+
+@dataclass(frozen=True)
 class Response:
     provider: str; model: str; text: str; structured: dict | None
     usage: dict | None; latency_s: float; cost: dict
+
+    def __post_init__(self):
+        for field_name in ('structured', 'usage', 'cost'):
+            value = getattr(self, field_name)
+            if isinstance(value, dict):
+                object.__setattr__(self, field_name, _deep_freeze(value))
 
 @dataclass
 class Adapter:
@@ -36,6 +87,30 @@ class Adapter:
     price_date: str | None = None
     price_source: str | None = None
     reports_usage: bool = True
+
+    # Capability/classification/pricing metadata: frozen after
+    # construction. fail/fail_kind/delay_s are simulation knobs only.
+    _METADATA_FIELDS = frozenset({
+        'name', 'model', 'structured_output', 'tool_calling',
+        'context_tokens', 'allowed_classifications', 'live',
+        'price_per_1k_input', 'price_per_1k_output', 'currency',
+        'price_date', 'price_source', 'reports_usage'})
+
+    def __setattr__(self, name, value):
+        if (name in self._METADATA_FIELDS
+                and getattr(self, '_metadata_frozen', False)):
+            raise AttributeError(
+                f'adapter metadata field {name!r} is immutable')
+        object.__setattr__(self, name, value)
+
+    def __post_init__(self):
+        if isinstance(self.allowed_classifications, (set, frozenset)):
+            object.__setattr__(self, 'allowed_classifications',
+                               frozenset(self.allowed_classifications))
+        object.__setattr__(self, '_metadata_frozen', True)
+
+    def metadata_fingerprint(self):
+        return tuple(getattr(self, f) for f in sorted(self._METADATA_FIELDS))
 
     def generate(self, req: Request) -> Response:
         _validate_request(req)
@@ -116,14 +191,27 @@ def _validate_request(req):
         raise ProviderError('classification must be a non-empty string', kind='invalid_request')
     if not isinstance(req.structured,bool):
         raise ProviderError('structured must be a boolean', kind='invalid_request')
-    if req.tools is not None and (not isinstance(req.tools,list)
+    if req.tools is not None and (not isinstance(req.tools,(list,tuple))
                                   or len(req.tools) > 128):
         raise ProviderError('tools must be a bounded list or None', kind='invalid_request')
 
 class Gateway:
     def __init__(self, adapters):
+        # Snapshot adapters at registration: later mutation of the
+        # caller's adapter objects (even via object.__setattr__) must
+        # not change registered metadata (01R.10 O).
+        snapshots = []
+        for a in adapters:
+            snap = copy.copy(a)
+            if isinstance(snap.allowed_classifications, (set, frozenset)):
+                object.__setattr__(snap, 'allowed_classifications',
+                                   frozenset(snap.allowed_classifications))
+            object.__setattr__(snap, '_metadata_frozen', True)
+            snapshots.append(snap)
+        adapters = snapshots
         names = [a.name for a in adapters]
-        if not names or len(names) != len(set(names)):
+        if (not names or not all(isinstance(n, str) for n in names)
+                or len(names) != len(set(names))):
             raise ValueError('duplicate or empty adapter registry')
         if any(a.live for a in adapters):
             raise ValueError('live adapters are not implemented in this mock gateway')
@@ -141,7 +229,9 @@ class Gateway:
                     or not all(isinstance(c,str) and c for c in a.allowed_classifications)
                     or a.fail_kind not in ('retryable','non_retryable','rate_limited')):
                 raise ValueError(f'adapter {a.name!r} metadata is malformed')
-        self.adapters = {a.name: a for a in adapters}
+        self.adapters = MappingProxyType({a.name: a for a in adapters})
+        self._metadata_fingerprints = {
+            a.name: a.metadata_fingerprint() for a in adapters}
 
     @staticmethod
     def _validate(adapter, resp, req=None):
@@ -199,17 +289,31 @@ class Gateway:
                 bad('estimated cost requires an ISO-4217 alpha-3 uppercase currency')
         elif amount is not None:
             bad('unavailable cost must not carry an amount')
-        return resp
+        # Return a deep-frozen snapshot, not the adapter's object:
+        # an adapter retaining references to its structured/usage/
+        # cost containers cannot mutate the validated response.
+        return Response(resp.provider, resp.model, resp.text,
+                        _deep_freeze(resp.structured),
+                        _deep_freeze(resp.usage), resp.latency_s,
+                        _deep_freeze(resp.cost))
 
     def _adapter(self, name):
         if not isinstance(name,str):
             raise ProviderError('provider name must be a string', kind='unknown_provider')
-        try: return self.adapters[name]
+        try: adapter = self.adapters[name]
         except KeyError:
             raise ProviderError(f'unknown provider {name!r}', kind='unknown_provider') from None
+        if adapter.metadata_fingerprint() != self._metadata_fingerprints[name]:
+            raise ProviderError(
+                'adapter metadata changed after registration; refusing dispatch',
+                kind='invalid_response')
+        return adapter
 
     def generate(self, provider, req, fallback=None):
         _validate_request(req)
+        # Snapshot the request so an adapter mutating it mid-call
+        # cannot change validation or the fallback request.
+        req = dataclasses.replace(req, tools=_deep_freeze(req.tools))
         if fallback is not None and fallback == provider:
             raise ProviderError('fallback must differ from provider', kind='invalid_request')
         self._adapter(provider)

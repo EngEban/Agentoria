@@ -6,6 +6,7 @@ import pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GROUPS = {
  'unit': ['spikes/runner-isolation/test_isolation.py',
+          'spikes/runner-isolation/test_cross_process_runner.py',
           'spikes/reliability/test_reliability.py',
           'spikes/reliability/test_cross_process.py',
           'spikes/model-gateway/test_gateway.py',

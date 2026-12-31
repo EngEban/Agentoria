@@ -73,20 +73,20 @@ def _evil_gateway(mutate):
 def test_m7_contract_violations_rejected():
  import math
  cases=[
-  (lambda r: setattr(r,'structured',None), Request('x',structured=True)),   # structured requested, missing
-  (lambda r: setattr(r,'structured',['not','dict']), Request('x',structured=True)),
-  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':-1.0,'currency':'USD'}), Request('x')),
-  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':math.nan,'currency':'USD'}), Request('x')),
-  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':math.inf,'currency':'USD'}), Request('x')),
-  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':True,'currency':'USD'}), Request('x')),
-  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':1.0}), Request('x')),  # no currency
-  (lambda r: setattr(r,'cost',{'kind':'unavailable','amount':5}), Request('x')),
-  (lambda r: setattr(r,'latency_s',math.nan), Request('x')),
-  (lambda r: setattr(r,'latency_s',-0.5), Request('x')),
-  (lambda r: setattr(r,'latency_s',math.inf), Request('x')),
-  (lambda r: setattr(r,'text',123), Request('x')),
-  (lambda r: setattr(r,'usage',{'inputTokens':-1}), Request('x')),
-  (lambda r: setattr(r,'provider','someone-else'), Request('x')),
+  (lambda r: object.__setattr__(r,'structured',None), Request('x',structured=True)),   # structured requested, missing
+  (lambda r: object.__setattr__(r,'structured',['not','dict']), Request('x',structured=True)),
+  (lambda r: object.__setattr__(r,'cost',{'kind':'estimated','amount':-1.0,'currency':'USD'}), Request('x')),
+  (lambda r: object.__setattr__(r,'cost',{'kind':'estimated','amount':math.nan,'currency':'USD'}), Request('x')),
+  (lambda r: object.__setattr__(r,'cost',{'kind':'estimated','amount':math.inf,'currency':'USD'}), Request('x')),
+  (lambda r: object.__setattr__(r,'cost',{'kind':'estimated','amount':True,'currency':'USD'}), Request('x')),
+  (lambda r: object.__setattr__(r,'cost',{'kind':'estimated','amount':1.0}), Request('x')),  # no currency
+  (lambda r: object.__setattr__(r,'cost',{'kind':'unavailable','amount':5}), Request('x')),
+  (lambda r: object.__setattr__(r,'latency_s',math.nan), Request('x')),
+  (lambda r: object.__setattr__(r,'latency_s',-0.5), Request('x')),
+  (lambda r: object.__setattr__(r,'latency_s',math.inf), Request('x')),
+  (lambda r: object.__setattr__(r,'text',123), Request('x')),
+  (lambda r: object.__setattr__(r,'usage',{'inputTokens':-1}), Request('x')),
+  (lambda r: object.__setattr__(r,'provider','someone-else'), Request('x')),
  ]
  for mutate,req in cases:
   with pytest.raises(ProviderError) as e:
@@ -115,12 +115,12 @@ def test_n7_request_type_validation():
 
 def test_n7_contract_bounds_and_deadline():
  cases=[
-  (lambda r: setattr(r,'latency_s',999), Request('x',timeout_s=0.1)),
-  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':1,'currency':'usd'}), Request('x')),
-  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':1,'currency':'12$'}), Request('x')),
-  (lambda r: setattr(r,'usage',{}), Request('x')),
-  (lambda r: setattr(r,'usage',{'inputTokens':10**30,'outputTokens':1}), Request('x')),
-  (lambda r: setattr(r,'text','x'*2_000_000), Request('x')),
+  (lambda r: object.__setattr__(r,'latency_s',999), Request('x',timeout_s=0.1)),
+  (lambda r: object.__setattr__(r,'cost',{'kind':'estimated','amount':1,'currency':'usd'}), Request('x')),
+  (lambda r: object.__setattr__(r,'cost',{'kind':'estimated','amount':1,'currency':'12$'}), Request('x')),
+  (lambda r: object.__setattr__(r,'usage',{}), Request('x')),
+  (lambda r: object.__setattr__(r,'usage',{'inputTokens':10**30,'outputTokens':1}), Request('x')),
+  (lambda r: object.__setattr__(r,'text','x'*2_000_000), Request('x')),
  ]
  for mutate,req in cases:
   with pytest.raises(ProviderError) as e: _evil_gateway(mutate).generate('evil',req)
@@ -139,9 +139,79 @@ def test_n7_contract_bounds_and_deadline():
 
 def test_d3_cost_amount_and_provider_types_bounded():
  with pytest.raises(ProviderError) as e:
-  _evil_gateway(lambda r:setattr(r,'cost',{'kind':'estimated','amount':1e308,'currency':'USD'})).generate('evil',Request('x'))
+  _evil_gateway(lambda r:object.__setattr__(r,'cost',{'kind':'estimated','amount':1e308,'currency':'USD'})).generate('evil',Request('x'))
  assert e.value.kind=='invalid_response'
  g=default_gateway()
  with pytest.raises(ProviderError): g.generate(['gemini'],Request('x'))
  with pytest.raises(ProviderError): g.generate('gemini',Request('x'),fallback=['grok'])
  with pytest.raises(ProviderError): g.generate('gemini',Request('x',tools=[{}]*129))
+
+# --- Batch 01R.10 Checkpoint O: metadata deep immutability ---
+def test_o_adapter_metadata_frozen_and_copied():
+ classifications={'public'}
+ a=Adapter('a','m',True,False,None,classifications)
+ classifications.add('sensitive')  # caller set mutation must not widen
+ assert a.allowed_classifications==frozenset({'public'})
+ with pytest.raises(AttributeError): a.allowed_classifications.add('sensitive')
+ for field,value in [('name','other'),('model','other'),
+                     ('structured_output',False),('tool_calling',True),
+                     ('allowed_classifications',{'sensitive'}),
+                     ('price_per_1k_input',0.0),('live',True)]:
+  with pytest.raises(AttributeError): setattr(a,field,value)
+ # Simulation knobs stay mutable and cannot widen capability.
+ a.fail=True; a.delay_s=0.0; a.fail_kind='retryable'
+ g=Gateway([a])
+ with pytest.raises(ProviderError):
+  g.generate('a',Request('x',classification='sensitive'))
+
+def test_o_gateway_snapshot_and_registry_immutable():
+ a=Adapter('gemini','m',True,False,None,{'public','internal'})
+ g=Gateway([a])
+ # Mutating the caller's adapter after registration (even bypassing
+ # the freeze) cannot change registered metadata.
+ object.__setattr__(a,'allowed_classifications',frozenset({'sensitive'}))
+ object.__setattr__(a,'tool_calling',True)
+ with pytest.raises(ProviderError):
+  g.generate('gemini',Request('x',classification='sensitive'))
+ with pytest.raises(TypeError):
+  g.adapters['evil']=a
+ with pytest.raises(TypeError):
+  del g.adapters['gemini']
+ # Tampering with the registered snapshot itself is detected by the
+ # metadata fingerprint before dispatch.
+ object.__setattr__(g.adapters['gemini'],'allowed_classifications',
+                    frozenset({'public','internal','sensitive'}))
+ with pytest.raises(ProviderError) as e:
+  g.generate('gemini',Request('x',classification='sensitive'))
+ assert e.value.kind=='invalid_response'
+
+def test_o_request_response_deep_frozen():
+ import dataclasses, json
+ tools=[{'name':'search','args':{'q':'x'}}]
+ req=Request('x',tools=tools)
+ tools[0]['args']['q']='mutated'; tools.append({'name':'evil'})
+ assert req.tools==[{'name':'search','args':{'q':'x'}}]
+ with pytest.raises(TypeError): req.tools.append({'name':'evil'})
+ with pytest.raises(TypeError): req.tools[0]['args']['q']='y'
+ with pytest.raises(dataclasses.FrozenInstanceError): req.prompt='y'
+ # Adapter retaining container references cannot mutate the
+ # validated response after it is returned.
+ retained={}
+ a=Adapter('evil','m',True,False,None,{'public'})
+ orig=a.generate
+ def gen(request):
+  r=orig(request)
+  retained['structured']={'answer':['ok']}
+  object.__setattr__(r,'structured',retained['structured'])
+  return r
+ a.generate=gen
+ resp=Gateway([a]).generate('evil',Request('x',structured=True))
+ retained['structured']['answer'].append('tampered')
+ retained['structured']['extra']=1
+ assert resp.structured=={'answer':['ok']}
+ with pytest.raises(TypeError): resp.structured['answer'].append('x')
+ with pytest.raises(TypeError): resp.cost['amount']=0
+ with pytest.raises(TypeError): resp.usage['inputTokens']=0
+ with pytest.raises(dataclasses.FrozenInstanceError): resp.text='y'
+ assert json.loads(json.dumps(resp.structured))=={'answer':['ok']}
+ assert json.loads(json.dumps(resp.cost))['kind']=='unavailable'

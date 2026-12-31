@@ -276,6 +276,12 @@ def test_legacy_ledger_migration_preserves_amounts_and_marks_reconciliation(tmp_
  st.reconcile_reservation(legacy_rid)  # acknowledgement only (01R.4)
  with pytest.raises(LedgerError): st.release_reservation(legacy_rid)  # still immutable after ack
  with pytest.raises(LedgerError): st.settle_reservation(legacy_rid,70)
+ # Conservative legacy policy (01R.10 O): before owner review of every
+ # legacy row, credits do not net -- effective is 100+70+50=220, not 60.
+ assert st.effective_committed_cents()==220
+ with pytest.raises(LedgerError): st.configure_budget(200)
+ for x in rows[:6]: st.reconcile_legacy_entry(x[2])
+ assert st.effective_committed_cents()==60  # reviewed: net accepted
  # Post-upgrade lifecycle on a NEW reservation works against preserved totals.
  st.configure_budget(200); rid=st.reserve(100); st.settle_reservation(rid,90)
  assert st.committed_cents()==150
@@ -344,6 +350,12 @@ def test_new_reservations_after_legacy_migration(tmp_path):
  db,rows,_=_legacy_db(tmp_path,[('reserved',100),('released_reservation',100),('actual',40)])
  st=Store(f'sqlite:///{db}'); st.configure_budget(200)
  assert st.committed_cents()==40
+ # Unreviewed multi-row legacy: effective 140 (release does not net),
+ # so a 100 hold does not fit the 200 budget until owner review.
+ assert st.effective_committed_cents()==140
+ with pytest.raises(BudgetExceeded): st.reserve(100)
+ for _id,_k,_a,leid in rows: st.reconcile_legacy_entry(leid)
+ assert st.effective_committed_cents()==40
  rid=st.reserve(100); st.settle_reservation(rid,90)
  st.refund_reservation(rid,10,idempotency_key='new-refund')
  assert st.committed_cents()==120; _assert_immutable(st,rows)
@@ -501,6 +513,9 @@ def test_m1_change_and_configure_use_effective_committed(tmp_path):
  # Configure below already-committed legacy amount is refused.
  db2,rows2,_=_legacy_db(tmp_path,[('reserved',100),('actual',70),('released_reservation',100)],'m1b.db')
  st2=Store(f'sqlite:///{db2}')
+ # Unreviewed: conservative effective is 170 (100 reserved + 70 actual).
+ with pytest.raises(LedgerError): st2.configure_budget(169)
+ for _id,_k,_a,leid in rows2: st2.reconcile_legacy_entry(leid)
  with pytest.raises(LedgerError): st2.configure_budget(69)
  st2.configure_budget(70)
 
@@ -798,7 +813,7 @@ def test_n4_shape_only_db_without_constraints_refused(tmp_path):
  c.execute("insert into alembic_version values ('0006_scope_ttl_resolution')")
  c.commit(); c.close()
  with pytest.raises(SchemaError) as e: Store(f'sqlite:///{db}')
- assert 'constraint' in str(e.value) or 'foreign key' in str(e.value)
+ assert 'fingerprint mismatch' in str(e.value)  # 01R.10 O: whole-schema fingerprint
 
 def test_n4_foreign_keys_enforced(tmp_path):
  from sqlalchemy import text
@@ -835,3 +850,117 @@ def test_d4_scope_and_id_types_are_typed_errors(tmp_path):
             lambda:st.ledger_add('estimated',1,note=123),
             lambda:st.committed_cents(scope=['x'])]:
   with pytest.raises(LedgerError): fn()
+
+# --- Batch 01R.10 Checkpoint O: conservative legacy/quarantine + fingerprint ---
+def test_o_quarantine_finite_amount_reserves_budget_uncertainty(tmp_path):
+ import sqlite3
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite")
+ c=sqlite3.connect(tmp_path/'db.sqlite')
+ c.executemany("insert into ledger_quarantine(id,kind,amount_cents,reason,quarantined_at) values(?,?,?,?,0)",
+               [(1,'reserved',-777,'dirty'),(2,'mystery',10,'dirty'),(3,'adjustment',0,'dirty')])
+ c.commit(); c.close()
+ assert st.committed_cents()==0  # raw accounting unchanged
+ # Conservative: quarantined rows reserve abs(amount) of headroom.
+ assert st.budget_uncertainty()=={'legacy_conservative_cents':0,
+  'quarantine_reserve_cents':787,'quarantine_unbounded_rows':0}
+ assert st.effective_committed_cents()==787
+ with pytest.raises(LedgerError): st.configure_budget(786)
+ st.configure_budget(800)
+ rid=st.reserve(13)  # 787 + 13 = 800 exactly
+ with pytest.raises(BudgetExceeded): st.reserve(1)
+ st.settle_reservation(rid,13); assert st.committed_cents()==13
+
+def test_o_quarantine_unbounded_fails_closed_but_records_real_costs(tmp_path):
+ import sqlite3
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); st.configure_budget(1000)
+ rid=st.reserve(100)
+ c=sqlite3.connect(tmp_path/'db.sqlite')
+ c.execute("insert into ledger_quarantine(id,kind,amount_cents,reason,quarantined_at) "
+           "values(1,'estimated',NULL,'amount unknown',0)")
+ c.commit(); c.close()
+ assert st.budget_uncertainty()['quarantine_unbounded_rows']==1
+ with pytest.raises(LedgerError): st.effective_committed_cents()
+ with pytest.raises(LedgerError): st.reserve(1)       # new spending: closed
+ with pytest.raises(LedgerError): st.change_budget(2000)
+ # Pre-existing hold still settles: real cost recorded and flagged.
+ st.settle_reservation(rid,90); assert st.committed_cents()==90
+ c=sqlite3.connect(tmp_path/'db.sqlite')
+ assert c.execute("select note from ledger_entries where kind='actual'").fetchone()[0]=='quarantine-unresolved'
+ c.close()
+ st.adjust_reservation(rid,5,idempotency_key='o-adj')
+ st.refund_reservation(rid,5,idempotency_key='o-refund')
+ assert st.committed_cents()==90
+
+def test_o_legacy_partial_ack_stays_conservative(tmp_path):
+ db,rows,_=_legacy_db(tmp_path,[('reserved',100),('released_reservation',100),
+                                ('actual',40),('refunded',40)],'o-legacy.db')
+ st=Store(f'sqlite:///{db}')
+ assert st.committed_cents()==0
+ assert st.effective_committed_cents()==140  # no credit netting pre-review
+ for _id,_k,_a,leid in rows[:-1]: st.reconcile_legacy_entry(leid)
+ assert st.effective_committed_cents()==140  # partial review: still conservative
+ st.reconcile_legacy_entry(rows[-1][3])
+ assert st.effective_committed_cents()==0    # full review: net accepted, floored
+
+def test_o_schema_fingerprint_provenances_and_readonly(tmp_path):
+ import hashlib, shutil, sqlite3
+ from service import (SchemaError, EXPECTED_SCHEMA_FINGERPRINTS,
+                      compute_schema_fingerprint)
+ # create_all provenance
+ fresh=tmp_path/'fresh.db'; st=Store(f'sqlite:///{fresh}')
+ assert st.schema_fingerprint==EXPECTED_SCHEMA_FINGERPRINTS['create_all']
+ # migrated provenance: different fingerprint, also accepted
+ mig=tmp_path/'mig.db'; alembic=_alembic_env(mig)
+ assert alembic('upgrade','head').returncode==0
+ assert compute_schema_fingerprint(mig)==EXPECTED_SCHEMA_FINGERPRINTS['migrated']
+ assert EXPECTED_SCHEMA_FINGERPRINTS['migrated']!=EXPECTED_SCHEMA_FINGERPRINTS['create_all']
+ assert Store(f'sqlite:///{mig}').schema_fingerprint==EXPECTED_SCHEMA_FINGERPRINTS['migrated']
+ def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+ # Successful verification is read-only: bytes unchanged, no sidecars.
+ before=digest(mig)
+ Store(f'sqlite:///{mig}',bootstrap_schema=False)
+ assert digest(mig)==before
+ assert not (tmp_path/'mig.db-journal').exists()
+ assert not (tmp_path/'mig.db-wal').exists()
+ # bootstrap_schema=False on a missing file creates nothing.
+ missing=tmp_path/'missing.db'
+ with pytest.raises(SchemaError): Store(f'sqlite:///{missing}',bootstrap_schema=False)
+ assert not missing.exists()
+ # Tamper classes are each refused and leave the file byte-identical.
+ tampers={
+  'extra-table': "create table evil (x integer)",
+  'extra-column': "alter table jobs add column evil text",
+  'trigger': "create trigger evil after insert on jobs begin select 1; end",
+  'view': "create view evil as select id from jobs",
+  'dropped-index': "drop index ix_ledger_entries_reservation_id",
+  'extra-index': "create index evil_idx on jobs(status)",
+ }
+ for label,sql in tampers.items():
+  db=tmp_path/f'{label}.db'; shutil.copy(fresh,db)
+  c=sqlite3.connect(db); c.execute(sql); c.commit(); c.close()
+  before=digest(db)
+  with pytest.raises(SchemaError) as e: Store(f'sqlite:///{db}')
+  assert 'fingerprint mismatch' in str(e.value), label
+  assert digest(db)==before, label  # refused read-only, never repaired in place
+ # Check constraint weakened to CHECK(1) under the right name: refused.
+ db=tmp_path/'weak-check.db'; shutil.copy(fresh,db)
+ c=sqlite3.connect(db)
+ c.executescript("""
+  drop table budget_config;
+  create table budget_config (
+   scope varchar not null, currency varchar not null,
+   amount_cents integer not null, status varchar not null,
+   updated_at float not null, primary key (scope),
+   constraint ck_budget_positive check (1),
+   constraint ck_budget_status check (status in ('active','closed')),
+   constraint ck_budget_currency check (length(currency) = 3));""")
+ c.commit(); c.close()
+ with pytest.raises(SchemaError) as e: Store(f'sqlite:///{db}')
+ assert 'checks differ' in str(e.value)
+ # Alembic head mismatch: refused, file untouched by verification.
+ db=tmp_path/'head.db'; shutil.copy(mig,db)
+ c=sqlite3.connect(db)
+ c.execute("update alembic_version set version_num='0005_legacy_recon'")
+ c.commit(); c.close(); before=digest(db)
+ with pytest.raises(SchemaError): Store(f'sqlite:///{db}')
+ assert digest(db)==before

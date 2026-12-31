@@ -214,6 +214,94 @@ def _contains_private_key_material(data: bytes) -> bool:
     """Content layer: private-key material is refused under any name."""
     return bool(_PRIVATE_KEY_RE.search(data))
 
+# --- Explicit secret-ingestion policy (01R.10 Checkpoint O) ---
+# The policy is a deliberate, enumerated decision table -- not an
+# accidental denylist -- and the test suite encodes every row, including
+# the deliberate ALLOW rows. Summary of the decisions:
+#   DENY  sensitive directories at any depth, hidden files/dirs (small
+#         safe-dotfile allowlist), env-file class in any position,
+#         key/cert-store extensions, SSH identities, credential phrases
+#         and credential-bearing data-file names, known credential
+#         files, local data stores / captures / dumps, archives
+#         wholesale (they evade content scanning), and private-key /
+#         token material by CONTENT under any name.
+#   ALLOW ordinary source/docs/config code (auth.py, session.py,
+#         settings.py, tokenizer.json, monkey.json, schema.sql,
+#         .gitignore, ...). config.json / settings.json / database.yml
+#         are deliberately allowed: generic config names are too common
+#         in legitimate projects to deny by name, so they rely on the
+#         content layer. That is a stated false-negative tradeoff, not
+#         an oversight: a plaintext secret inside generically named
+#         config is NOT detectable by this policy and no exhaustive
+#         secret-detection claim is made. False positives (withheld
+#         files, recorded in Attempt.excluded_files for owner review)
+#         are preferred over leaks.
+INGESTION_POLICY = (
+    ("sensitive-directory", "deny", "secrets/, credentials/, .ssh/, .aws/, vault/, keys/ at any depth"),
+    ("hidden", "deny", "hidden files/directories except SAFE_DOTFILES"),
+    ("env-file", "deny", "*.env, env.*, *envrc in any position/case, incl. double extensions"),
+    ("key-material", "deny", "pem/key/p12/pfx/ppk/p8/jks/kdbx/age/... and SSH id_* identities"),
+    ("credential-name", "deny", "secret/password/apikey/*token/serviceaccount phrases; token/key/auth/session/cookie data files"),
+    ("known-credential-file", "deny", "kubeconfig, netrc, pgpass, wallet/oauth/npmrc/shadow/totp, wp-config.php, local_settings.py, ..."),
+    ("data-store", "deny", "db/sqlite/sqlite3/har files and database dumps (dump.sql); schema.sql source allowed"),
+    ("archive", "deny", "zip/tar/gz/tgz/bz2/xz/7z/rar wholesale: archives evade content scanning"),
+    ("private-key-content", "deny", "PEM/OpenSSH/SSH2/PuTTY/age key material and known token shapes under ANY name"),
+    ("ordinary-source", "allow", "source, docs and code files incl. auth.py/session.py/settings.py/tokenizer.json"),
+    ("generic-config", "allow", "config.json/settings.json/database.yml by name; content layer still applies (stated tradeoff)"),
+    ("safe-dotfile", "allow", ".gitignore/.gitattributes/.editorconfig/.dockerignore/.python-version/.nvmrc/.tool-versions"),
+)
+
+def ingestion_decision(rel, data=None):
+    """Explicit ingestion decision for a workspace-relative path.
+
+    Returns {'decision': 'deny'|'allow', 'reason': <policy class>}.
+    This is the same predicate that guards seed/write/read/artifact/
+    promote, exposed so the policy is inspectable and testable as a
+    table rather than inferred from side effects. `data`, when given,
+    applies the content layer as well."""
+    if data is not None and _contains_private_key_material(data):
+        return {"decision": "deny", "reason": "private-key-content"}
+    rel_path = pathlib.Path(rel)
+    if not _is_excluded(rel_path):
+        name = _normalize_component(rel_path.name)
+        if name in SAFE_DOTFILES:
+            return {"decision": "allow", "reason": "safe-dotfile"}
+        if name in ("config.json", "settings.json", "database.yml",
+                    "database.yaml", "config.yaml", "config.yml"):
+            return {"decision": "allow", "reason": "generic-config"}
+        return {"decision": "allow", "reason": "ordinary-source"}
+    raw = str(rel).replace("\\", "/")
+    parts = [x for x in raw.split("/") if x not in ("", ".")]
+    for comp in parts[:-1]:
+        c = _normalize_component(comp)
+        if _component_is_sensitive_dir(c):
+            return {"decision": "deny", "reason": "sensitive-directory"}
+        if c.startswith(".") and c not in SAFE_DOTFILES:
+            return {"decision": "deny", "reason": "hidden"}
+    name = _strip_backup_suffixes(_normalize_component(parts[-1]))
+    stem = name
+    while "." in stem:
+        stem = _strip_backup_suffixes(stem.rpartition(".")[0])
+        if _core_name_is_excluded(stem, from_strip=True):
+            break
+    exts = name.split(".")[1:]
+    if any(e in ("zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar") for e in exts):
+        return {"decision": "deny", "reason": "archive"}
+    if any(e in ("db", "sqlite", "sqlite3", "har") for e in exts) or (
+            name.endswith(".sql") and name.rpartition(".")[0] in
+            ("dump", "backup", "db-dump", "database-dump", "mysqldump")):
+        return {"decision": "deny", "reason": "data-store"}
+    if "env" in name.split(".") or "envrc" in name.split(".") or name.endswith("envrc"):
+        return {"decision": "deny", "reason": "env-file"}
+    if (name in KNOWN_CREDENTIAL_FILES or name.lstrip(".") in KNOWN_CREDENTIAL_FILES
+            or "kubeconfig" in _compact(name)):
+        return {"decision": "deny", "reason": "known-credential-file"}
+    if name.startswith(".") and name not in SAFE_DOTFILES:
+        return {"decision": "deny", "reason": "hidden"}
+    if any(e in KEY_EXTENSIONS for e in exts) or name.startswith("id_"):
+        return {"decision": "deny", "reason": "key-material"}
+    return {"decision": "deny", "reason": "credential-name"}
+
 # --- dir_fd based, symlink-safe filesystem primitives (POSIX) ---
 def _require_posix_fd():
     if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
@@ -417,6 +505,11 @@ class Attempt:
     processes: list = field(default_factory=list)
     baseline: dict = field(default_factory=dict)
     excluded_files: list = field(default_factory=list)
+    # Cross-process ownership (01R.10 N): set only when the Runner was
+    # constructed with ownership_db; fencing_token is then the
+    # persistent monotonic generation, not a per-process counter.
+    owner: str | None = None
+    lease_expires: float | None = None
 
 class Runner:
     """Per-run fencing: a newer attempt invalidates older attempts of the
@@ -435,15 +528,42 @@ class Runner:
     it does not fence another process or a child holding a pathname
     (see M9), is NOT an OS sandbox, and does NOT provide exactly-once
     execution of anything.
-    SINGLE-PROCESS BOUNDARY (01R.7 M9): attempts, fencing tokens and
-    leases live in THIS process's memory only. Two Runner processes over
-    the same roots do NOT fence each other (each has its own token
-    space; both can believe an attempt is current), and a restart loses
-    all attempt state. Proven scope is exactly one Runner process;
-    multi-process fencing needs shared state (DB/file locking or a
-    supervisor) and is BLOCKED/unverified until built. The same limit
-    applies to ResourceManager capacity (reliability/service.py)."""
-    def __init__(self, root, original, promotion_root=None):
+    SINGLE-PROCESS BOUNDARY (01R.7 M9), without ownership_db: attempts,
+    fencing tokens and leases live in THIS process's memory only. Two
+    Runner processes over the same roots do NOT fence each other, and
+    a restart loses all attempt state.
+    CROSS-PROCESS MODE (01R.10 Checkpoint N): with ownership_db=<path>,
+    fencing state is persistent SQLite shared by every Runner process
+    using that database (see fencing.py): claim advances a monotonic
+    per-run generation atomically, renew/expire are CAS transitions,
+    _validate reads the persistent ownership row (so supersede/expire
+    by ANY process fences this one), and promote() publishes through
+    immutable staging + a transactional publication pointer instead of
+    writing a mutable target. Proven scope is cooperative processes on
+    one host sharing the roots and the ownership DB; it is still NOT
+    an OS sandbox (OS isolation remains BLOCKED) and does not
+    constrain pathname-holding children."""
+    def __init__(self, root, original, promotion_root=None,
+                 ownership_db=None, owner_id=None, lease_s=300):
+        self.ownership_db = ownership_db
+        self.owner_id = owner_id or f"runner-{uuid.uuid4().hex}"
+        self.lease_s = lease_s
+        self._ownership = None
+        if ownership_db is not None:
+            try:
+                from fencing import OwnershipStore, FencingError
+            except ImportError:  # imported as a file, not via sys.path
+                import importlib.util as _ilu
+                _spec = _ilu.spec_from_file_location(
+                    "agentoria_fencing",
+                    pathlib.Path(__file__).with_name("fencing.py"))
+                _mod = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_mod)
+                OwnershipStore, FencingError = _mod.OwnershipStore, _mod.FencingError
+            self._FencingError = FencingError
+            try:
+                self._ownership = OwnershipStore(ownership_db)
+            except FencingError as e:
+                raise IsolationError(str(e)) from e
         self.root = pathlib.Path(root).resolve()
         self.original = pathlib.Path(original).resolve()
         self.promotion_root = (pathlib.Path(promotion_root).resolve()
@@ -487,6 +607,15 @@ class Runner:
     def close(self):
         with self._lock:
             for a in list(self.attempts.values()):
+                if self._ownership is not None and a.active:
+                    # CAS: only our exact generation transitions; a
+                    # successor claimed by another process is untouched.
+                    try:
+                        self._ownership.expire(a.run_id, a.fencing_token,
+                                               self.owner_id, a.attempt_id,
+                                               status='closed')
+                    except Exception:
+                        pass
                 a.active = False
                 for proc in list(getattr(a, 'processes', [])):
                     try:
@@ -512,7 +641,7 @@ class Runner:
     def _overlaps(a, b):
         return a == b or a in b.parents or b in a.parents
 
-    def create_attempt(self, run_id):
+    def create_attempt(self, run_id, lease_s=None, now=None):
         with self._lock:
             self._ensure_open()
             if (not isinstance(run_id, str) or not run_id.strip()
@@ -541,16 +670,33 @@ class Runner:
                 os.close(ws_fd)
                 shutil.rmtree(ws, ignore_errors=True)
                 raise
-            self._attempt_fds[aid] = ws_fd
             # Only after seeding succeeds does the new attempt supersede the
             # old one; a failed seed must not invalidate a working attempt.
-            token = self.latest_token_by_run.get(run_id, 0) + 1
+            # Cross-process: the claim itself is the supersede -- it
+            # atomically advances the persistent generation, fencing
+            # every previous owner in every process (01R.10 N).
+            lease_expires = None
+            if self._ownership is not None:
+                effective_lease = self.lease_s if lease_s is None else lease_s
+                try:
+                    token = self._ownership.claim(
+                        run_id, self.owner_id, aid,
+                        lease_s=effective_lease, now=now)
+                except self._FencingError as e:
+                    os.close(ws_fd); shutil.rmtree(ws, ignore_errors=True)
+                    raise IsolationError(str(e)) from e
+                lease_expires = (time.time() if now is None else now) + effective_lease
+            else:
+                token = self.latest_token_by_run.get(run_id, 0) + 1
+            self._attempt_fds[aid] = ws_fd
             self.latest_token_by_run[run_id] = token
             for other in self.attempts.values():
                 if other.run_id == run_id and other.active:
                     other.active = False; other.lease_status = "superseded"
                     self.cancel_processes(other); self._close_attempt_fd(other)
-            a = Attempt(aid, run_id, ws, token, time.time(), baseline=baseline, excluded_files=excluded)
+            a = Attempt(aid, run_id, ws, token, time.time(), baseline=baseline, excluded_files=excluded,
+                        owner=self.owner_id if self._ownership is not None else None,
+                        lease_expires=lease_expires)
             self.attempts[aid] = a; return a
 
     def _verify_roots(self):
@@ -571,12 +717,35 @@ class Runner:
             try: os.close(fd)
             except OSError: pass
 
-    def expire(self, a):
+    def expire(self, a, now=None):
         with self._lock:
             self._own_attempt(a)
+            if self._ownership is not None:
+                # CAS on the exact generation: expiring a superseded
+                # attempt must not expire its successor (01R.10 N).
+                self._ownership.expire(a.run_id, a.fencing_token,
+                                       self.owner_id, a.attempt_id, now=now)
             a.active = False; a.lease_status = "expired"; self.cancel_processes(a)
             self._close_attempt_fd(a)
             self.log.append(f"expired:{a.attempt_id}")
+
+    def renew_attempt(self, a, lease_s=None, now=None):
+        """Extend a cross-process attempt lease (CAS). Fails if the
+        generation was superseded or the lease already expired -- an
+        expired owner must claim a new generation, never revive."""
+        with self._lock:
+            self._ensure_open(); self._own_attempt(a)
+            if self._ownership is None:
+                raise IsolationError(
+                    "renew_attempt requires ownership_db (cross-process mode)")
+            try:
+                a.lease_expires = self._ownership.renew(
+                    a.run_id, a.fencing_token, self.owner_id, a.attempt_id,
+                    lease_s=self.lease_s if lease_s is None else lease_s,
+                    now=now)
+            except self._FencingError as e:
+                raise IsolationError(str(e)) from e
+            return a.lease_expires
 
     def reap_inactive(self, remove_workspaces=False):
         """Drop superseded/expired attempts (01R.7 L5): closes any
@@ -602,6 +771,13 @@ class Runner:
     def _validate(self, a):
         self._ensure_open(); self._own_attempt(a)
         if not a.active or a.fencing_token != self.latest_token_by_run.get(a.run_id):
+            self.log.append(f"rejected-stale:{a.attempt_id}")
+            raise IsolationError("stale attempt")
+        if self._ownership is not None and not self._ownership.validate(
+                a.run_id, a.fencing_token, self.owner_id, a.attempt_id):
+            # Superseded/expired/closed by another process (or lease
+            # lapsed): persistent state, not local memory, decides.
+            a.active = False; a.lease_status = "superseded"
             self.log.append(f"rejected-stale:{a.attempt_id}")
             raise IsolationError("stale attempt")
 
@@ -682,7 +858,133 @@ class Runner:
                 raise IsolationError("promotion target contains a symbolic link")
         return target
 
+    def _promote_cross_process(self, a, name=None, allow_reuse=False):
+        """Immutable staging + transactional publication pointer (N).
+
+        The complete current workspace tree is snapshotted into a
+        unique staging directory that is never reused and is made
+        read-only before publication; then ONE SQLite transaction
+        re-checks ownership and swaps the pointer for `name`. The
+        pointer transaction is the linearization point: a publisher
+        superseded/expired while staging is rejected there and the
+        pointer does not move (its staging tree stays orphaned and
+        unreferenced); readers resolving the pointer see the whole old
+        tree or the whole new tree, never a torn mix. Returns the
+        changed+deleted list, like the in-process promote."""
+        import json as _json
+        self._verify_roots(); self._validate(a)
+        name = name or f"{a.run_id}-{a.attempt_id[:8]}"
+        rel = pathlib.Path(name)
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            raise IsolationError("promotion target must be a relative name under the promotion root")
+        pointer_name = "/".join(rel.parts)
+        d = self.diff_details(a)
+        # Snapshot the COMPLETE tree (not only changed files): the
+        # pointer must reference a self-contained publication.
+        ws_fd = self._attempt_fds[a.attempt_id]
+        snapshot = {}; snapshot_bytes = 0
+        for rel_file in _walk_files(ws_fd):
+            if _is_excluded(pathlib.Path(rel_file)):
+                raise IsolationError(f"refusing to promote excluded file: {rel_file}")
+            data = _safe_read_bytes(ws_fd, rel_file)
+            if _contains_private_key_material(data):
+                raise IsolationError(f"refusing to promote private-key material: {rel_file}")
+            snapshot_bytes += len(data)
+            if snapshot_bytes > MAX_PROMOTE_BYTES:
+                raise IsolationError("promotion exceeds snapshot size limit")
+            snapshot[rel_file] = data
+        if self.diff_details(a) != d:
+            raise IsolationError("workspace changed during promotion; retry")
+        self._validate(a)
+        run_key = hashlib.sha256(a.run_id.encode()).hexdigest()[:16]
+        staging_rel = (f".staging/{run_key}/"
+                       f"g{a.fencing_token}-{a.attempt_id}-{uuid.uuid4().hex}")
+        staging_parts = tuple(staging_rel.split("/"))
+        files_manifest = {rel_file: hashlib.sha256(data).hexdigest()
+                          for rel_file, data in sorted(snapshot.items())}
+        manifest_sha256 = hashlib.sha256(_json.dumps(
+            files_manifest, sort_keys=True).encode()).hexdigest()
+        target_fd = _open_chain(self._root_fds['promotion'], staging_parts,
+                                create=True)
+        try:
+            for rel_file, data in snapshot.items():
+                _safe_write_bytes(target_fd, rel_file, data)
+            _safe_write_bytes(target_fd, ".agentoria-promotion.json",
+                _json.dumps({"attempt_id": a.attempt_id, "run_id": a.run_id,
+                             "generation": a.fencing_token,
+                             "owner": self.owner_id, "status": "complete",
+                             "files": files_manifest,
+                             "manifest_sha256": manifest_sha256,
+                             "promoted_at": time.time()},
+                            sort_keys=True).encode())
+        finally:
+            os.close(target_fd)
+        staging_path = self.promotion_root.joinpath(*staging_parts)
+        # Immutable by construction (unique name, never written again)
+        # and read-only on disk as defense in depth. A same-user
+        # process can still chmod; this is not OS immutability.
+        for dirpath, _dirnames, filenames in os.walk(staging_path):
+            for filename in filenames:
+                os.chmod(pathlib.Path(dirpath) / filename, 0o444)
+        for dirpath, _dirnames, _filenames in os.walk(staging_path,
+                                                       topdown=False):
+            os.chmod(dirpath, 0o555)
+        try:
+            self._ownership.publish(
+                pointer_name, a.run_id, a.fencing_token, self.owner_id,
+                a.attempt_id, staging_rel, manifest_sha256,
+                allow_reuse=allow_reuse)
+        except self._FencingError as e:
+            self.log.append(f"rejected-stale:{a.attempt_id}")
+            raise IsolationError(str(e)) from e
+        changed = d["changed"] + d["deleted"]
+        self.log.append(f"promoted:{a.attempt_id}:{changed}")
+        return changed
+
+    def publication(self, name):
+        """Current publication pointer metadata for `name`, or None."""
+        if self._ownership is None:
+            raise IsolationError(
+                "publication requires ownership_db (cross-process mode)")
+        return self._ownership.publication("/".join(pathlib.Path(name).parts))
+
+    def resolve_publication(self, name, verify=True):
+        """Resolve `name` through the publication pointer to its
+        immutable staging tree. With verify=True the marker manifest
+        is recomputed against the files on disk, so a tampered or
+        torn staging tree is refused instead of served."""
+        import json as _json
+        pointer = self.publication(name)
+        if pointer is None:
+            return None
+        staging = (self.promotion_root / pointer["staging"]).resolve()
+        if self.promotion_root not in staging.parents:
+            raise IsolationError("publication staging escapes promotion root")
+        if verify:
+            try:
+                marker = _json.loads(
+                    (staging / ".agentoria-promotion.json").read_text())
+            except Exception as e:
+                raise IsolationError(
+                    f"publication marker unreadable: {e}") from e
+            if marker.get("manifest_sha256") != pointer["manifest_sha256"]:
+                raise IsolationError("publication manifest mismatch (pointer)")
+            files = marker.get("files") or {}
+            digest = hashlib.sha256(_json.dumps(
+                files, sort_keys=True).encode()).hexdigest()
+            if digest != pointer["manifest_sha256"]:
+                raise IsolationError("publication manifest mismatch (marker)")
+            for rel_file, expected in files.items():
+                data = _safe_read_bytes(staging, rel_file)
+                if hashlib.sha256(data).hexdigest() != expected:
+                    raise IsolationError(
+                        f"publication file tampered or torn: {rel_file}")
+        return staging
+
     def promote(self, a, name=None, allow_reuse=False):
+        if self._ownership is not None:
+            with self._lock:
+                return self._promote_cross_process(a, name, allow_reuse)
         with self._lock:
             """Promote changed/deleted files into promotion_root/<name> only.
             The caller cannot choose an arbitrary destination directory.

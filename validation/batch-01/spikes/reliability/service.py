@@ -5,7 +5,7 @@ per (job, tool key) and rejects stale/expired workers. It does NOT provide
 exactly-once external execution: a crash after an external side effect but
 before recording leaves the operation in 'unknown' state for reconciliation.
 """
-import hashlib, json, math, re, threading, time, uuid
+import hashlib, json, math, pathlib, re, threading, time, uuid
 _LEGACY_OLD_FORM = re.compile(r'legacy:(\d+)')
 import psutil
 from sqlalchemy import create_engine, select, update, text
@@ -66,6 +66,304 @@ def _valid_lease(lease_s, maximum=MAX_LEASE_S):
     if isinstance(lease_s, bool) or not isinstance(lease_s,(int,float)) or not math.isfinite(lease_s) or lease_s <= 0 or lease_s > maximum:
         raise ValueError(f'lease_s must be positive, finite, and <= {maximum:g} seconds')
 
+# --- Schema fingerprint, verified read-only (01R.10 Checkpoint O) ---
+# Previous verification (M5/N4) checked table/column presence and the
+# NAMES of a few constraints: a database with CHECK (1) under the right
+# name, an extra table/column/trigger, changed column types/defaults,
+# or a dropped index was accepted. Now the whole schema is reduced to
+# a canonical structure (tables; columns with type affinity, nullability,
+# PK position and default; foreign keys; unique column sets; check
+# constraint name+normalized SQL; non-auto indexes; views/triggers;
+# WITHOUT ROWID/STRICT options) and fingerprinted with sha256. Exactly
+# two provenances are accepted, each an explicit expected structure:
+# 'create_all' (fresh bootstrap from the models) and 'migrated'
+# (Alembic head), which differ only in the enumerated nullability /
+# server-default allowances below -- historical migration shape, named
+# here rather than silently tolerated. Anything else is refused with a
+# structural diff. Verification of an existing database opens it with
+# SQLite mode=ro + query_only: it cannot create the file, a journal, or
+# mutate schema/data, and a refused database is left byte-identical.
+_MIGRATED_NULLABLE = {
+    ('jobs', 'status'), ('jobs', 'fencing_token'),
+    ('attempts', 'job_id'), ('attempts', 'worker'),
+    ('attempts', 'fencing_token'), ('attempts', 'status'),
+    ('events', 'job_id'), ('events', 'kind'), ('events', 'detail'),
+    ('ledger_entries', 'kind'), ('ledger_entries', 'amount_cents'),
+    ('ledger_entries', 'note'),
+    ('tool_results', 'job_id'), ('tool_results', 'status'),
+    ('tool_results', 'output'), ('tool_results', 'tool_key'),
+    ('tool_results', 'payload_hash'),
+}
+_MIGRATED_DEFAULTS = {
+    ('budget_config', 'currency'): 'USD',
+    ('budget_config', 'status'): 'active',
+    ('budget_config', 'updated_at'): '0',
+    ('ledger_quarantine', 'reason'): '',
+    ('ledger_quarantine', 'quarantined_at'): '0',
+    ('tool_results', 'tool_key'): '',
+    ('tool_results', 'payload_hash'): '',
+}
+
+def _type_affinity(declared):
+    t = (declared or '').upper()
+    if 'INT' in t: return 'INTEGER'
+    if any(x in t for x in ('CHAR', 'CLOB', 'TEXT')): return 'TEXT'
+    if 'BLOB' in t or not t: return 'BLOB'
+    if any(x in t for x in ('REAL', 'FLOA', 'DOUB')): return 'REAL'
+    return 'NUMERIC'
+
+def _norm_default(value):
+    if value is None: return None
+    v = str(value).strip()
+    while len(v) >= 2 and v[0] == '(' and v[-1] == ')':
+        v = v[1:-1].strip()
+    if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+        v = v[1:-1].replace("''", "'")
+    return v
+
+def _norm_check_sql(sql):
+    v = re.sub(r'["`\[\]]', '', str(sql)).lower()
+    v = re.sub(r'\s+', ' ', v).strip()
+    # Strip redundant outer parentheses wrapping the whole expression.
+    while len(v) >= 2 and v[0] == '(' and v[-1] == ')':
+        depth = 0; wraps = True; in_str = False
+        for i, ch in enumerate(v):
+            if ch == "'": in_str = not in_str
+            elif not in_str and ch == '(': depth += 1
+            elif not in_str and ch == ')':
+                depth -= 1
+                if depth == 0 and i != len(v) - 1:
+                    wraps = False; break
+        if not wraps or depth != 0: break
+        v = v[1:-1].strip()
+    return v
+
+def _parse_checks(table_sql):
+    """[(name, normalized_sql)] for CHECK constraints in a CREATE TABLE."""
+    checks = []; claimed = []
+    for m in re.finditer(r'CONSTRAINT\s+"?(\w+)"?\s+CHECK\s*\(',
+                         table_sql, re.IGNORECASE):
+        start = m.end() - 1; claimed.append(start)
+        checks.append((m.group(1), _balanced(table_sql, start)))
+    for m in re.finditer(r'\bCHECK\s*\(', table_sql, re.IGNORECASE):
+        start = m.end() - 1
+        if start not in claimed:
+            checks.append(('', _balanced(table_sql, start)))
+    return sorted([name, _norm_check_sql(sql)] for name, sql in checks)
+
+def _balanced(sql, start):
+    depth = 0; in_str = False
+    for i in range(start, len(sql)):
+        ch = sql[i]
+        if ch == "'": in_str = not in_str
+        elif not in_str and ch == '(': depth += 1
+        elif not in_str and ch == ')':
+            depth -= 1
+            if depth == 0:
+                return sql[start + 1:i]
+    return sql[start + 1:]
+
+def _canonical_schema(conn):
+    """Canonical schema structure from a sqlite3 connection (read-only
+    use). alembic_version/sqlite_sequence are excluded here; the
+    Alembic head is checked separately."""
+    tables = {}
+    rows = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%'").fetchall()
+    views = sorted(r[1] for r in rows if r[0] == 'view')
+    triggers = sorted(r[1] for r in rows if r[0] == 'trigger')
+    for _type, name, _tbl, sql in rows:
+        if _type != 'table' or name == 'alembic_version':
+            continue
+        columns = []
+        for _cid, cname, ctype, notnull, dflt, pk in conn.execute(
+                f'PRAGMA table_info("{name}")'):
+            columns.append([cname, _type_affinity(ctype),
+                            1 if (notnull or pk) else 0, int(pk),
+                            _norm_default(dflt)])
+        columns.sort()
+        fk_groups = {}
+        for fid, seq, ref_table, from_col, to_col, on_update, on_delete, _m \
+                in conn.execute(f'PRAGMA foreign_key_list("{name}")'):
+            group = fk_groups.setdefault(
+                fid, [[], ref_table, [], on_update, on_delete])
+            group[0].append((seq, from_col)); group[2].append((seq, to_col))
+        fks = sorted([[c for _s, c in sorted(g[0])], g[1],
+                       [c for _s, c in sorted(g[2])], g[3], g[4]]
+                      for g in fk_groups.values())
+        uniques = []; indexes = []
+        for row in conn.execute(f'PRAGMA index_list("{name}")'):
+            # seq, name, unique, origin, partial (older SQLite: 4 cols)
+            iname, unique, origin = row[1], row[2], row[3]
+            partial = row[4] if len(row) > 4 else 0
+            cols = [r[2] for r in sorted(
+                conn.execute(f'PRAGMA index_info("{iname}")'))]
+            if unique and origin in ('u', 'c'):
+                uniques.append(cols)
+            if origin == 'c':
+                indexes.append([iname, cols, int(unique), int(partial)])
+        upper = (sql or '').upper()
+        tables[name] = {
+            'columns': columns, 'foreign_keys': fks,
+            'uniques': sorted(uniques), 'checks': _parse_checks(sql or ''),
+            'indexes': sorted(indexes),
+            'without_rowid': 'WITHOUT ROWID' in upper,
+            'strict': bool(re.search(r'\)\s*STRICT\s*$', upper.strip())),
+        }
+    return {'tables': tables, 'views': views, 'triggers': triggers}
+
+def _expected_schema(provenance):
+    """Expected canonical structure for one accepted provenance."""
+    from sqlalchemy import CheckConstraint, UniqueConstraint
+    tables = {}
+    for table in Base.metadata.sorted_tables:
+        columns = []
+        for col in table.columns:
+            affinity = ('TEXT' if col.type.python_type is str else
+                        'INTEGER' if col.type.python_type is int else
+                        'REAL' if col.type.python_type is float else 'BLOB')
+            nullable = col.nullable
+            default = None
+            if col.server_default is not None:
+                default = _norm_default(str(col.server_default.arg))
+            if provenance == 'migrated':
+                if (table.name, col.name) in _MIGRATED_NULLABLE:
+                    nullable = True
+                if (table.name, col.name) in _MIGRATED_DEFAULTS:
+                    default = _MIGRATED_DEFAULTS[(table.name, col.name)]
+            columns.append([col.name, affinity,
+                            0 if nullable and not col.primary_key else 1,
+                            1 if col.primary_key else 0, default])
+        columns.sort()
+        fks = []
+        for col in table.columns:
+            for fk in col.foreign_keys:
+                fks.append([[col.name], fk.column.table.name,
+                            [fk.column.name], 'NO ACTION', 'NO ACTION'])
+        uniques = [[c.name] for c in table.columns if c.unique]
+        checks = []
+        for constraint in table.constraints:
+            if isinstance(constraint, UniqueConstraint):
+                uniques.append([c.name for c in constraint.columns])
+            elif isinstance(constraint, CheckConstraint):
+                checks.append([constraint.name or '',
+                               _norm_check_sql(str(constraint.sqltext))])
+        indexes = [[f'ix_{table.name}_{c.name}', [c.name], 0, 0]
+                   for c in table.columns if c.index]
+        tables[table.name] = {
+            'columns': columns, 'foreign_keys': sorted(fks),
+            'uniques': [list(u) for u in sorted({tuple(u) for u in uniques})],
+            'checks': sorted(checks),
+            'indexes': sorted(indexes),
+            'without_rowid': False, 'strict': False,
+        }
+    return {'tables': tables, 'views': [], 'triggers': []}
+
+def _fingerprint_of(canonical):
+    return hashlib.sha256(json.dumps(
+        canonical, sort_keys=True).encode()).hexdigest()
+
+EXPECTED_SCHEMA_FINGERPRINTS = {
+    provenance: _fingerprint_of(_expected_schema(provenance))
+    for provenance in ('create_all', 'migrated')
+}
+
+def _schema_problems(actual, expected):
+    problems = []
+    a_tables, e_tables = actual['tables'], expected['tables']
+    for name in sorted(set(e_tables) - set(a_tables)):
+        problems.append(f'missing table {name}')
+    for name in sorted(set(a_tables) - set(e_tables)):
+        problems.append(f'unexpected table {name}')
+    for name in sorted(set(a_tables) & set(e_tables)):
+        a, e = a_tables[name], e_tables[name]
+        a_cols = {c[0]: c for c in a['columns']}
+        e_cols = {c[0]: c for c in e['columns']}
+        for col in sorted(set(e_cols) - set(a_cols)):
+            problems.append(f'table {name} missing column {col}')
+        for col in sorted(set(a_cols) - set(e_cols)):
+            problems.append(f'table {name} unexpected column {col}')
+        for col in sorted(set(a_cols) & set(e_cols)):
+            if a_cols[col] != e_cols[col]:
+                problems.append(
+                    f'table {name} column {col} differs: '
+                    f'actual {a_cols[col][1:]} != expected {e_cols[col][1:]}')
+        for field in ('foreign_keys', 'uniques', 'checks', 'indexes',
+                      'without_rowid', 'strict'):
+            if a[field] != e[field]:
+                problems.append(
+                    f'table {name} {field} differ: actual {a[field]} '
+                    f'!= expected {e[field]}')
+    if actual['views'] != expected['views']:
+        problems.append(f"unexpected views {actual['views']}")
+    if actual['triggers'] != expected['triggers']:
+        problems.append(f"unexpected triggers {actual['triggers']}")
+    return problems
+
+def compute_schema_fingerprint(db_path):
+    """Read-only schema fingerprint of an existing SQLite database.
+    Opens mode=ro + query_only; never creates or mutates the file."""
+    import sqlite3 as _sqlite3
+    uri = 'file:' + str(db_path).replace('?', '%3f') + '?mode=ro'
+    conn = _sqlite3.connect(uri, uri=True)
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        return _fingerprint_of(_canonical_schema(conn))
+    finally:
+        conn.close()
+
+def _verify_schema_readonly(db_path):
+    """Verify an existing database against the accepted fingerprints,
+    read-only. Returns the fingerprint; raises SchemaError with the
+    structural diff (and leaves the file byte-identical) otherwise."""
+    import sqlite3 as _sqlite3
+    uri = 'file:' + str(db_path).replace('?', '%3f') + '?mode=ro'
+    try:
+        conn = _sqlite3.connect(uri, uri=True)
+    except _sqlite3.Error as e:
+        raise SchemaError(f'cannot open database read-only: {e}; '
+                          'check the database path/permissions') from e
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        try:
+            canonical = _canonical_schema(conn)
+            fingerprint = _fingerprint_of(canonical)
+            problems = []
+            if fingerprint not in EXPECTED_SCHEMA_FINGERPRINTS.values():
+                candidates = [_schema_problems(
+                    canonical, _expected_schema(p))
+                    for p in EXPECTED_SCHEMA_FINGERPRINTS]
+                problems = min(candidates, key=len)
+            has_alembic = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                "AND name='alembic_version'").fetchone()[0]
+            if has_alembic:
+                cols = [r[1] for r in conn.execute(
+                    'PRAGMA table_info("alembic_version")')]
+                versions = [r[0] for r in conn.execute(
+                    'SELECT version_num FROM alembic_version')] \
+                    if cols == ['version_num'] else []
+                if versions != [EXPECTED_ALEMBIC_HEAD]:
+                    problems.append(
+                        f'alembic revision {versions} != expected head '
+                        f'{EXPECTED_ALEMBIC_HEAD!r}')
+        except _sqlite3.Error as e:
+            raise SchemaError(
+                f'cannot verify database schema read-only: {e}') from e
+    finally:
+        conn.close()
+    if problems:
+        raise SchemaError(
+            'database schema fingerprint mismatch ('
+            + '; '.join(problems)
+            + f'); fingerprint {fingerprint} is neither the create_all '
+              f'nor migrated-head schema -- opening a Store never '
+              'mutates an existing schema; run Alembic migrations '
+              '(upgrade head) or use a fresh database')
+    return fingerprint
+
+
 class Store:
     def __init__(self, url, budget_cents=None, bootstrap_schema=None):
         """Open a store without silently mutating schema (01R.7 M5).
@@ -97,7 +395,8 @@ class Store:
         def _fk_on(dbapi_conn, _record):
             cur = dbapi_conn.cursor()
             cur.execute('PRAGMA foreign_keys=ON'); cur.close()
-        self._verify_or_bootstrap_schema(bootstrap_schema)
+        self.schema_fingerprint = self._verify_or_bootstrap_schema(
+            bootstrap_schema, url)
         self.S = sessionmaker(bind=self.engine, expire_on_commit=False)
         self._reserve_lock = threading.Lock()
         if budget_cents is not None:
@@ -107,75 +406,32 @@ class Store:
             elif existing['amount_cents'] != budget_cents:
                 raise LedgerError('persisted budget differs; constructor cannot override trusted budget state')
 
-    def _verify_or_bootstrap_schema(self, bootstrap_schema):
-        from sqlalchemy import inspect as _inspect
-        from sqlalchemy.exc import SQLAlchemyError
-        try:
-            insp = _inspect(self.engine)
-            existing = set(insp.get_table_names())
-        except SQLAlchemyError as e:
-            raise SchemaError(f'cannot open database: {type(e).__name__}; '
-                              'check the database path/permissions') from e
-        expected = {t.name: {c.name for c in t.columns}
-                    for t in Base.metadata.sorted_tables}
-        if not existing:
+    def _verify_or_bootstrap_schema(self, bootstrap_schema, url):
+        """Fingerprint-verify an existing DB read-only, or bootstrap a
+        fresh one (01R.10 O). Returns the schema fingerprint.
+
+        An existing non-empty database is verified with SQLite
+        mode=ro BEFORE the engine ever connects: verification cannot
+        create the file/journal or mutate anything, and a mismatched
+        schema is refused byte-identical. Table creation happens only
+        on a completely empty database (or :memory:), after which the
+        created schema is itself fingerprint-verified."""
+        from sqlalchemy.engine import make_url
+        database = make_url(url).database
+        if database in (None, '', ':memory:'):
             if bootstrap_schema is False:
                 raise SchemaError('database is empty and bootstrap_schema=False; '
                                   'run Alembic migrations (upgrade head) first')
             Base.metadata.create_all(self.engine)
-            return
-        problems = []
-        for table, cols in sorted(expected.items()):
-            if table not in existing:
-                problems.append(f'missing table {table}')
-            else:
-                have = {c['name'] for c in insp.get_columns(table)}
-                missing = sorted(cols - have)
-                if missing:
-                    problems.append(f'table {table} missing columns {missing}')
-        # Constraints are part of the shape (01R.8 N4): a DB with the
-        # right columns but no check/unique constraints or FK was
-        # previously accepted, and duplicate idempotency keys / negative
-        # reserved rows could then be inserted. Unique NAMES differ
-        # between create_all and migrated DBs, so compare column sets.
-        def _checks(table):
-            return {c['name'] for c in insp.get_check_constraints(table)} \
-                if table in existing else set()
-        def _uniques(table):
-            return {tuple(u['column_names'])
-                    for u in insp.get_unique_constraints(table)} \
-                if table in existing else set()
-        for table, required in (
-                ('ledger_entries', {'ck_ledger_amount_by_kind'}),
-                ('budget_config', {'ck_budget_positive', 'ck_budget_status',
-                                   'ck_budget_currency'})):
-            missing = sorted(required - _checks(table))
-            if missing:
-                problems.append(f'table {table} missing check constraints {missing}')
-        for table, required in (
-                ('ledger_entries', {('idempotency_key',), ('legacy_entry_id',)}),
-                ('tool_results', {('job_id', 'tool_key')})):
-            missing = sorted(required - _uniques(table))
-            if missing:
-                problems.append(f'table {table} missing unique constraints {missing}')
-        if 'attempts' in existing:
-            fks = {(tuple(f['constrained_columns']), f['referred_table'])
-                   for f in insp.get_foreign_keys('attempts')}
-            if (('job_id',), 'jobs') not in fks:
-                problems.append('table attempts missing foreign key job_id -> jobs')
-        if 'alembic_version' in existing:
-            with self.engine.connect() as conn:
-                versions = [r[0] for r in conn.execute(
-                    text('SELECT version_num FROM alembic_version')).all()]
-            if versions != [EXPECTED_ALEMBIC_HEAD]:
-                problems.append(f'alembic revision {versions} != expected head '
-                                f'{EXPECTED_ALEMBIC_HEAD!r}')
-        if problems:
-            raise SchemaError(
-                'database schema is unmigrated or partially migrated ('
-                + '; '.join(problems)
-                + '); opening a Store never mutates an existing schema -- '
-                  'run Alembic migrations (upgrade head) or use a fresh database')
+            return EXPECTED_SCHEMA_FINGERPRINTS['create_all']
+        path = pathlib.Path(database)
+        if not path.exists() or path.stat().st_size == 0:
+            if bootstrap_schema is False:
+                raise SchemaError('database is empty and bootstrap_schema=False; '
+                                  'run Alembic migrations (upgrade head) first')
+            Base.metadata.create_all(self.engine)
+            return _verify_schema_readonly(path)
+        return _verify_schema_readonly(path)
 
     def create_job(self):
         jid = str(uuid.uuid4())
@@ -534,7 +790,8 @@ class Store:
                     conn.rollback(); raise
 
     @staticmethod
-    def _totals_conn(conn, reservation_id=None, scope=None):
+    def _totals_conn(conn, reservation_id=None, scope=None,
+                     exclude_legacy=False):
         # Exact summation in Python, never SQL SUM (01R.9 D1, see
         # ledger_totals): cumulative int64 history must not overflow.
         q = 'SELECT kind, amount_cents FROM ledger_entries'
@@ -543,6 +800,8 @@ class Store:
             where.append('reservation_id = :r'); args['r'] = reservation_id
         if scope is not None:
             where.append('scope = :scope'); args['scope'] = scope
+        if exclude_legacy:
+            where.append('legacy_ungrouped = 0')
         if where: q += ' WHERE ' + ' AND '.join(where)
         totals = {}
         for kind, amount in conn.execute(text(q), args):
@@ -555,18 +814,110 @@ class Store:
         return held + t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
 
     @classmethod
-    def _effective_committed(cls, conn, scope='global'):
-        # Negative legacy history must never create budget headroom (01R.4):
-        # a legacy deficit offsets committed permanently for budget checks.
-        # Legacy history belongs to 'global' only (L2), so the offset
-        # applies only there; other scopes count only their own entries.
-        legacy = {}
-        for kind, amount in conn.execute(text(
-                'SELECT kind, amount_cents FROM ledger_entries '
-                'WHERE legacy_ungrouped=1')):
-            legacy[kind] = legacy.get(kind, 0) + int(amount)
-        offset = max(0, -cls._committed(legacy)) if scope == 'global' else 0
-        return cls._committed(cls._totals_conn(conn, scope=scope)) + offset
+    def _legacy_conservative_cents(cls, conn):
+        """Conservative budget contribution of ungrouped legacy history
+        (01R.10 Checkpoint O).
+
+        Multi-row legacy history is UNGROUPED: nothing proves that a
+        released/refunded/negative-adjustment row offsets the specific
+        reserved/actual rows it is netted against in raw totals, so
+        netting it before owner review can manufacture budget headroom
+        (e.g. legacy reserved 100 + released 100 + actual 40 nets to
+        40, but the release may belong to a different, missing hold).
+        Policy: while ANY legacy row still requires reconciliation,
+        only positive contributions count (reserved/actual/positive
+        adjustment); credits count as zero. Once the owner has
+        acknowledged every legacy entry (reconcile_legacy_entry --
+        an explicit review decision), the net legacy history is
+        accepted, still floored at zero so a legacy deficit can never
+        create headroom (01R.4)."""
+        rows = conn.execute(text(
+            'SELECT kind, amount_cents, reconciliation_required '
+            'FROM ledger_entries WHERE legacy_ungrouped=1')).all()
+        if any(r[2] for r in rows):
+            return sum(int(amount) for kind, amount, _req in rows
+                       if amount is not None and int(amount) > 0
+                       and kind in ('reserved', 'actual', 'adjustment'))
+        totals = {}
+        for kind, amount, _req in rows:
+            totals[kind] = totals.get(kind, 0) + int(amount)
+        return max(0, cls._committed(totals))
+
+    @staticmethod
+    def _quarantine_uncertainty(conn):
+        """(finite_reserve_cents, unbounded_rows) for quarantined rows.
+
+        Quarantined rows (migration 0004) were previously EXCLUDED
+        from committed entirely, so a quarantined row that represented
+        real spend silently created budget headroom. Conservative
+        policy (01R.10 O): each quarantined row reserves
+        abs(amount_cents) of budget uncertainty until the owner
+        resolves it (corrected re-admission / operator removal -- never
+        silently). A row whose amount is NULL or non-integer has
+        UNBOUNDED uncertainty: new financial operations fail closed
+        until it is resolved, while recording real costs of
+        pre-existing holds remains possible and is flagged."""
+        exists = conn.execute(text(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name='ledger_quarantine'")).scalar()
+        if not exists:
+            return 0, 0
+        finite = 0; unbounded = 0
+        for (amount,) in conn.execute(text(
+                'SELECT amount_cents FROM ledger_quarantine')):
+            if _is_int(amount):
+                finite += abs(amount)
+            else:
+                unbounded += 1
+        return finite, unbounded
+
+    @classmethod
+    def _effective_committed_detail(cls, conn, scope='global'):
+        """(effective_committed_cents, quarantine_unbounded_rows).
+        Legacy/quarantine uncertainty belongs to 'global' only (L2);
+        other scopes count only their own entries."""
+        if scope != 'global':
+            return cls._committed(cls._totals_conn(conn, scope=scope)), 0
+        base = cls._committed(cls._totals_conn(
+            conn, scope=scope, exclude_legacy=True))
+        finite, unbounded = cls._quarantine_uncertainty(conn)
+        return (base + cls._legacy_conservative_cents(conn) + finite,
+                unbounded)
+
+    @classmethod
+    def _effective_committed(cls, conn, scope='global',
+                             allow_unbounded=False):
+        value, unbounded = cls._effective_committed_detail(conn, scope)
+        if unbounded and not allow_unbounded:
+            raise LedgerError(
+                f'{unbounded} quarantined ledger row(s) have unbounded '
+                'amount uncertainty; resolve quarantine before new '
+                'financial operations (fail-closed, 01R.10 O)')
+        return value
+
+    def effective_committed_cents(self, scope='global'):
+        """Budget-enforcement committed amount (conservative legacy +
+        quarantine uncertainty included), as opposed to the raw
+        committed_cents() accounting total. Raises LedgerError while
+        unbounded quarantine uncertainty is unresolved."""
+        _valid_scope(scope)
+        with self.engine.connect() as conn:
+            return self._effective_committed(conn, scope)
+
+    def budget_uncertainty(self, scope='global'):
+        """Owner-visible breakdown of the conservative reserves that
+        effective_committed_cents adds over raw committed."""
+        _valid_scope(scope)
+        if scope != 'global':
+            return {'legacy_conservative_cents': 0,
+                    'quarantine_reserve_cents': 0,
+                    'quarantine_unbounded_rows': 0}
+        with self.engine.connect() as conn:
+            finite, unbounded = self._quarantine_uncertainty(conn)
+            return {'legacy_conservative_cents':
+                        self._legacy_conservative_cents(conn),
+                    'quarantine_reserve_cents': finite,
+                    'quarantine_unbounded_rows': unbounded}
 
     def committed_cents(self, scope=None):
         if scope is not None: _valid_scope(scope)
@@ -745,12 +1096,16 @@ class Store:
             # M2: a closed budget still records the real cost of a
             # pre-existing hold; overage is flagged, never dropped.
             budget_amount, status = self._budget_conn(conn, scope, allow_closed=True)
-            after = self._effective_committed(conn, scope) - held + actual_cents
-            note = ''
+            effective, unbounded = self._effective_committed_detail(conn, scope)
+            after = effective - held + actual_cents
+            note = 'quarantine-unresolved' if unbounded else ''
             if after > budget_amount:
-                if status == 'active':
+                if status == 'active' and not unbounded:
                     raise BudgetExceeded('settlement would exceed budget')
-                note = 'overage:closed-budget'
+                # Real cost is never dropped (M2): closed budget or
+                # unbounded quarantine uncertainty records + flags.
+                note = ('overage:closed-budget' if status != 'active'
+                        else 'overage:quarantine-unresolved')
             self._insert(conn, 'actual', actual_cents, rid=rid, scope=scope, note=note)
             self._insert(conn, 'released_reservation', held, rid=rid, scope=scope)
             return rid
@@ -823,11 +1178,13 @@ class Store:
             if net + delta_cents < 0:
                 raise LedgerError('adjustment would make reservation net negative')
             budget_amount, status = self._budget_conn(conn, scope, allow_closed=True)
-            note = ''
-            if self._effective_committed(conn, scope) + delta_cents > budget_amount:
-                if status == 'active':
+            effective, unbounded = self._effective_committed_detail(conn, scope)
+            note = 'quarantine-unresolved' if unbounded else ''
+            if effective + delta_cents > budget_amount:
+                if status == 'active' and not unbounded:
                     raise BudgetExceeded('adjustment would exceed budget')
-                note = 'overage:closed-budget'  # M2: record + flag
+                note = ('overage:closed-budget' if status != 'active'
+                        else 'overage:quarantine-unresolved')
             self._insert(conn, 'adjustment', delta_cents, rid=rid,
                          idem=idempotency_key, scope=scope, note=note)
             return rid

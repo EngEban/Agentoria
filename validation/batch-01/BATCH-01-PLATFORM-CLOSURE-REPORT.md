@@ -81,3 +81,14 @@ invariants, reproducibility, gateway contract.
 UNVERIFIED: Windows runtime, PostgreSQL, live providers, Cargo.lock.
 BLOCKED: OS isolation, untrusted execution, Windows packaging, CI
 evidence, Foundation Validation.
+
+## Checkpoint N/O addendum (01R.10 continuation)
+N: persistent cross-process Runner fencing (SQLite ownership,
+monotonic generation, CAS claim/renew/expire) + immutable staging /
+transactional publication pointer, spawn-tested. O: conservative
+legacy multi-row/quarantine budget policy, read-only whole-schema
+fingerprint verification, gateway metadata deep immutability, and
+explicit secret-ingestion policy table/tests. Detail and limits in
+REMEDIATION-TRACKING-FINAL.md (Checkpoint N/O evidence).
+Recommendation unchanged: NOT READY — Windows/Tauri runtime,
+AppContainer OS isolation and CI evidence remain BLOCKED. No merge.
