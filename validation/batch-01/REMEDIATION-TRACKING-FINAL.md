@@ -172,7 +172,7 @@ stated instead of inventing detail.
   unknown → resolved both ways, conflicting resolution refused, leaked
   hold expires and frees headroom exactly once.
 
-### M7 — Gateway validation does not enforce its contract — OPEN
+### M7 — Gateway validation does not enforce its contract — FIXED (Checkpoint B)
 - Components: `spikes/model-gateway/gateway.py` (`Gateway._validate`,
   `Adapter.generate`), `test_gateway.py`.
 - Verified in code: `_validate` checks identity, structured-is-dict-if-
@@ -187,7 +187,7 @@ stated instead of inventing detail.
   non-negative latency, text type. Tests: adversarial fake adapters
   returning each violation; valid mocks still pass.
 
-### M8 — Two integration tests pass for the wrong reason — OPEN
+### M8 — Two integration tests pass for the wrong reason — FIXED (Checkpoint B)
 - Components: `spikes/local-api-security/test_security.py`
   (`test_occupied_port_fails`), `spikes/python-sidecars/tests/test_backend.py`
   (`test_duplicate_and_ambiguous_headers_rejected`).

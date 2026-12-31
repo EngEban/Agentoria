@@ -94,9 +94,22 @@ def main():
     if a.host!="127.0.0.1": raise SystemExit("only 127.0.0.1 is allowed")
     port=a.port
     if a.stdio_config:
+        # Clean, secret-free config errors (01R.7 L6): malformed JSON,
+        # non-object config, missing/wrong-typed fields and bool/float/
+        # string ports are refused with one line, never a traceback and
+        # never echoing config content (which contains the secret).
         raw=sys.stdin.readline(65537)
-        if len(raw)>65536: raise SystemExit("config too large")
-        cfg=json.loads(raw); SESSION_SECRET=cfg["sessionSecret"]; port=int(cfg.get("port",port))
+        if len(raw)>65536: raise SystemExit("invalid stdio config: too large")
+        try: cfg=json.loads(raw)
+        except Exception: raise SystemExit("invalid stdio config: not JSON") from None
+        if not isinstance(cfg,dict): raise SystemExit("invalid stdio config: expected a JSON object")
+        secret=cfg.get("sessionSecret")
+        if not isinstance(secret,str): raise SystemExit("invalid stdio config: sessionSecret must be a string")
+        SESSION_SECRET=secret
+        cfg_port=cfg.get("port",port)
+        if isinstance(cfg_port,bool) or not isinstance(cfg_port,int):
+            raise SystemExit("invalid stdio config: port must be an integer")
+        port=cfg_port
     else:
         SESSION_SECRET=os.environ.get("AGENTORIA_VALIDATION_SESSION","")
     if not isinstance(port,int) or isinstance(port,bool) or not 1<=port<=65535: raise SystemExit("explicit valid port required")
