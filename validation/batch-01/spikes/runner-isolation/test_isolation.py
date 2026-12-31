@@ -179,3 +179,63 @@ def test_write_preserves_mode_and_content(env):
  p=a.workspace/'app.py'; p.chmod(0o640)
  r.write(a,'app.py','changed\n')
  assert p.read_text()=='changed\n'; assert oct(p.stat().st_mode & 0o777)=='0o640'
+
+# --- Batch 01R.6 Checkpoint A / H1: layered secret-seeding policy ---
+def test_h1_original_attack_scenario_not_reproducible(env):
+ r,orig,tmp=env
+ # The exact audit bypasses: ordinary names the old denylist seeded.
+ for name in ['prod.env','config.env','id_dsa','auth_token.json','service-account.json']:
+  (orig/name).write_text('SECRET-VALUE\n')
+ (orig/'secrets').mkdir(); (orig/'secrets/nested.txt').write_text('SECRET-VALUE\n')
+ (orig/'credentials').mkdir(); (orig/'credentials/aws.txt').write_text('SECRET-VALUE\n')
+ a=r.create_attempt('run')
+ for name in ['prod.env','config.env','id_dsa','auth_token.json','service-account.json',
+              'secrets/nested.txt','credentials/aws.txt']:
+  assert not (a.workspace/name).exists(), name
+  assert name.split('/')[0] in a.excluded_files or name in a.excluded_files, (name,a.excluded_files)
+ # And the agent cannot recreate/read them inside the workspace either.
+ for name in ['prod.env','id_dsa','auth_token.json','secrets/x.txt','credentials/x.txt']:
+  with pytest.raises(IsolationError): r.write(a,name,'x')
+  with pytest.raises(IsolationError): r.read(a,name)
+ assert (a.workspace/'app.py').exists()  # legitimate seeding unaffected
+def test_h1_adversarial_name_matrix(env):
+ r,orig,tmp=env
+ rejected=['PROD.ENV','Config.Env','id_rsa','id_ecdsa.pub','id_ed25519','api_key.txt',
+  'api-key.json','apikey.txt','client_secret.json','access-token.yaml','refresh_token.txt',
+  'private.key','cert.pem','store.p12','keystore.jks','kubeconfig','prod.kubeconfig',
+  '.env.local','.envrc','.npmrc','.hidden.txt','.config/settings.json','config.env.bak',
+  'prod.env~','aws-credentials','my-password.txt','token.json','auth.json','auth.yaml',
+  'deep/nested/secrets/a.py','prod-secrets/a.py','app/credentials/db.txt','.ssh/config',
+  'firebase-adminsdk-abc123.json','wallet.dat','backup.keystore','env.production']
+ accepted=['app.py','README.md','config.py','settings.json','auth.py','tokenizer.py',
+  'docs/tokenizer.md','environment.py','env_utils.py','identity.py','keyboard.py',
+  'monkey.py','account.py','service.py','data.csv','notes.txt','.gitignore',
+  '.editorconfig','src/main.rs','Makefile','Dockerfile']
+ for name in rejected:
+  p=orig/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('SECRET-VALUE\n')
+ for name in accepted:
+  p=orig/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('ok\n')
+ a=r.create_attempt('run')
+ for name in rejected:
+  assert not (a.workspace/name).exists(), name
+ for name in accepted:
+  assert (a.workspace/name).exists(), name
+def test_h1_private_key_content_refused_under_any_name(env):
+ r,orig,tmp=env
+ (orig/'notes.txt').write_text('-----BEGIN OPENSSH PRIVATE KEY-----\nZm9v\n-----END OPENSSH PRIVATE KEY-----\n')
+ (orig/'data.bin.txt').write_text('-----BEGIN RSA PRIVATE KEY-----\nZm9v\n')
+ a=r.create_attempt('run')
+ assert not (a.workspace/'notes.txt').exists() and 'notes.txt' in a.excluded_files
+ assert not (a.workspace/'data.bin.txt').exists()
+ with pytest.raises(IsolationError):
+  r.write(a,'innocent.txt','-----BEGIN PRIVATE KEY-----\nZm9v\n')
+ # Planted directly in the workspace (bypassing write): promotion refuses.
+ (a.workspace/'planted.txt').write_text('-----BEGIN EC PRIVATE KEY-----\nZm9v\n')
+ with pytest.raises(IsolationError): r.promote(a,'stage')
+ assert not (r.promotion_root/'stage/planted.txt').exists()
+def test_h1_excluded_files_recorded_for_owner_review(env):
+ r,orig,tmp=env
+ (orig/'prod.env').write_text('SECRET-VALUE\n'); (orig/'secrets').mkdir()
+ (orig/'secrets/a.txt').write_text('SECRET-VALUE\n')
+ a=r.create_attempt('run')
+ assert 'prod.env' in a.excluded_files and 'secrets' in a.excluded_files

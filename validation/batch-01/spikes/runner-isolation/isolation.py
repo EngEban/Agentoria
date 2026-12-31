@@ -23,18 +23,138 @@ import fnmatch, hashlib, math, os, pathlib, shutil, stat as _stat, subprocess, t
 class IsolationError(Exception):
     pass
 
-# Explicit source-workspace copy policy: never seeded into an attempt.
-EXCLUDED_COMPONENTS = {".git", ".ssh", ".aws", ".gnupg", "__pycache__", "node_modules", ".venv", ".kube", ".docker", ".azure", "gcloud"}
-EXCLUDED_NAME_PATTERNS = [".env", ".env.*", ".envrc", ".npmrc", ".pypirc",
-                          ".git-credentials", "kubeconfig", "auth.json",
-                          "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk", "*.keystore",
-                          "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*",
-                          "*secret*", "*.token", ".netrc"]
+# --- Source-workspace seeding policy (Batch 01R.6, H1) ---
+# Layered, default-deny-sensitive policy. A plain denylist of exact names
+# was bypassable by ordinary names (prod.env, id_dsa, auth_token.json,
+# service-account.json, anything under secrets/ or credentials/), so
+# exclusion is decided by *classes* after normalization, in layers:
+#   1. normalization: Unicode NFC, casefold, both separators, trailing
+#      dots/spaces (Windows), backup/temp suffix stripping;
+#   2. sensitive directories at ANY depth (secrets/, credentials/, .ssh/,
+#      ...), including compound names like prod-secrets/;
+#   3. hidden files/directories denied by default, with a small explicit
+#      allowlist of known-safe dotfiles (.gitignore, .editorconfig, ...);
+#   4. env-file class: *.env, env.*, *envrc (any prefix, any case);
+#   5. key material: key/cert-store extensions and SSH id_* identities;
+#   6. credential phrases on the separator-compacted name (authtoken,
+#      serviceaccount, apikey, clientsecret, ...);
+#   7. known credential files (kubeconfig, .netrc/_netrc, pgpass, ...);
+#   8. content layer (separate check below): PEM/OpenSSH private-key
+#      material is refused under ANY name at seed/write/promote time.
+# The same predicate guards seeding, write, read, artifact and promote.
+# Residual limit, stated plainly: a plaintext secret typed into an
+# innocuously named ordinary file (notes.txt) cannot be detected by name
+# policy, and this is filesystem seeding hygiene -- NOT an OS sandbox.
+# False positives are preferred over leaks: excluded paths are recorded
+# in Attempt.excluded_files so the owner can review what was withheld.
+import re as _re, unicodedata as _ud
+
+SAFE_DOTFILES = {".gitignore", ".gitattributes", ".editorconfig",
+                 ".dockerignore", ".python-version", ".nvmrc",
+                 ".tool-versions"}
+SENSITIVE_DIRS = {".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+                  ".azure", "gcloud", ".gcloud", "__pycache__",
+                  "node_modules", ".venv", "venv", "secrets", "secret",
+                  ".secrets", "credentials", "credential", ".credentials",
+                  "private", ".private", "keys", ".keys", "vault",
+                  ".vault", "tokens", ".tokens", "keystore", ".keystore"}
+KEY_EXTENSIONS = {"pem", "key", "p12", "pfx", "ppk", "keystore", "jks",
+                  "der", "asc", "gpg", "pgp", "kdbx", "keytab", "ovpn",
+                  "wallet", "seed", "mnemonic"}
+KNOWN_CREDENTIAL_FILES = {"kubeconfig", ".kubeconfig", "netrc", "_netrc",
+                          ".netrc", "pgpass", ".pgpass", "auth.json",
+                          "auth.yaml", "auth.yml", "wallet.dat",
+                          "application_default_credentials.json",
+                          ".git-credentials", "credentials.json",
+                          "service-account.json", "service_account.json"}
+# Phrases matched against the name with all separators removed, so
+# auth_token / auth-token / authToken / auth.token all collapse alike.
+CREDENTIAL_PHRASES = ("secret", "credential", "password", "passwd",
+                      "apikey", "accesstoken", "refreshtoken", "authtoken",
+                      "idtoken", "sessiontoken", "privatekey",
+                      "serviceaccount", "clientsecret", "adminsdk",
+                      "firebaseadminsdk", "seedphrase", "mnemonic")
+BACKUP_SUFFIXES = (".bak", ".backup", ".old", ".orig", ".save", ".swp",
+                   ".swo", ".tmp", ".temp", "~")
+
+def _normalize_component(name: str) -> str:
+    name = _ud.normalize("NFC", name).casefold().strip()
+    return name.rstrip(". ")  # Windows trailing dot/space equivalence
+
+def _strip_backup_suffixes(name: str) -> str:
+    changed = True
+    while changed:
+        changed = False
+        for suf in BACKUP_SUFFIXES:
+            if name.endswith(suf) and len(name) > len(suf):
+                name = name[:-len(suf)].rstrip(". "); changed = True
+    return name
+
+def _compact(name: str) -> str:
+    return _re.sub(r"[^a-z0-9]", "", name)
+
+def _component_is_sensitive_dir(comp: str) -> bool:
+    if comp in SENSITIVE_DIRS:
+        return True
+    compact = _compact(comp)
+    return any(p in compact for p in ("secret", "credential"))
+
+def _name_is_excluded(name: str) -> bool:
+    name = _strip_backup_suffixes(_normalize_component(name))
+    if not name:
+        return True
+    if name in KNOWN_CREDENTIAL_FILES or name.endswith(".kubeconfig"):
+        return True
+    # Env-file class, any prefix/case: prod.env, config.env, env.local,
+    # .env, .env.production, .envrc, prod.envrc.
+    if name == "env" or name.endswith(".env") or name.startswith("env.") \
+            or name.startswith(".env") or name.endswith("envrc"):
+        return True
+    # Hidden by default-deny, small safe allowlist.
+    if name.startswith(".") and name not in SAFE_DOTFILES:
+        return True
+    stem, dot, ext = name.rpartition(".")
+    if dot and ext in KEY_EXTENSIONS:
+        return True
+    # SSH identities: id_rsa, id_dsa, id_ecdsa, id_ed25519, id_*.pub ...
+    base = stem if dot else name
+    if base.startswith("id_") or name.startswith("id_"):
+        return True
+    if _compact(name).startswith("idrsa") or _compact(name).startswith("ided25519"):
+        return True
+    # Credential phrases anywhere in the compacted name.
+    compact = _compact(name)
+    if any(p in compact for p in CREDENTIAL_PHRASES):
+        return True
+    # Bare token-bearing names: token.json, tokens.yaml (but not
+    # tokenizer.py / tokens.md documentation-style names with code/text
+    # extensions are still excluded only for data extensions).
+    if base in ("token", "tokens") and ext in ("json", "yaml", "yml", "txt", "toml", "ini", ""):
+        return True
+    return False
 
 def _is_excluded(rel: pathlib.Path) -> bool:
-    if any(p.lower() in EXCLUDED_COMPONENTS for p in rel.parts):
+    # Split on both separators so a Windows-style path cannot smuggle a
+    # sensitive component past the check on POSIX (and vice versa).
+    raw = str(rel).replace("\\", "/")
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts:
         return True
-    return any(fnmatch.fnmatch(rel.name.lower(), pat) for pat in EXCLUDED_NAME_PATTERNS)
+    for comp in parts[:-1]:
+        c = _normalize_component(comp)
+        if _component_is_sensitive_dir(c):
+            return True
+        if c.startswith(".") and c not in SAFE_DOTFILES:
+            return True  # hidden directory at any depth
+    return _name_is_excluded(parts[-1])
+
+_PRIVATE_KEY_RE = _re.compile(
+    rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+    rb"|-----BEGIN OPENSSH PRIVATE KEY-----")
+
+def _contains_private_key_material(data: bytes) -> bool:
+    """Content layer: private-key material is refused under any name."""
+    return bool(_PRIVATE_KEY_RE.search(data))
 
 # --- dir_fd based, symlink-safe filesystem primitives (POSIX) ---
 def _require_posix_fd():
@@ -257,6 +377,10 @@ class Runner:
                 total = 0
                 for rel in _walk_files(self._root_fds['original'], skip_excluded=True, excluded_out=excluded):
                     data = _safe_read_bytes(self._root_fds['original'], rel)
+                    if _contains_private_key_material(data):
+                        # Content layer (H1): key material under an
+                        # innocuous name is withheld and recorded.
+                        excluded.append(rel); continue
                     total += len(data)
                     if total > MAX_SEED_BYTES:
                         raise IsolationError("source workspace exceeds seed size limit")
@@ -308,6 +432,8 @@ class Runner:
     def write(self, a, rel, content):
         self._verify_roots(); self._validate(a)
         if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
+        if _contains_private_key_material(content.encode()):
+            raise IsolationError("refusing to write private-key material")
         _safe_write_bytes(self._attempt_fds[a.attempt_id], rel, content.encode())
         return a.workspace / rel
 
@@ -363,6 +489,8 @@ class Runner:
             if _is_excluded(pathlib.Path(rel)):
                 raise IsolationError(f"refusing to promote excluded file: {rel}")
             data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
+            if _contains_private_key_material(data):
+                raise IsolationError(f"refusing to promote private-key material: {rel}")
             snapshot[rel] = data
         if self.diff_details(a) != d:
             raise IsolationError("workspace changed during promotion; retry")
