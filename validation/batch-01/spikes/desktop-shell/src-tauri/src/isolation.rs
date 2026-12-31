@@ -63,8 +63,7 @@ pub fn launch_isolated(spec: &WorkloadSpec) -> Result<WorkloadHandle, IsolationE
     {
         let _ = spec;
         Err(IsolationError(
-            "no proven OS isolation boundary on this platform; refusing untrusted execution"
-                .into(),
+            "no proven OS isolation boundary on this platform; refusing untrusted execution".into(),
         ))
     }
 }
@@ -86,7 +85,7 @@ mod windows_impl {
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
     };
-    use windows_sys::Win32::Security::{FreeSid, SECURITY_CAPABILITIES, PSID};
+    use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES};
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -118,7 +117,10 @@ mod windows_impl {
         s.encode_wide().chain(Some(0)).collect()
     }
     fn err(what: &str) -> IsolationError {
-        IsolationError(format!("{what} failed: {}", std::io::Error::last_os_error()))
+        IsolationError(format!(
+            "{what} failed: {}",
+            std::io::Error::last_os_error()
+        ))
     }
 
     pub fn terminate_job(job: &OwnedHandle) {

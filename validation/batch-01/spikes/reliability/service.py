@@ -1305,10 +1305,8 @@ class SharedResourceManager:
         if not _is_int(max_concurrent) or max_concurrent < 1:
             raise ValueError('max_concurrent must be a positive integer')
         self.db_path = str(db_path); self.max_concurrent = max_concurrent
-        import sqlite3
-        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn = self._connect()
         try:
-            conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('CREATE TABLE IF NOT EXISTS resource_leases '
                          '(token TEXT PRIMARY KEY, owner TEXT NOT NULL, '
                          'generation INTEGER NOT NULL, expires REAL NOT NULL)')
@@ -1318,9 +1316,24 @@ class SharedResourceManager:
             conn.commit()
         finally: conn.close()
 
-    def _txn(self, fn):
+    def _connect(self):
         import sqlite3
         conn = sqlite3.connect(self.db_path, timeout=30)
+        # busy_timeout before journal_mode: WAL switch/confirm needs a
+        # brief exclusive lock; concurrent spawn openers otherwise race
+        # into 'database is locked' (CI). Bounded retry converges since
+        # WAL persists once set.
+        conn.execute('PRAGMA busy_timeout=30000')
+        for i in range(50):
+            try:
+                conn.execute('PRAGMA journal_mode=WAL'); break
+            except sqlite3.OperationalError as e:
+                if 'locked' not in str(e).lower() or i == 49: raise
+                time.sleep(0.02 * (i + 1))
+        return conn
+
+    def _txn(self, fn):
+        conn = self._connect()
         try:
             conn.execute('BEGIN IMMEDIATE')
             out = fn(conn); conn.commit(); return out

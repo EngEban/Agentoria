@@ -50,6 +50,23 @@ class FencingError(Exception):
     pass
 
 
+def _set_wal(conn, attempts=50):
+    """Switch/confirm WAL, retrying transient lock contention.
+
+    Even with busy_timeout set, the journal-mode change can surface
+    SQLITE_BUSY when several processes open a fresh database at once
+    (observed in CI spawn claim race). WAL is persistent once set, so
+    a bounded retry converges; anything else re-raises."""
+    for i in range(attempts):
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            return
+        except sqlite3.OperationalError as e:
+            if 'locked' not in str(e).lower() or i == attempts - 1:
+                raise
+            time.sleep(0.02 * (i + 1))
+
+
 def _valid_lease(lease_s):
     if (isinstance(lease_s, bool) or not isinstance(lease_s, (int, float))
             or not math.isfinite(lease_s) or lease_s <= 0
@@ -152,9 +169,13 @@ class OwnershipStore:
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=30,
                                isolation_level=None)
-        conn.execute('PRAGMA journal_mode=WAL')
-        conn.execute('PRAGMA synchronous=FULL')
+        # busy_timeout MUST precede journal_mode: switching to (or
+        # confirming) WAL needs a brief exclusive lock, and with the
+        # default timeout of 0 concurrent spawn processes opening the
+        # same database raced into 'database is locked' here.
         conn.execute('PRAGMA busy_timeout=30000')
+        _set_wal(conn)
+        conn.execute('PRAGMA synchronous=FULL')
         conn.execute('PRAGMA foreign_keys=ON')
         return conn
 
