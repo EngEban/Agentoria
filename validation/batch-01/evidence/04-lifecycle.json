@@ -1,0 +1,40 @@
+{
+  "onefile": {
+    "backend": {
+      "startupSeconds": [
+        1.464,
+        1.39,
+        1.288
+      ],
+      "rssBytes": [
+        58916864,
+        57028608,
+        57487360
+      ]
+    },
+    "runner": {
+      "selfTest": "ok",
+      "servePingShutdown": "ok"
+    }
+  },
+  "onedir": {
+    "backend": {
+      "startupSeconds": [
+        1.956,
+        1.132,
+        1.127
+      ],
+      "rssBytes": [
+        56504320,
+        56700928,
+        56741888
+      ]
+    },
+    "runner": {
+      "selfTest": "ok",
+      "servePingShutdown": "ok"
+    }
+  },
+  "backendKillDetected": true,
+  "orphans": []
+}

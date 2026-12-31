@@ -1,0 +1,47 @@
+import json,os,pathlib,secrets,socket,subprocess,time
+import httpx,psutil
+client=httpx.Client(trust_env=False,timeout=5)
+ROOT=pathlib.Path(__file__).resolve().parents[2]
+EXE=ROOT/'spikes/python-sidecars/dist/onefile/agentoria-backend'
+def free_port():
+ s=socket.socket();s.bind(('127.0.0.1',0));p=s.getsockname()[1];s.close();return p
+def test_packaged_backend_security():
+ port=free_port(); secret=secrets.token_urlsafe(32)
+ env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp'))
+ p=subprocess.Popen([str(EXE),'--stdio-config'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,start_new_session=True)
+ try:
+  p.stdin.write(json.dumps({'port':port,'sessionSecret':secret})+'\n');p.stdin.flush()
+  base=f'http://127.0.0.1:{port}'
+  for _ in range(100):
+   try:
+    if client.get(base+'/health',timeout=1).status_code==200:break
+   except Exception:time.sleep(.1)
+  assert client.get(base+'/api/status').status_code==401
+  assert client.get(base+'/api/status',headers={'X-Agentoria-Session':'wrong'}).status_code==401
+  assert client.get(base+'/api/status',headers={'X-Agentoria-Session':secret}).status_code==200
+  assert client.get(base+'/health',headers={'Host':'evil.example'}).status_code==400
+  assert client.get(base+'/health',headers={'Origin':'https://evil.example'}).status_code==403
+  assert client.post(base+'/api/tasks',content=b'x'*20000,headers={'X-Agentoria-Session':secret,'Content-Type':'application/json'}).status_code==413
+  assert secret not in ' '.join(psutil.Process(p.pid).cmdline())
+ finally:
+  try:
+   proc=psutil.Process(p.pid);tree=proc.children(recursive=True)+[proc]
+   for x in reversed(tree):
+    try:x.terminate()
+    except psutil.NoSuchProcess:pass
+   psutil.wait_procs(tree,timeout=5)
+  except psutil.NoSuchProcess:pass
+def test_reject_non_loopback():
+ r=subprocess.run([str(EXE),'--host','0.0.0.0','--port','8765'],capture_output=True,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp')),timeout=20)
+ assert r.returncode!=0 and 'only 127.0.0.1' in (r.stdout+r.stderr)
+def test_frontend_has_no_secret_or_shell():
+ shell=ROOT/'spikes/desktop-shell'
+ text='\n'.join(x.read_text(errors='ignore') for x in [shell/'src/main.tsx',shell/'src-tauri/capabilities/default.json',shell/'src-tauri/src/main.rs'])
+ assert 'sessionSecret' not in text and 'X-Agentoria-Session' not in text
+ assert 'shell:' not in text and 'allow-execute' not in text and 'fs:' not in text
+def test_occupied_port_fails():
+ s=socket.socket();s.bind(('127.0.0.1',0));s.listen(1);port=s.getsockname()[1]
+ try:
+  r=subprocess.run([str(EXE),'--port',str(port)],capture_output=True,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp')),timeout=20)
+  assert r.returncode!=0
+ finally:s.close()

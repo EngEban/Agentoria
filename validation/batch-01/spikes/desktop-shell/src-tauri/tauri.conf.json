@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Agentoria Validation",
+  "version": "0.1.0",
+  "identifier": "dev.agentoria.validation",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://127.0.0.1:1420"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Agentoria Validation",
+        "width": 900,
+        "height": 640
+      }
+    ],
+    "security": {
+      "capabilities": [
+        "default"
+      ],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis",
+      "appimage",
+      "deb",
+      "rpm"
+    ],
+    "externalBin": [
+      "binaries/agentoria-backend",
+      "binaries/agentoria-runner"
+    ],
+    "windows": {
+      "nsis": {}
+    }
+  }
+}

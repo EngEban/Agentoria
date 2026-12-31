@@ -1,0 +1,38 @@
+[
+  {
+    "name": "agentoria-backend",
+    "mode": "onefile",
+    "exit": 0,
+    "buildSeconds": 29.04,
+    "exe": "/home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/dist/onefile/agentoria-backend",
+    "exeBytes": 16449088,
+    "totalBytes": 16449088
+  },
+  {
+    "name": "agentoria-backend",
+    "mode": "onedir",
+    "exit": 0,
+    "buildSeconds": 21.01,
+    "exe": "/home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/dist/onedir/agentoria-backend/agentoria-backend",
+    "exeBytes": 6508952,
+    "totalBytes": 34598892
+  },
+  {
+    "name": "agentoria-runner",
+    "mode": "onefile",
+    "exit": 0,
+    "buildSeconds": 10.23,
+    "exe": "/home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/dist/onefile/agentoria-runner",
+    "exeBytes": 7512688,
+    "totalBytes": 7512688
+  },
+  {
+    "name": "agentoria-runner",
+    "mode": "onedir",
+    "exit": 0,
+    "buildSeconds": 5.98,
+    "exe": "/home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/dist/onedir/agentoria-runner/agentoria-runner",
+    "exeBytes": 1396568,
+    "totalBytes": 19230501
+  }
+]

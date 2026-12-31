@@ -1,0 +1,57 @@
+110 INFO: PyInstaller: 6.22.3, contrib hooks: 2026.11
+110 INFO: Python: 3.12.3
+112 INFO: Platform: Linux-7.0.0-58-generic-x86_64-with-glibc2.39
+113 INFO: Python environment: /home/hatch/workspace/agentoria/validation/batch-01/.venv
+113 INFO: wrote /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/build/specs/agentoria-runner.spec
+115 INFO: Removing temporary files and cleaning cache in /home/hatch/.cache/pyinstaller
+116 INFO: Module search paths (PYTHONPATH):
+['/home/hatch/workspace/agentoria/validation/batch-01',
+ '/usr/lib/python312.zip',
+ '/usr/lib/python3.12',
+ '/usr/lib/python3.12/lib-dynload',
+ '/home/hatch/workspace/agentoria/validation/batch-01/.venv/lib/python3.12/site-packages',
+ '/home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/src']
+312 INFO: checking Analysis
+313 INFO: Building Analysis because Analysis-00.toc is non existent
+313 INFO: Looking for Python shared library...
+327 INFO: Using Python shared library: /lib/x86_64-linux-gnu/libpython3.12.so.1.0
+327 INFO: Running Analysis Analysis-00.toc
+327 INFO: Target bytecode optimization level: 0
+327 INFO: Initializing module dependency graph...
+327 INFO: Initializing module graph hook caches...
+358 INFO: Analyzing modules for base_library.zip ...
+908 INFO: Processing standard module hook 'hook-encodings.py' from '/home/hatch/workspace/agentoria/validation/batch-01/.venv/lib/python3.12/site-packages/PyInstaller/hooks'
+1886 INFO: Processing standard module hook 'hook-math.py' from '/home/hatch/workspace/agentoria/validation/batch-01/.venv/lib/python3.12/site-packages/PyInstaller/hooks'
+3151 INFO: Processing standard module hook 'hook-pickle.py' from '/home/hatch/workspace/agentoria/validation/batch-01/.venv/lib/python3.12/site-packages/PyInstaller/hooks'
+4757 INFO: Processing standard module hook 'hook-heapq.py' from '/home/hatch/workspace/agentoria/validation/batch-01/.venv/lib/python3.12/site-packages/PyInstaller/hooks'
+5248 INFO: Caching module dependency graph...
+5292 INFO: Analyzing /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/src/runner.py
+5327 INFO: Processing module hooks (post-graph stage)...
+5334 INFO: Performing binary vs. data reclassification (1 entries)
+5338 INFO: Looking for ctypes DLLs
+5343 INFO: Analyzing run-time hooks ...
+5344 INFO: Including run-time hook 'pyi_rth_inspect.py' from '/home/hatch/workspace/agentoria/validation/batch-01/.venv/lib/python3.12/site-packages/PyInstaller/hooks/rthooks'
+5350 INFO: Creating base_library.zip...
+5371 INFO: Looking for dynamic libraries
+5532 INFO: Warnings written to /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/build/onedir/agentoria-runner/agentoria-runner/warn-agentoria-runner.txt
+5541 INFO: Graph cross-reference written to /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/build/onedir/agentoria-runner/agentoria-runner/xref-agentoria-runner.html
+5557 INFO: checking PYZ
+5557 INFO: Building PYZ because PYZ-00.toc is non existent
+5557 INFO: Building PYZ (ZlibArchive) /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/build/onedir/agentoria-runner/agentoria-runner/PYZ-00.pyz
+5743 INFO: Building PYZ (ZlibArchive) /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/build/onedir/agentoria-runner/agentoria-runner/PYZ-00.pyz completed successfully.
+5757 INFO: checking PKG
+5757 INFO: Building PKG because PKG-00.toc is non existent
+5757 INFO: Building PKG (CArchive) agentoria-runner.pkg
+5774 INFO: Building PKG (CArchive) agentoria-runner.pkg completed successfully.
+5775 INFO: Bootloader /home/hatch/workspace/agentoria/validation/batch-01/.venv/lib/python3.12/site-packages/PyInstaller/bootloader/Linux-64bit-intel/run
+5775 INFO: checking EXE
+5775 INFO: Building EXE because EXE-00.toc is non existent
+5775 INFO: Building EXE from EXE-00.toc
+5775 INFO: Copying bootloader EXE to /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/build/onedir/agentoria-runner/agentoria-runner/agentoria-runner
+5775 INFO: Appending PKG archive to custom ELF section in EXE
+5785 INFO: Building EXE from EXE-00.toc completed successfully.
+5786 INFO: checking COLLECT
+5787 INFO: Building COLLECT because COLLECT-00.toc is non existent
+5787 INFO: Building COLLECT COLLECT-00.toc
+5814 INFO: Building COLLECT COLLECT-00.toc completed successfully.
+5815 INFO: Build complete! The results are available in: /home/hatch/workspace/agentoria/validation/batch-01/spikes/python-sidecars/dist/onedir
