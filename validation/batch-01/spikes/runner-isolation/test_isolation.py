@@ -239,3 +239,98 @@ def test_h1_excluded_files_recorded_for_owner_review(env):
  (orig/'secrets/a.txt').write_text('SECRET-VALUE\n')
  a=r.create_attempt('run')
  assert 'prod.env' in a.excluded_files and 'secrets' in a.excluded_files
+
+# --- Batch 01R.6 Checkpoint A / H2: atomic fencing ---
+def test_h2_supersede_mid_promote_cannot_interleave(env,monkeypatch):
+ # Original audit reproduction: superseding after promote's final
+ # fencing check, during its write loop, let the stale attempt finish
+ # writing into the promotion root. Now the supersede must block until
+ # promote linearizes (attempt was still current), and only then win.
+ import isolation as iso, threading
+ r,orig,tmp=env; a=r.create_attempt('run')
+ r.write(a,'app.py','current\n'); r.write(a,'b.txt','current2\n')
+ real=iso._safe_write_bytes; state={}
+ def hooked(root,rel,data):
+  if rel in ('app.py','b.txt') and 't' not in state:
+   state['t']=threading.Thread(target=lambda: state.__setitem__('b',r.create_attempt('run')))
+   state['t'].start(); state['t'].join(0.3)
+   state['blocked']=state['t'].is_alive()  # supersede cannot interleave
+   state['still_active']=a.active
+  return real(root,rel,data)
+ monkeypatch.setattr(iso,'_safe_write_bytes',hooked)
+ assert sorted(r.promote(a,'stage'))==['app.py','b.txt']
+ assert state['blocked'] and state['still_active']
+ state['t'].join(5); assert not state['t'].is_alive()  # no deadlock
+ assert (r.promotion_root/'stage/app.py').read_text()=='current\n'
+ # After linearization the new attempt owns the run; old worker is stale.
+ assert not a.active
+ with pytest.raises(IsolationError): r.write(a,'app.py','stale\n')
+ with pytest.raises(IsolationError): r.promote(a,'stage2')
+ r.write(state['b'],'app.py','new-owner\n')
+def test_h2_supersede_wins_first_promote_rejected(env):
+ r,orig,tmp=env; a=r.create_attempt('run'); r.write(a,'app.py','old\n')
+ b=r.create_attempt('run')  # supersede linearizes first
+ with pytest.raises(IsolationError): r.promote(a,'stage')
+ assert not (r.promotion_root/'stage').exists()
+ r.write(b,'app.py','new\n'); assert r.promote(b,'stage')==['app.py']
+ assert (r.promotion_root/'stage/app.py').read_text()=='new\n'
+def test_h2_expire_then_reacquire_old_worker_rejected(env):
+ r,orig,tmp=env; a=r.create_attempt('run'); r.write(a,'app.py','a\n')
+ r.expire(a); assert a.lease_status=='expired'
+ b=r.create_attempt('run')  # lease reacquired by a newer attempt
+ for op in (lambda: r.write(a,'app.py','stale\n'), lambda: r.read(a,'app.py'),
+            lambda: r.diff(a), lambda: r.artifact(a,'app.py'),
+            lambda: r.promote(a,'stage'), lambda: r.spawn_writer(a,'late.txt')):
+  with pytest.raises(IsolationError): op()
+ r.write(b,'app.py','b\n'); assert r.read(b,'app.py')=='b\n'
+def test_h2_concurrent_write_expire_and_promote_supersede_races(env):
+ import threading
+ r,orig,tmp=env
+ for i in range(30):
+  a=r.create_attempt(f'race-{i}'); r.write(a,'app.py','v0\n')
+  errors=[]
+  def writer():
+   try:
+    for j in range(20): r.write(a,'app.py',f'v{j}\n')
+   except IsolationError: errors.append('stale')
+  def expirer():
+   time.sleep(0.001*(i%5)); r.expire(a)
+  ts=[threading.Thread(target=writer),threading.Thread(target=expirer)]
+  [t.start() for t in ts]; [t.join(10) for t in ts]
+  assert not any(t.is_alive() for t in ts)  # no deadlock
+  # Whatever linearized, content is a whole written version, never torn,
+  # and after expiry the attempt can never write again.
+  assert (a.workspace/'app.py').read_text() in {f'v{j}\n' for j in range(20)}|{'v0\n'}
+  with pytest.raises(IsolationError): r.write(a,'app.py','after\n')
+ for i in range(20):
+  a=r.create_attempt(f'promo-{i}'); r.write(a,'app.py','x\n')
+  out={}
+  def promoter():
+   try: out['promoted']=r.promote(a,f'stage-{i}')
+   except IsolationError: out['promoted']=None
+  def superseder():
+   out['b']=r.create_attempt(f'promo-{i}')
+  ts=[threading.Thread(target=promoter),threading.Thread(target=superseder)]
+  [t.start() for t in ts]; [t.join(10) for t in ts]
+  assert not any(t.is_alive() for t in ts)
+  stage=r.promotion_root/f'stage-{i}/app.py'
+  # Either promote linearized while current (file present, whole) or
+  # supersede won first (no promotion at all). Never a stale partial.
+  if out['promoted'] is None: assert not stage.exists()
+  else: assert stage.read_text()=='x\n'
+  with pytest.raises(IsolationError): r.write(a,'app.py','stale\n')
+def test_h2_expire_blocks_until_write_linearizes(env,monkeypatch):
+ import isolation as iso, threading
+ r,orig,tmp=env; a=r.create_attempt('run')
+ real=iso._safe_write_bytes; state={}
+ def hooked(root,rel,data):
+  if rel=='app.py' and 't' not in state:
+   state['t']=threading.Thread(target=lambda: r.expire(a)); state['t'].start()
+   state['t'].join(0.3); state['blocked']=state['t'].is_alive()
+  return real(root,rel,data)
+ monkeypatch.setattr(iso,'_safe_write_bytes',hooked)
+ r.write(a,'app.py','written-while-current\n')
+ assert state['blocked']
+ state['t'].join(5); assert not state['t'].is_alive()
+ assert (a.workspace/'app.py').read_text()=='written-while-current\n'
+ with pytest.raises(IsolationError): r.write(a,'app.py','stale\n')

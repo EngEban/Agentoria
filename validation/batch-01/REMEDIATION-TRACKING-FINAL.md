@@ -252,7 +252,32 @@ stated instead of inventing detail.
   preserved; 0003 is silent). Document each downgrade's exact loss.
 
 ## Checkpoint A evidence (H1/H2)
-Filled in as Checkpoint A lands; see git history on
-`review/batch-01-final-closure`. Test commands use
-`validation/batch-01/.venv-01r5/bin/python scripts/run_all.py unit`
-(full unit) plus targeted `spikes/runner-isolation/test_isolation.py`.
+- Pre-fix reproduction (executed): `_is_excluded` returned `False` for
+  all of `prod.env`, `config.env`, `id_dsa`, `auth_token.json`,
+  `service-account.json`, `secrets/x.txt`, `credentials/x.txt`; and a
+  forced interleaving superseding an attempt after promote's final
+  fencing check, during its write loop, let the stale attempt write
+  both files into the promotion root.
+- H1: local commit `8c090fb`, pushed snapshot remote commit
+  `a4dfa9e27eb4f2f9ad05ad84877aa18352cd6859` on
+  `review/batch-01-final-closure` (verified via `list_commits` head).
+  New tests: original attack scenario, adversarial rejected/accepted
+  name matrices, private-key content under any name, excluded-files
+  recording. Isolation suite after H1: 30 passed.
+- H2: this checkpoint's second commit (local/remote SHAs in the
+  Checkpoint A report; snapshot push verified via `list_commits`).
+  New tests: supersede-mid-promote forced interleaving (supersede
+  blocks, promote linearizes while current, old worker then stale),
+  supersede-wins-first rejection, expire-then-reacquire old-worker
+  rejection across write/read/diff/artifact/promote/spawn,
+  write/expire and promote/supersede race loops with bounded joins
+  (no deadlock, no torn/stale promotion), expire-blocks-until-write.
+  Isolation suite after H2: 35 passed.
+- Full unit gate: `.venv-01r5/bin/python scripts/run_all.py unit`
+  -> **94 passed** (isolation + reliability + gateway + backend +
+  langgraph). Integration/packaging gates were not run in Checkpoint A
+  (unchanged surfaces; M8 concerns those tests and stays OPEN).
+- Proven: H1/H2 fixes within the in-process, POSIX, spike scope above.
+  Partially proven: name-policy coverage is class-based, not exhaustive
+  over every possible secret filename. Unverified: Windows. Blocked:
+  OS sandbox, exactly-once, multi-process fencing (M9).

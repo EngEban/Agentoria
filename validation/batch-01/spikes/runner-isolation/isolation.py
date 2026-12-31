@@ -331,7 +331,21 @@ class Attempt:
 
 class Runner:
     """Per-run fencing: a newer attempt invalidates older attempts of the
-    SAME run only; unrelated runs keep independent fencing tokens."""
+    SAME run only; unrelated runs keep independent fencing tokens.
+
+    Atomic fencing (Batch 01R.6, H2): ONE re-entrant lock serializes
+    every fencing transition (create/supersede, expire, cancel) and every
+    protected operation (write, read, diff, artifact, promote, spawn),
+    and _validate runs inside the same critical section as the mutation
+    it protects. Linearization: a protected operation either completes
+    entirely while its attempt is still current, or the supersede/expire
+    wins first and the operation is rejected as stale before mutating.
+    There is no check-then-act window. Re-entrancy is required because
+    promote calls diff_details and create/expire call cancel_processes.
+    Limits, stated plainly: this is in-process mutual exclusion only --
+    it does not fence another process or a child holding a pathname
+    (see M9), is NOT an OS sandbox, and does NOT provide exactly-once
+    execution of anything."""
     def __init__(self, root, original, promotion_root=None):
         self.root = pathlib.Path(root).resolve()
         self.original = pathlib.Path(original).resolve()
@@ -341,7 +355,9 @@ class Runner:
             raise IsolationError("promotion root must not overlap the original project")
         if self._overlaps(self.root, self.original) or self._overlaps(self.root, self.promotion_root):
             raise IsolationError("attempt root must not overlap original/promotion roots")
-        self._lock = threading.Lock()
+        # RLock, not Lock: promote->diff_details and create/expire->
+        # cancel_processes re-enter on the same thread (H2).
+        self._lock = threading.RLock()
         self.root.mkdir(parents=True, exist_ok=True)
         self.promotion_root.mkdir(parents=True, exist_ok=True)
         # Pin trusted root directory descriptors (Batch 01R.3): every
@@ -357,18 +373,19 @@ class Runner:
         self.attempts = {}; self.latest_token_by_run = {}; self.log = []
 
     def close(self):
-        for fd in list(self._attempt_fds.values()) + list(self._root_fds.values()):
-            try: os.close(fd)
-            except OSError: pass
-        self._attempt_fds.clear(); self._root_fds.clear()
+        with self._lock:
+            for fd in list(self._attempt_fds.values()) + list(self._root_fds.values()):
+                try: os.close(fd)
+                except OSError: pass
+            self._attempt_fds.clear(); self._root_fds.clear()
 
     @staticmethod
     def _overlaps(a, b):
         return a == b or a in b.parents or b in a.parents
 
     def create_attempt(self, run_id):
-        self._verify_roots()
         with self._lock:
+            self._verify_roots()
             aid = str(uuid.uuid4()); ws = self.root / aid
             os.mkdir(aid, 0o700, dir_fd=self._root_fds['root'])
             ws_fd = _open_chain(self._root_fds['root'], (aid,))
@@ -413,8 +430,9 @@ class Runner:
                 raise IsolationError(f"{label} root identity changed (possible ancestor swap)")
 
     def expire(self, a):
-        a.active = False; a.lease_status = "expired"; self.cancel_processes(a)
-        self.log.append(f"expired:{a.attempt_id}")
+        with self._lock:
+            a.active = False; a.lease_status = "expired"; self.cancel_processes(a)
+            self.log.append(f"expired:{a.attempt_id}")
 
     def _validate(self, a):
         if not a.active or a.fencing_token != self.latest_token_by_run.get(a.run_id):
@@ -430,35 +448,39 @@ class Runner:
         return p
 
     def write(self, a, rel, content):
-        self._verify_roots(); self._validate(a)
-        if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-        if _contains_private_key_material(content.encode()):
-            raise IsolationError("refusing to write private-key material")
-        _safe_write_bytes(self._attempt_fds[a.attempt_id], rel, content.encode())
-        return a.workspace / rel
+        with self._lock:
+            self._verify_roots(); self._validate(a)
+            if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
+            if _contains_private_key_material(content.encode()):
+                raise IsolationError("refusing to write private-key material")
+            _safe_write_bytes(self._attempt_fds[a.attempt_id], rel, content.encode())
+            return a.workspace / rel
 
     def read(self, a, rel):
-        self._verify_roots(); self._validate(a)
-        if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-        return _safe_read_bytes(self._attempt_fds[a.attempt_id], rel).decode()
+        with self._lock:
+            self._verify_roots(); self._validate(a)
+            if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
+            return _safe_read_bytes(self._attempt_fds[a.attempt_id], rel).decode()
 
     def diff_details(self, a):
-        self._validate(a)
-        ws_fd = self._attempt_fds[a.attempt_id]
-        current = {rel: hashlib.sha256(_safe_read_bytes(ws_fd, rel)).hexdigest()
-                   for rel in _walk_files(ws_fd)}
-        return {"changed": sorted(r for r, h in current.items() if a.baseline.get(r) != h),
-                "deleted": sorted(r for r in a.baseline if r not in current)}
+        with self._lock:
+            self._validate(a)
+            ws_fd = self._attempt_fds[a.attempt_id]
+            current = {rel: hashlib.sha256(_safe_read_bytes(ws_fd, rel)).hexdigest()
+                       for rel in _walk_files(ws_fd)}
+            return {"changed": sorted(r for r, h in current.items() if a.baseline.get(r) != h),
+                    "deleted": sorted(r for r in a.baseline if r not in current)}
 
     def diff(self, a):
         d = self.diff_details(a); return d["changed"] + d["deleted"]
 
     def artifact(self, a, rel):
-        self._verify_roots(); self._validate(a)
-        if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
-        data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
-        return {"attempt_id": a.attempt_id, "path": rel,
-                "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        with self._lock:
+            self._verify_roots(); self._validate(a)
+            if _is_excluded(pathlib.Path(rel)): raise IsolationError("excluded sensitive path")
+            data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
+            return {"attempt_id": a.attempt_id, "path": rel,
+                    "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
 
     def _promotion_target(self, a, name):
         name = name or f"{a.run_id}-{a.attempt_id[:8]}"
@@ -478,54 +500,57 @@ class Runner:
         return target
 
     def promote(self, a, name=None):
-        """Promote changed/deleted files into promotion_root/<name> only.
-        The caller cannot choose an arbitrary destination directory."""
-        self._verify_roots(); self._validate(a); target = self._promotion_target(a, name)
-        d = self.diff_details(a)
-        # Snapshot first: content that changes between diff and promotion
-        # must not be promoted unreviewed.
-        snapshot = {}
-        for rel in d["changed"]:
-            if _is_excluded(pathlib.Path(rel)):
-                raise IsolationError(f"refusing to promote excluded file: {rel}")
-            data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
-            if _contains_private_key_material(data):
-                raise IsolationError(f"refusing to promote private-key material: {rel}")
-            snapshot[rel] = data
-        if self.diff_details(a) != d:
-            raise IsolationError("workspace changed during promotion; retry")
-        self._validate(a)  # fencing re-checked immediately before writing
-        rel_parts = pathlib.Path(name).parts if name else (f"{a.run_id}-{a.attempt_id[:8]}",)
-        # Promotion writes traverse only from the pinned promotion fd,
-        # so they cannot land outside the pinned promotion root even if
-        # an ancestor of the promotion path was substituted meanwhile.
-        target_fd = _open_chain(self._root_fds['promotion'], rel_parts, create=True)
-        try:
-            for rel, data in snapshot.items():
-                _safe_write_bytes(target_fd, rel, data)
-            for rel in d["deleted"]:
-                _safe_unlink(target_fd, rel)
-        finally: os.close(target_fd)
-        changed = d["changed"] + d["deleted"]
-        self.log.append(f"promoted:{a.attempt_id}:{changed}")
-        return changed
+        with self._lock:
+            """Promote changed/deleted files into promotion_root/<name> only.
+            The caller cannot choose an arbitrary destination directory."""
+            self._verify_roots(); self._validate(a); target = self._promotion_target(a, name)
+            d = self.diff_details(a)
+            # Snapshot first: content that changes between diff and promotion
+            # must not be promoted unreviewed.
+            snapshot = {}
+            for rel in d["changed"]:
+                if _is_excluded(pathlib.Path(rel)):
+                    raise IsolationError(f"refusing to promote excluded file: {rel}")
+                data = _safe_read_bytes(self._attempt_fds[a.attempt_id], rel)
+                if _contains_private_key_material(data):
+                    raise IsolationError(f"refusing to promote private-key material: {rel}")
+                snapshot[rel] = data
+            if self.diff_details(a) != d:
+                raise IsolationError("workspace changed during promotion; retry")
+            self._validate(a)  # still current: whole promote is one critical section (H2)
+            rel_parts = pathlib.Path(name).parts if name else (f"{a.run_id}-{a.attempt_id[:8]}",)
+            # Promotion writes traverse only from the pinned promotion fd,
+            # so they cannot land outside the pinned promotion root even if
+            # an ancestor of the promotion path was substituted meanwhile.
+            target_fd = _open_chain(self._root_fds['promotion'], rel_parts, create=True)
+            try:
+                for rel, data in snapshot.items():
+                    _safe_write_bytes(target_fd, rel, data)
+                for rel in d["deleted"]:
+                    _safe_unlink(target_fd, rel)
+            finally: os.close(target_fd)
+            changed = d["changed"] + d["deleted"]
+            self.log.append(f"promoted:{a.attempt_id}:{changed}")
+            return changed
 
     def spawn_writer(self, a, rel, delay=0.2):
-        self._validate(a); target = self._path(a, rel)
-        if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
-            raise IsolationError("invalid delay")
-        code = f"import time,pathlib;time.sleep({float(delay)!r});pathlib.Path({str(target)!r}).write_text('late-write')"
-        p = subprocess.Popen(["python3", "-c", code], start_new_session=True)
-        a.processes.append(p); return p
+        with self._lock:
+            self._validate(a); target = self._path(a, rel)
+            if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
+                raise IsolationError("invalid delay")
+            code = f"import time,pathlib;time.sleep({float(delay)!r});pathlib.Path({str(target)!r}).write_text('late-write')"
+            p = subprocess.Popen(["python3", "-c", code], start_new_session=True)
+            a.processes.append(p); return p
 
     def cancel_processes(self, a):
-        for p in a.processes:
-            if p.poll() is None:
-                try: os.killpg(p.pid, 15)
-                except Exception: p.terminate()
-                try: p.wait(timeout=3)
-                except Exception:
-                    try: os.killpg(p.pid, 9)
-                    except Exception: p.kill()
+        with self._lock:
+            for p in a.processes:
+                if p.poll() is None:
+                    try: os.killpg(p.pid, 15)
+                    except Exception: p.terminate()
                     try: p.wait(timeout=3)
-                    except Exception: pass
+                    except Exception:
+                        try: os.killpg(p.pid, 9)
+                        except Exception: p.kill()
+                        try: p.wait(timeout=3)
+                        except Exception: pass
