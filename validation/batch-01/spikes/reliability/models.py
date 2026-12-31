@@ -65,6 +65,9 @@ class LedgerEntry(Base):
     # Legacy entries whose reservation grouping cannot be reconstructed
     # are marked for explicit owner reconciliation (Batch 01R.3 CP4).
     reconciliation_required: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+    # Migration-owned marker (01R.4): ungrouped legacy entries are immutable
+    # accounting history; acknowledgement never enables lifecycle mutation.
+    legacy_ungrouped: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
 
 
 class BudgetConfig(Base):

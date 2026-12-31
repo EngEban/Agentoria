@@ -317,6 +317,15 @@ class Store:
         held = t.get('reserved', 0) - t.get('released_reservation', 0)
         return held + t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
 
+    @classmethod
+    def _effective_committed(cls, conn):
+        # Negative legacy history must never create budget headroom (01R.4):
+        # a legacy deficit offsets committed permanently for budget checks.
+        legacy = {k: int(v) for k, v in conn.execute(text(
+            'SELECT kind, COALESCE(SUM(amount_cents),0) FROM ledger_entries '
+            'WHERE legacy_ungrouped=1 GROUP BY kind')).all()}
+        return cls._committed(cls._totals_conn(conn)) + max(0, -cls._committed(legacy))
+
     def committed_cents(self):
         with self.engine.connect() as conn:
             return self._committed(self._totals_conn(conn))
@@ -347,7 +356,7 @@ class Store:
                     if held <= 0:
                         raise IdempotencyConflict('reservation already settled/released; replay is not an active hold')
                     return row[0]
-            if self._committed(self._totals_conn(conn)) + amount > self._budget_conn(conn):
+            if self._effective_committed(conn) + amount > self._budget_conn(conn):
                 raise BudgetExceeded('budget exhausted')
             rid = str(uuid.uuid4())
             self._insert(conn, 'reserved', amount, jid, aid, rid, idempotency_key)
@@ -365,6 +374,13 @@ class Store:
         return True
 
     def _reservation_state(self, conn, rid):
+        legacy = conn.execute(text(
+            'SELECT COUNT(*) FROM ledger_entries WHERE reservation_id=:r AND legacy_ungrouped=1'),
+            {'r':rid}).scalar()
+        if legacy:
+            raise LedgerError(
+                f'reservation {rid} is ungrouped legacy history and immutable; '
+                'acknowledgement does not enable lifecycle operations')
         marked = conn.execute(text(
             'SELECT COUNT(*) FROM ledger_entries WHERE reservation_id=:r AND reconciliation_required=1'),
             {'r':rid}).scalar()
@@ -391,7 +407,7 @@ class Store:
                 return rid
             if held <= 0:
                 raise LedgerError('reservation already released; cannot settle')
-            if self._committed(self._totals_conn(conn)) - held + actual_cents > self._budget_conn(conn):
+            if self._effective_committed(conn) - held + actual_cents > self._budget_conn(conn):
                 raise BudgetExceeded('settlement would exceed budget')
             self._insert(conn, 'actual', actual_cents, rid=rid)
             self._insert(conn, 'released_reservation', held, rid=rid)
@@ -411,8 +427,10 @@ class Store:
         return self._ledger_txn(fn)
 
     def reconcile_reservation(self, rid):
-        """Owner acknowledgement that a legacy reservation was reviewed;
-        clears the reconciliation mark without changing any amount."""
+        """Owner acknowledgement that legacy history was reviewed. Clears
+        only the reconciliation_required flag (idempotent, amount-neutral);
+        legacy_ungrouped entries stay immutable forever (01R.4), so this
+        can never turn an ungrouped entry into a mutable reservation."""
         _valid_rid(rid)
         def fn(conn):
             r = conn.execute(text(
@@ -452,7 +470,7 @@ class Store:
             net = t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
             if net + delta_cents < 0:
                 raise LedgerError('adjustment would make reservation net negative')
-            if self._committed(self._totals_conn(conn)) + delta_cents > self._budget_conn(conn):
+            if self._effective_committed(conn) + delta_cents > self._budget_conn(conn):
                 raise BudgetExceeded('adjustment would exceed budget')
             self._insert(conn, 'adjustment', delta_cents, rid=rid, idem=idempotency_key)
             return rid

@@ -270,8 +270,10 @@ def test_legacy_ledger_migration_preserves_amounts_and_marks_reconciliation(tmp_
  # Committed = held(150-150) + actual70 - refunded10 = 60, preserved.
  assert st.committed_cents()==60
  legacy_rid=rows[0][2]
- with pytest.raises(LedgerError): st.release_reservation(legacy_rid)  # blocked until reconciled
- st.reconcile_reservation(legacy_rid)
+ with pytest.raises(LedgerError): st.release_reservation(legacy_rid)  # ungrouped legacy: immutable
+ st.reconcile_reservation(legacy_rid)  # acknowledgement only (01R.4)
+ with pytest.raises(LedgerError): st.release_reservation(legacy_rid)  # still immutable after ack
+ with pytest.raises(LedgerError): st.settle_reservation(legacy_rid,70)
  # Post-upgrade lifecycle on a NEW reservation works against preserved totals.
  st.configure_budget(200); rid=st.reserve(100); st.settle_reservation(rid,90)
  assert st.committed_cents()==150
@@ -280,3 +282,66 @@ def test_legacy_ledger_migration_preserves_amounts_and_marks_reconciliation(tmp_
  c=sqlite3.connect(db)
  assert c.execute("select sum(amount_cents) from ledger_entries").fetchone()[0]==100+70+100+50+50+10+999+100+90+100
  assert c.execute("select count(*) from ledger_entries where reservation_id like 'legacy:%'").fetchone()[0]==0
+
+# --- Batch 01R.4 CP1: legacy lifecycle adversarial ---
+def _legacy_db(tmp_path, entries, name='adv.db'):
+ import sqlite3
+ rel=os.path.dirname(__file__); db=tmp_path/name
+ env=dict(os.environ,VALIDATION_DB_URL=f'sqlite:///{db}')
+ def alembic(*a):
+  return subprocess.run([sys.executable,'-m','alembic','-c',rel+'/alembic.ini',*a],
+                        cwd=rel,env=env,capture_output=True,text=True,timeout=60)
+ assert alembic('upgrade','0001_initial').returncode==0
+ c=sqlite3.connect(db)
+ c.executemany("insert into ledger_entries(kind,amount_cents,job_id,note) values(?,?,?,?)",
+               [(k,a,'job','') for k,a in entries]); c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ rows=c.execute("select id,kind,amount_cents,reservation_id from ledger_entries order by id").fetchall()
+ c.close(); return db,rows,alembic
+
+def _assert_immutable(st, rows):
+ before=st.committed_cents(); totals=st.ledger_totals()
+ for _id,kind,amt,rid in rows:
+  st.reconcile_reservation(rid); st.reconcile_reservation(rid)  # repeated ack: idempotent
+  for op in (lambda: st.release_reservation(rid),
+             lambda: st.settle_reservation(rid,0),
+             lambda: st.settle_reservation(rid,amt),
+             lambda: st.refund_reservation(rid,1,idempotency_key=f'r-{rid}'),
+             lambda: st.adjust_reservation(rid,1,idempotency_key=f'a-{rid}'),
+             lambda: st.adjust_reservation(rid,-1,idempotency_key=f'b-{rid}')):
+   with pytest.raises(LedgerError): op()
+  assert st.committed_cents()==before and st.ledger_totals()==totals  # no duplicate entry, ever
+
+def test_legacy_reserved_plus_released_cannot_double_release(tmp_path):
+ db,rows,_=_legacy_db(tmp_path,[('reserved',100),('released_reservation',100)])
+ st=Store(f'sqlite:///{db}'); st.configure_budget(1000)
+ assert st.committed_cents()==0; _assert_immutable(st,rows); assert st.committed_cents()==0
+
+def test_legacy_settled_lifecycle_cannot_resettle(tmp_path):
+ db,rows,_=_legacy_db(tmp_path,[('reserved',100),('actual',70),('released_reservation',100)])
+ st=Store(f'sqlite:///{db}'); st.configure_budget(1000)
+ assert st.committed_cents()==70; _assert_immutable(st,rows); assert st.committed_cents()==70
+
+def test_legacy_refund_adjustment_combinations_immutable(tmp_path):
+ db,rows,_=_legacy_db(tmp_path,[('reserved',100),('actual',80),('released_reservation',100),
+                                ('refunded',30),('adjustment',-10),('adjustment',5)])
+ st=Store(f'sqlite:///{db}'); st.configure_budget(1000)
+ assert st.committed_cents()==45; _assert_immutable(st,rows); assert st.committed_cents()==45
+
+def test_legacy_negative_committed_creates_no_budget_headroom(tmp_path):
+ # Corrupt-looking history: release without reserve => committed -100.
+ db,rows,_=_legacy_db(tmp_path,[('released_reservation',100)])
+ st=Store(f'sqlite:///{db}'); st.configure_budget(100)
+ assert st.committed_cents()==-100; _assert_immutable(st,rows)
+ rid=st.reserve(100)  # exactly budget, no extra headroom from negative legacy
+ with pytest.raises(BudgetExceeded): st.reserve(1)
+ st.settle_reservation(rid,100); assert st.committed_cents()==0
+
+def test_new_reservations_after_legacy_migration(tmp_path):
+ db,rows,_=_legacy_db(tmp_path,[('reserved',100),('released_reservation',100),('actual',40)])
+ st=Store(f'sqlite:///{db}'); st.configure_budget(200)
+ assert st.committed_cents()==40
+ rid=st.reserve(100); st.settle_reservation(rid,90)
+ st.refund_reservation(rid,10,idempotency_key='new-refund')
+ assert st.committed_cents()==120; _assert_immutable(st,rows)
