@@ -345,3 +345,43 @@ def test_new_reservations_after_legacy_migration(tmp_path):
  rid=st.reserve(100); st.settle_reservation(rid,90)
  st.refund_reservation(rid,10,idempotency_key='new-refund')
  assert st.committed_cents()==120; _assert_immutable(st,rows)
+
+# --- Batch 01R.4 CP2: downgrade must not identify legacy rows by prefix ---
+def test_legacy_downgrade_preserves_legitimate_legacy_prefix_id(tmp_path):
+ import sqlite3
+ rel=os.path.dirname(__file__); db=tmp_path/'downgrade.db'
+ env=dict(os.environ,VALIDATION_DB_URL=f'sqlite:///{db}')
+ def alembic(*a):
+  return subprocess.run([sys.executable,'-m','alembic','-c',rel+'/alembic.ini',*a],
+                        cwd=rel,env=env,capture_output=True,text=True,timeout=60)
+ assert alembic('upgrade','0004_persistent_budget').returncode==0
+ c=sqlite3.connect(db)
+ # Legitimate pre-existing reservation whose id begins with 'legacy:',
+ # plus ungrouped historical entries with no identity.
+ c.executemany("insert into ledger_entries(kind,amount_cents,job_id,note,reservation_id) values(?,?,?,?,?)",[
+  ('reserved',200,'job','', 'legacy:owner-1'),
+  ('actual',150,'job','', 'legacy:owner-1'),
+  ('reserved',100,'job','', None),
+  ('released_reservation',100,'job','', None)])
+ c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ rows=c.execute("select kind,amount_cents,reservation_id,legacy_ungrouped from ledger_entries order by id").fetchall()
+ assert rows[0][2]=='legacy:owner-1' and rows[0][3]==0 and rows[1][3]==0  # legit rows untouched by upgrade
+ assert rows[2][3]==1 and rows[3][3]==1  # migration-owned marker only on migrated rows
+ c.close()
+ r=alembic('downgrade','0004_persistent_budget'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ rows=c.execute("select kind,amount_cents,reservation_id from ledger_entries order by id").fetchall()
+ # Identity and every amount of the legitimate reservation preserved;
+ # only marker-owned rows lose their generated identity. Amounts lossless.
+ assert rows==[('reserved',200,'legacy:owner-1'),('actual',150,'legacy:owner-1'),
+               ('reserved',100,None),('released_reservation',100,None)]
+ cols=[x[1] for x in c.execute("pragma table_info(ledger_entries)")]
+ assert 'legacy_ungrouped' not in cols and 'reconciliation_required' not in cols
+ c.close()
+ # Re-upgrade after downgrade re-marks only the ungrouped rows.
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ assert c.execute("select count(*) from ledger_entries where legacy_ungrouped=1").fetchone()[0]==2
+ assert c.execute("select count(*) from ledger_entries where reservation_id='legacy:owner-1'").fetchone()[0]==2
