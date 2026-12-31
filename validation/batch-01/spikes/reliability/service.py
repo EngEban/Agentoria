@@ -10,7 +10,7 @@ import psutil
 from sqlalchemy import create_engine, select, update, func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
-from models import Base, Job, Attempt, Event, ToolResult, LedgerEntry
+from models import Base, Job, Attempt, Event, ToolResult, LedgerEntry, BudgetConfig
 
 class StaleWorker(Exception): pass
 class BudgetExceeded(Exception): pass
@@ -42,13 +42,18 @@ class Store:
             # silently accepting PostgreSQL would race. Explicitly BLOCKED.
             raise LedgerError('only SQLite is supported in this spike; PostgreSQL ledger locking is BLOCKED/unverified')
         if budget_cents is not None: _valid_budget(budget_cents)
-        self._budget_cents = budget_cents
         # timeout lets concurrent writers queue instead of erroring on SQLite locks.
         connect_args = {'timeout': 30} if url.startswith('sqlite') else {}
         self.engine = create_engine(url, connect_args=connect_args)
         Base.metadata.create_all(self.engine)
         self.S = sessionmaker(bind=self.engine, expire_on_commit=False)
         self._reserve_lock = threading.Lock()
+        if budget_cents is not None:
+            existing = self.budget()
+            if existing is None:
+                self.configure_budget(budget_cents)
+            elif existing['amount_cents'] != budget_cents:
+                raise LedgerError('persisted budget differs; constructor cannot override trusted budget state')
 
     def create_job(self):
         jid = str(uuid.uuid4())
@@ -224,9 +229,54 @@ class Store:
                              .group_by(LedgerEntry.kind)).all()
             return {k: int(v) for k, v in rows}
 
-    def _effective_budget(self, caller_budget):
-        # A configured store budget cannot be inflated by the caller.
-        return self._budget_cents if self._budget_cents is not None else caller_budget
+    # --- Trusted persistent budget (Batch 01R.3 CP2) ---
+    def budget(self, scope='global'):
+        with self.S() as s:
+            row = s.get(BudgetConfig, scope)
+            return None if row is None else {'scope': row.scope, 'currency': row.currency,
+                    'amount_cents': row.amount_cents, 'status': row.status}
+
+    def configure_budget(self, amount_cents, currency='USD', scope='global'):
+        _valid_budget(amount_cents)
+        if not isinstance(currency,str) or len(currency)!=3 or not currency.isalpha() or currency!=currency.upper():
+            raise LedgerError('currency must be ISO-4217 alpha-3 uppercase')
+        if not isinstance(scope,str) or not scope: raise LedgerError('scope required')
+        def fn(conn):
+            row = conn.execute(text('SELECT amount_cents FROM budget_config WHERE scope=:s'),{'s':scope}).first()
+            if row is not None:
+                raise LedgerError('budget already configured; use change_budget')
+            conn.execute(text('INSERT INTO budget_config (scope,currency,amount_cents,status,updated_at) VALUES (:s,:c,:a,:st,:t)'),
+                         {'s':scope,'c':currency,'a':amount_cents,'st':'active','t':time.time()})
+            return amount_cents
+        return self._ledger_txn(fn)
+
+    def change_budget(self, amount_cents, scope='global'):
+        _valid_budget(amount_cents)
+        def fn(conn):
+            row = conn.execute(text('SELECT status FROM budget_config WHERE scope=:s'),{'s':scope}).first()
+            if row is None: raise LedgerError('no budget configured')
+            if amount_cents < self._committed(self._totals_conn(conn)):
+                raise LedgerError('budget cannot be lowered below committed amount')
+            conn.execute(text('UPDATE budget_config SET amount_cents=:a, updated_at=:t WHERE scope=:s'),
+                         {'a':amount_cents,'t':time.time(),'s':scope})
+            return amount_cents
+        return self._ledger_txn(fn)
+
+    def close_budget(self, scope='global'):
+        def fn(conn):
+            r = conn.execute(text("UPDATE budget_config SET status='closed', updated_at=:t WHERE scope=:s"),
+                             {'t':time.time(),'s':scope})
+            if r.rowcount != 1: raise LedgerError('no budget configured')
+        return self._ledger_txn(fn)
+
+    @staticmethod
+    def _budget_conn(conn, scope='global'):
+        row = conn.execute(text('SELECT amount_cents, status FROM budget_config WHERE scope=:s'),{'s':scope}).first()
+        if row is None:
+            raise LedgerError('no trusted budget configured; financial operations are refused')
+        if row[1] != 'active':
+            raise LedgerError('budget is closed')
+        return int(row[0])
 
     def _ledger_txn(self, fn):
         """Run fn(conn) inside one write transaction (BEGIN IMMEDIATE on
@@ -267,11 +317,11 @@ class Store:
             'VALUES (:k,:a,:j,:t,:n,:r,:i)'),
             {'k': kind, 'a': amount, 'j': jid, 't': aid, 'n': '', 'r': rid, 'i': idem})
 
-    def reserve(self, amount, budget_cents, jid=None, aid=None, idempotency_key=None):
+    def reserve(self, amount, jid=None, aid=None, idempotency_key=None):
         """Atomically hold `amount` against the budget; returns reservation_id.
         Replay with the same idempotency_key and parameters returns the same
         reservation without double-holding; different parameters conflict."""
-        _valid_budget(budget_cents); _valid_key(idempotency_key)
+        _valid_key(idempotency_key)
         if not _is_int(amount) or amount <= 0:
             raise LedgerError('reservation amount must be a positive integer (cents)')
         def fn(conn):
@@ -286,7 +336,7 @@ class Store:
                     if held <= 0:
                         raise IdempotencyConflict('reservation already settled/released; replay is not an active hold')
                     return row[0]
-            if self._committed(self._totals_conn(conn)) + amount > self._effective_budget(budget_cents):
+            if self._committed(self._totals_conn(conn)) + amount > self._budget_conn(conn):
                 raise BudgetExceeded('budget exhausted')
             rid = str(uuid.uuid4())
             self._insert(conn, 'reserved', amount, jid, aid, rid, idempotency_key)
@@ -310,11 +360,11 @@ class Store:
         held = t.get('reserved', 0) - t.get('released_reservation', 0)
         return t, held
 
-    def settle_reservation(self, rid, actual_cents, budget_cents):
+    def settle_reservation(self, rid, actual_cents):
         """Convert a hold into actual cost, releasing the remainder.
         Idempotent for the same actual amount; a different amount conflicts.
         Actual above the hold still respects the total budget invariant."""
-        _valid_rid(rid); _valid_budget(budget_cents)
+        _valid_rid(rid)
         if not _is_int(actual_cents) or actual_cents < 0:
             raise LedgerError('actual must be a non-negative integer (cents)')
         def fn(conn):
@@ -325,7 +375,7 @@ class Store:
                 return rid
             if held <= 0:
                 raise LedgerError('reservation already released; cannot settle')
-            if self._committed(self._totals_conn(conn)) - held + actual_cents > self._effective_budget(budget_cents):
+            if self._committed(self._totals_conn(conn)) - held + actual_cents > self._budget_conn(conn):
                 raise BudgetExceeded('settlement would exceed budget')
             self._insert(conn, 'actual', actual_cents, rid=rid)
             self._insert(conn, 'released_reservation', held, rid=rid)
@@ -359,10 +409,10 @@ class Store:
             return rid
         return self._ledger_txn(fn)
 
-    def adjust_reservation(self, rid, delta_cents, budget_cents, idempotency_key=None):
+    def adjust_reservation(self, rid, delta_cents, idempotency_key=None):
         """Signed correction to a settled actual, bounded so neither the
         reservation net nor total committed can go negative / over budget."""
-        _valid_rid(rid); _valid_key(idempotency_key, required=True); _valid_budget(budget_cents)
+        _valid_rid(rid); _valid_key(idempotency_key, required=True)
         if not _is_int(delta_cents) or delta_cents == 0:
             raise LedgerError('adjustment must be a non-zero integer (cents)')
         def fn(conn):
@@ -374,7 +424,7 @@ class Store:
             net = t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
             if net + delta_cents < 0:
                 raise LedgerError('adjustment would make reservation net negative')
-            if self._committed(self._totals_conn(conn)) + delta_cents > self._effective_budget(budget_cents):
+            if self._committed(self._totals_conn(conn)) + delta_cents > self._budget_conn(conn):
                 raise BudgetExceeded('adjustment would exceed budget')
             self._insert(conn, 'adjustment', delta_cents, rid=rid, idem=idempotency_key)
             return rid

@@ -14,10 +14,10 @@ def test_crash_recovery_and_tool_persistence(tmp_path):
  st2=Store(url);assert st2.recover_expired(now=1010)==[jid];assert st2.tool_result(jid,'tool-1')==('succeeded','output');assert st2.tool_result(jid,'unknown-op')[0]=='unknown'
  b=st2.claim(jid,'w2',now=1011);st2.register_result(jid,b[0],b[1],'recovered',now=1012)
 def test_ledger_reconcile_budget(tmp_path):
- st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
- st.ledger_add('estimated',100,jid);rid=st.reserve(80,100,jid)
- with pytest.raises(BudgetExceeded):st.reserve(30,100,jid)
- st.settle_reservation(rid,70,100);st.adjust_reservation(rid,-5,100,idempotency_key='adj-a')
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();st.configure_budget(100)
+ st.ledger_add('estimated',100,jid);rid=st.reserve(80,jid)
+ with pytest.raises(BudgetExceeded):st.reserve(30,jid)
+ st.settle_reservation(rid,70);st.adjust_reservation(rid,-5,idempotency_key='adj-a')
  st.ledger_add('subscription',500);st.ledger_add('local_resource',12,jid)
  t=st.ledger_totals();assert t=={'estimated':100,'reserved':80,'actual':70,'released_reservation':80,'adjustment':-5,'subscription':500,'local_resource':12}
  assert st.committed_cents()==65
@@ -43,10 +43,10 @@ def test_expired_worker_rejected_before_recovery(tmp_path):
 
 def test_concurrent_budget_reservations(tmp_path):
  import threading
- st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();st.configure_budget(100)
  results=[]
  def worker():
-  try:st.reserve(30,100,jid);results.append('ok')
+  try:st.reserve(30,jid);results.append('ok')
   except BudgetExceeded:results.append('exceeded')
  threads=[threading.Thread(target=worker) for _ in range(10)]
  [t.start() for t in threads];[t.join() for t in threads]
@@ -65,27 +65,27 @@ def test_tool_result_scoped_and_conflict(tmp_path):
 
 # --- Batch 01R.1 recovery tests ---
 def test_reservation_lifecycle_and_idempotent_replay(tmp_path):
- st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
- rid=st.reserve(60,100,jid,idempotency_key='k1')
- assert st.reserve(60,100,jid,idempotency_key='k1')==rid  # replay, no double hold
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();st.configure_budget(100)
+ rid=st.reserve(60,jid,idempotency_key='k1')
+ assert st.reserve(60,jid,idempotency_key='k1')==rid  # replay, no double hold
  assert st.committed_cents()==60
- with pytest.raises(IdempotencyConflict):st.reserve(61,100,jid,idempotency_key='k1')
- st.settle_reservation(rid,50,100);st.settle_reservation(rid,50,100)  # idempotent
- with pytest.raises(IdempotencyConflict):st.settle_reservation(rid,51,100)
+ with pytest.raises(IdempotencyConflict):st.reserve(61,jid,idempotency_key='k1')
+ st.settle_reservation(rid,50);st.settle_reservation(rid,50)  # idempotent
+ with pytest.raises(IdempotencyConflict):st.settle_reservation(rid,51)
  assert st.committed_cents()==50
  st.refund_reservation(rid,20,idempotency_key='ref-a');assert st.committed_cents()==30
  with pytest.raises(LedgerError):st.refund_reservation(rid,31,idempotency_key='ref-b')
- rid2=st.reserve(70,100,jid);st.release_reservation(rid2);st.release_reservation(rid2)
+ rid2=st.reserve(70,jid);st.release_reservation(rid2);st.release_reservation(rid2)
  assert st.committed_cents()==30
- with pytest.raises(LedgerError):st.settle_reservation(rid2,10,100)
+ with pytest.raises(LedgerError):st.settle_reservation(rid2,10)
  with pytest.raises(LedgerError):st.ledger_add('actual',10,jid)  # lifecycle kinds gated
  with pytest.raises(LedgerError):st.ledger_add('unavailable',10,jid)
  st.ledger_add('unavailable',0,jid)
 def test_settle_above_hold_respects_budget(tmp_path):
- st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
- rid=st.reserve(90,100,jid)
- with pytest.raises(BudgetExceeded):st.settle_reservation(rid,101,100)
- st.settle_reservation(rid,100,100);assert st.committed_cents()==100
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();st.configure_budget(100)
+ rid=st.reserve(90,jid)
+ with pytest.raises(BudgetExceeded):st.settle_reservation(rid,101)
+ st.settle_reservation(rid,100);assert st.committed_cents()==100
 def test_concurrent_tool_result_recording(tmp_path):
  import threading
  st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();out=[]
@@ -107,19 +107,19 @@ def test_resource_lease_expiry_reclaim_and_ownership():
  with rm.lease('w3',available_mb=4096):assert rm.active==1
  assert rm.active==0
 def test_ledger_adversarial_retries_and_types(tmp_path):
- st=Store(f"sqlite:///{tmp_path}/db.sqlite")
- with pytest.raises(LedgerError): st.reserve(True,100)
- with pytest.raises(LedgerError): st.reserve(10,0)
- with pytest.raises(LedgerError): st.reserve(10,100.5)
- rid=st.reserve(100,100,idempotency_key='r1'); st.settle_reservation(rid,40,100)
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");st.configure_budget(100)
+ with pytest.raises(LedgerError): st.reserve(True)
+ with pytest.raises(LedgerError): st.configure_budget(0)
+ with pytest.raises(LedgerError): st.configure_budget(100.5)
+ rid=st.reserve(100,idempotency_key='r1'); st.settle_reservation(rid,40)
  st.refund_reservation(rid,10,idempotency_key='refund-1')
  st.refund_reservation(rid,10,idempotency_key='refund-1')  # retry: no double refund
  assert st.committed_cents()==30
- st.adjust_reservation(rid,5,100,idempotency_key='adj-1')
- st.adjust_reservation(rid,5,100,idempotency_key='adj-1')  # retry: no double adjust
+ st.adjust_reservation(rid,5,idempotency_key='adj-1')
+ st.adjust_reservation(rid,5,idempotency_key='adj-1')  # retry: no double adjust
  assert st.committed_cents()==35
  with pytest.raises(IdempotencyConflict): st.refund_reservation(rid,11,idempotency_key='refund-1')
- with pytest.raises(IdempotencyConflict): st.reserve(100,100,idempotency_key='r1')  # settled, not an active hold
+ with pytest.raises(IdempotencyConflict): st.reserve(100,idempotency_key='r1')  # settled, not an active hold
  with pytest.raises(LedgerError): st.refund_reservation(rid,1000,idempotency_key='ref-c')
 def test_tool_result_identity_no_cross_job_collision(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite"); j1=st.create_job(); j2=st.create_job()
@@ -155,22 +155,54 @@ def test_resource_lease_validation():
  assert rm.heartbeat(tok,ttl_s=60,now=1001,owner='w1')
 
 def test_rid_none_and_key_validation(tmp_path):
- st=Store(f"sqlite:///{tmp_path}/db.sqlite"); rid=st.reserve(80,100)
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); st.configure_budget(100); rid=st.reserve(80)
  for bad in [None,'',123]:
   with pytest.raises(LedgerError): st.release_reservation(bad)
-  with pytest.raises(LedgerError): st.settle_reservation(bad,10,100)
+  with pytest.raises(LedgerError): st.settle_reservation(bad,10)
   with pytest.raises(LedgerError): st.refund_reservation(bad,10,idempotency_key='x')
  assert st.committed_cents()==80
- with pytest.raises(LedgerError): st.reserve(10,100,idempotency_key='')
+ with pytest.raises(LedgerError): st.reserve(10,idempotency_key='')
  with pytest.raises(LedgerError): st.refund_reservation(rid,10)  # key required
  st.release_reservation(rid); assert st.committed_cents()==0
 def test_store_budget_cannot_be_inflated_by_caller(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite",budget_cents=100)
- st.reserve(80,100)
- with pytest.raises(BudgetExceeded): st.reserve(80,1000)
+ st.reserve(80)
+ with pytest.raises(BudgetExceeded): st.reserve(80)  # caller cannot inflate: no budget argument exists
 def test_non_sqlite_blocked_and_claim_now_validation(tmp_path):
  with pytest.raises(LedgerError): Store('postgresql://localhost/db')
  st=Store(f"sqlite:///{tmp_path}/db.sqlite"); jid=st.create_job()
  a=st.claim(jid,'w1',lease_s=100,now=1000); assert a
  with pytest.raises(ValueError): st.claim(jid,'w2',now=float('nan'))
  assert st.claim(jid,'w2',now=1001) is None  # live lease not stolen
+
+# --- Batch 01R.3 CP2: persistent trusted budget ---
+def test_budget_persists_across_restart_and_cannot_be_inflated(tmp_path):
+ url=f"sqlite:///{tmp_path}/db.sqlite"
+ st=Store(url); st.configure_budget(100,currency='USD')
+ rid=st.reserve(80)
+ st2=Store(url)  # restart: budget survives, no constructor budget needed
+ assert st2.budget()=={'scope':'global','currency':'USD','amount_cents':100,'status':'active'}
+ with pytest.raises(BudgetExceeded): st2.reserve(30)
+ with pytest.raises(LedgerError): Store(url,budget_cents=1000)  # restart arg cannot inflate
+ st2.settle_reservation(rid,80); assert st2.committed_cents()==80
+def test_no_budget_configured_refuses_financial_ops(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite")
+ with pytest.raises(LedgerError): st.reserve(10)
+def test_budget_lifecycle_change_and_close(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); st.configure_budget(100)
+ with pytest.raises(LedgerError): st.configure_budget(200)  # already configured
+ rid=st.reserve(90)
+ with pytest.raises(LedgerError): st.change_budget(50)  # below committed
+ st.change_budget(200); st.reserve(100); assert st.committed_cents()==190
+ st.close_budget()
+ with pytest.raises(LedgerError): st.reserve(1)
+def test_concurrent_overspend_against_persistent_budget(tmp_path):
+ import threading
+ url=f"sqlite:///{tmp_path}/db.sqlite"; Store(url).configure_budget(100)
+ results=[]
+ def w():
+  try: Store(url).reserve(30); results.append('ok')
+  except BudgetExceeded: results.append('exceeded')
+ ts=[threading.Thread(target=w) for _ in range(10)]
+ [t.start() for t in ts]; [t.join() for t in ts]
+ assert results.count('ok')==3 and Store(url).committed_cents()==90

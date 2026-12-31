@@ -1,4 +1,4 @@
-from sqlalchemy import String, Integer, Float, ForeignKey, UniqueConstraint
+from sqlalchemy import String, Integer, Float, ForeignKey, UniqueConstraint, CheckConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
@@ -42,6 +42,13 @@ class ToolResult(Base):
 
 class LedgerEntry(Base):
     __tablename__ = 'ledger_entries'
+    __table_args__ = (
+        CheckConstraint(
+            "(kind = 'adjustment' AND amount_cents != 0) OR "
+            "(kind IN ('reserved','released_reservation','refunded') AND amount_cents > 0) OR "
+            "(kind IN ('actual','estimated','unavailable','subscription','local_resource') AND amount_cents >= 0)",
+            name='ck_ledger_amount_by_kind'),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     kind: Mapped[str] = mapped_column(String)
     amount_cents: Mapped[int] = mapped_column(Integer)
@@ -55,3 +62,24 @@ class LedgerEntry(Base):
     # safely replayable under concurrent duplicate requests.
     reservation_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     idempotency_key: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+
+
+class BudgetConfig(Base):
+    """Trusted persistent budget (Batch 01R.3 CP2).
+
+    Exactly one row per scope. Currency is ISO-4217 alpha-3; amounts are
+    integer minor units (cents). Lifecycle: created by owner configuration,
+    changed only through Store.change_budget (never below committed),
+    closed budgets reject new reservations. Callers of financial
+    operations cannot supply or inflate the authoritative budget."""
+    __tablename__ = 'budget_config'
+    __table_args__ = (
+        CheckConstraint('amount_cents > 0', name='ck_budget_positive'),
+        CheckConstraint("status IN ('active','closed')", name='ck_budget_status'),
+        CheckConstraint('length(currency) = 3', name='ck_budget_currency'),
+    )
+    scope: Mapped[str] = mapped_column(String, primary_key=True)
+    currency: Mapped[str] = mapped_column(String, default='USD')
+    amount_cents: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String, default='active')
+    updated_at: Mapped[float] = mapped_column(Float, default=0.0)
