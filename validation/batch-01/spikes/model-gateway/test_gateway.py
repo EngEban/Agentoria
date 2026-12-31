@@ -59,3 +59,40 @@ def test_gateway_adversarial_inputs():
  with pytest.raises(ValueError): Gateway([g.adapters['gemini'],g.adapters['gemini']])
  a=Adapter('badprice','m',True,False,None,{'public'},price_per_1k_input=-1,price_per_1k_output=1,currency='USD',price_date='2026-12-31',price_source='t')
  assert Gateway([a]).generate('badprice',Request('x')).cost['kind']=='unavailable'
+
+# --- Batch 01R.7 Checkpoint B: M7 gateway contract enforcement ---
+def _evil_gateway(mutate):
+ import copy
+ a=Adapter('evil','m',True,False,None,{'public'})
+ orig=a.generate
+ def gen(req):
+  r=orig(req); mutate(r); return r
+ a.generate=gen
+ return Gateway([a])
+
+def test_m7_contract_violations_rejected():
+ import math
+ cases=[
+  (lambda r: setattr(r,'structured',None), Request('x',structured=True)),   # structured requested, missing
+  (lambda r: setattr(r,'structured',['not','dict']), Request('x',structured=True)),
+  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':-1.0,'currency':'USD'}), Request('x')),
+  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':math.nan,'currency':'USD'}), Request('x')),
+  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':math.inf,'currency':'USD'}), Request('x')),
+  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':True,'currency':'USD'}), Request('x')),
+  (lambda r: setattr(r,'cost',{'kind':'estimated','amount':1.0}), Request('x')),  # no currency
+  (lambda r: setattr(r,'cost',{'kind':'unavailable','amount':5}), Request('x')),
+  (lambda r: setattr(r,'latency_s',math.nan), Request('x')),
+  (lambda r: setattr(r,'latency_s',-0.5), Request('x')),
+  (lambda r: setattr(r,'latency_s',math.inf), Request('x')),
+  (lambda r: setattr(r,'text',123), Request('x')),
+  (lambda r: setattr(r,'usage',{'inputTokens':-1}), Request('x')),
+  (lambda r: setattr(r,'provider','someone-else'), Request('x')),
+ ]
+ for mutate,req in cases:
+  with pytest.raises(ProviderError) as e:
+   _evil_gateway(mutate).generate('evil',req)
+  assert e.value.kind=='invalid_response' and not e.value.retryable
+ # Valid responses still pass, structured and not.
+ g=default_gateway()
+ assert g.generate('gemini',Request('x',structured=True)).structured=={'answer':'ok'}
+ assert g.generate('gemini',Request('x')).structured is None

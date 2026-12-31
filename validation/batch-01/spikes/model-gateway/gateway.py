@@ -104,18 +104,47 @@ class Gateway:
         self.adapters = {a.name: a for a in adapters}
 
     @staticmethod
-    def _validate(adapter, resp):
+    def _validate(adapter, resp, req=None):
+        """Enforce the response contract (01R.7 M7). The request is part
+        of validation: structured output that was requested MUST be
+        present as an object; cost amounts must be finite/non-negative
+        when estimated and absent when unavailable; latency must be a
+        finite non-negative number; text must be a string. A violating
+        adapter response is an invalid_response ProviderError (not
+        retryable, so fallback cannot launder a contract breach)."""
+        def bad(msg):
+            raise ProviderError(msg, kind='invalid_response')
+        if not isinstance(resp, Response):
+            bad('adapter did not return a Response')
         if resp.provider != adapter.name or resp.model != adapter.model:
-            raise ProviderError('adapter response identity mismatch', kind='invalid_response')
+            bad('adapter response identity mismatch')
+        if not isinstance(resp.text, str):
+            bad('response text is not a string')
+        if req is not None and req.structured and resp.structured is None:
+            bad('structured output was requested but is missing')
         if resp.structured is not None and not isinstance(resp.structured, dict):
-            raise ProviderError('structured response is not an object', kind='invalid_response')
+            bad('structured response is not an object')
         if resp.usage is not None:
             if not isinstance(resp.usage, dict) or any(
-                    not isinstance(v,int) or isinstance(v,bool) or v < 0
-                    for v in resp.usage.values()):
-                raise ProviderError('usage is malformed', kind='invalid_response')
+                    not isinstance(k,str) or not isinstance(v,int)
+                    or isinstance(v,bool) or v < 0
+                    for k,v in resp.usage.items()):
+                bad('usage is malformed')
+        if (isinstance(resp.latency_s,bool)
+                or not isinstance(resp.latency_s,(int,float))
+                or not math.isfinite(resp.latency_s) or resp.latency_s < 0):
+            bad('latency_s must be finite and non-negative')
         if not isinstance(resp.cost, dict) or resp.cost.get('kind') not in ('estimated','unavailable'):
-            raise ProviderError('cost is malformed', kind='invalid_response')
+            bad('cost is malformed')
+        amount = resp.cost.get('amount')
+        if resp.cost['kind'] == 'estimated':
+            if (isinstance(amount,bool) or not isinstance(amount,(int,float))
+                    or not math.isfinite(amount) or amount < 0):
+                bad('estimated cost amount must be finite and non-negative')
+            if not isinstance(resp.cost.get('currency'), str) or len(resp.cost['currency']) != 3:
+                bad('estimated cost requires an ISO-4217 currency')
+        elif amount is not None:
+            bad('unavailable cost must not carry an amount')
         return resp
 
     def _adapter(self, name):
@@ -130,7 +159,7 @@ class Gateway:
         if fallback: self._adapter(fallback)
         started = time.monotonic()
         try:
-            return self._validate(self._adapter(provider), self._adapter(provider).generate(req))
+            return self._validate(self._adapter(provider), self._adapter(provider).generate(req), req)
         except ProviderError as e:
             # Fallback only when policy allows: retryable or rate-limited.
             # Non-retryable, classification, and unsupported-capability
@@ -144,8 +173,8 @@ class Gateway:
                 raise ProviderError('request deadline exhausted before fallback',
                                     retryable=True, kind='timeout') from e
             fb = self._adapter(fallback)
-            return self._validate(fb, fb.generate(
-                dataclasses.replace(req, timeout_s=remaining)))
+            fb_req = dataclasses.replace(req, timeout_s=remaining)
+            return self._validate(fb, fb.generate(fb_req), fb_req)
 
 def default_gateway():
     # tool_calling=False everywhere: the mocks do not implement tool calls,
