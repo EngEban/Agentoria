@@ -62,6 +62,9 @@ class LedgerEntry(Base):
     # safely replayable under concurrent duplicate requests.
     reservation_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     idempotency_key: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+    # Legacy entries whose reservation grouping cannot be reconstructed
+    # are marked for explicit owner reconciliation (Batch 01R.3 CP4).
+    reconciliation_required: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
 
 
 class BudgetConfig(Base):

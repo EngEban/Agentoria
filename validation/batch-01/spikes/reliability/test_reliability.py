@@ -242,3 +242,41 @@ def test_concurrent_reclaim_vs_delayed_stale_write(tmp_path):
  [t.start() for t in ts]; [t.join() for t in ts]
  # Lease already expired at now=2000, so the stale write can never record.
  assert 'stale-rejected' in outcomes and st.tool_result(jid,'t') is None
+
+# --- Batch 01R.3 CP4: legacy ledger migration ---
+def test_legacy_ledger_migration_preserves_amounts_and_marks_reconciliation(tmp_path):
+ import sqlite3
+ rel=os.path.dirname(__file__); db=tmp_path/'legacy.db'
+ env=dict(os.environ,VALIDATION_DB_URL=f'sqlite:///{db}')
+ def alembic(*a):
+  return subprocess.run([sys.executable,'-m','alembic','-c',rel+'/alembic.ini',*a],
+                        cwd=rel,env=env,capture_output=True,text=True,timeout=60)
+ assert alembic('upgrade','0001_initial').returncode==0
+ c=sqlite3.connect(db)
+ # Populated legacy lifecycle: reserved+settled, reserved+released, refund.
+ c.executemany("insert into ledger_entries(kind,amount_cents,job_id,note) values(?,?,?,?)",[
+  ('reserved',100,'job1',''),('actual',70,'job1',''),('released_reservation',100,'job1',''),
+  ('reserved',50,'job2',''),('released_reservation',50,'job2',''),
+  ('refunded',10,'job1',''),('estimated',999,'job1','')])
+ c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ rows=c.execute("select kind,amount_cents,reservation_id,reconciliation_required from ledger_entries order by id").fetchall()
+ assert [x[1] for x in rows]==[100,70,100,50,50,10,999]  # no amount lost/changed
+ assert all(x[2] and x[2].startswith('legacy:') and x[3]==1 for x in rows[:6])
+ assert rows[6][2] is None and rows[6][3]==0  # informational untouched
+ c.close()
+ st=Store(f'sqlite:///{db}')
+ # Committed = held(150-150) + actual70 - refunded10 = 60, preserved.
+ assert st.committed_cents()==60
+ legacy_rid=rows[0][2]
+ with pytest.raises(LedgerError): st.release_reservation(legacy_rid)  # blocked until reconciled
+ st.reconcile_reservation(legacy_rid)
+ # Post-upgrade lifecycle on a NEW reservation works against preserved totals.
+ st.configure_budget(200); rid=st.reserve(100); st.settle_reservation(rid,90)
+ assert st.committed_cents()==150
+ # Downgrade: amounts lossless, marks/identities intentionally irreversible.
+ r=alembic('downgrade','0004_persistent_budget'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ assert c.execute("select sum(amount_cents) from ledger_entries").fetchone()[0]==100+70+100+50+50+10+999+100+90+100
+ assert c.execute("select count(*) from ledger_entries where reservation_id like 'legacy:%'").fetchone()[0]==0

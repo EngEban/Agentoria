@@ -365,6 +365,11 @@ class Store:
         return True
 
     def _reservation_state(self, conn, rid):
+        marked = conn.execute(text(
+            'SELECT COUNT(*) FROM ledger_entries WHERE reservation_id=:r AND reconciliation_required=1'),
+            {'r':rid}).scalar()
+        if marked:
+            raise LedgerError(f'reservation {rid} requires explicit reconciliation before lifecycle operations')
         t = self._totals_conn(conn, rid)
         if 'reserved' not in t:
             raise LedgerError(f'unknown reservation {rid}')
@@ -402,6 +407,18 @@ class Store:
                 raise LedgerError('settled reservation cannot be released; use refund/adjustment')
             if held > 0:
                 self._insert(conn, 'released_reservation', held, rid=rid)
+            return rid
+        return self._ledger_txn(fn)
+
+    def reconcile_reservation(self, rid):
+        """Owner acknowledgement that a legacy reservation was reviewed;
+        clears the reconciliation mark without changing any amount."""
+        _valid_rid(rid)
+        def fn(conn):
+            r = conn.execute(text(
+                'UPDATE ledger_entries SET reconciliation_required=0 WHERE reservation_id=:r'),
+                {'r':rid})
+            if r.rowcount == 0: raise LedgerError(f'unknown reservation {rid}')
             return rid
         return self._ledger_txn(fn)
 
