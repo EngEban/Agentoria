@@ -1,0 +1,14 @@
+tested-source-sha: 70d51f9ac0dd57b7ef0e52d7a32210efe668fd36
+branch: review/batch-01r5-legacy-identity
+2026-12-31T15:47Z
+Python 3.12.3
+Linux 7.0.0-58-generic x86_64
+Node v24.22.1
+npm 10.9.4
+commands:
+- .venv-01r5/bin/python scripts/run_all.py unit -> exit 0, 85 passed (unit.log)
+- .venv-01r5/bin/python scripts/run_all.py integration -> exit 0, 4 passed (integration.log)
+- .venv-01r5/bin/python scripts/run_all.py packaging -> exit 0, 1 passed (packaging.log)
+- spikes/desktop-shell: rm -rf node_modules dist && npm ci && npm run build -> exit 0 (frontend-build.log)
+fresh-environment: new venv .venv-01r5 installed from requirements-validation.txt (pinned direct deps; transitive not hash-locked, Partially Proven); frontend node_modules/dist deleted before npm ci; no stale binaries reused (integration/packaging rebuilt from source).
+note: local checkout HEAD 26c4738 has identical content to tested remote SHA for all validation files (snapshot-push history); gates ran on that content. This evidence commit itself is documentation only and does not change tested source.

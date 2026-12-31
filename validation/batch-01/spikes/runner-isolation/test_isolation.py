@@ -179,3 +179,298 @@ def test_write_preserves_mode_and_content(env):
  p=a.workspace/'app.py'; p.chmod(0o640)
  r.write(a,'app.py','changed\n')
  assert p.read_text()=='changed\n'; assert oct(p.stat().st_mode & 0o777)=='0o640'
+
+# --- Batch 01R.6 Checkpoint A / H1: layered secret-seeding policy ---
+def test_h1_original_attack_scenario_not_reproducible(env):
+ r,orig,tmp=env
+ # The exact audit bypasses: ordinary names the old denylist seeded.
+ for name in ['prod.env','config.env','id_dsa','auth_token.json','service-account.json']:
+  (orig/name).write_text('SECRET-VALUE\n')
+ (orig/'secrets').mkdir(); (orig/'secrets/nested.txt').write_text('SECRET-VALUE\n')
+ (orig/'credentials').mkdir(); (orig/'credentials/aws.txt').write_text('SECRET-VALUE\n')
+ a=r.create_attempt('run')
+ for name in ['prod.env','config.env','id_dsa','auth_token.json','service-account.json',
+              'secrets/nested.txt','credentials/aws.txt']:
+  assert not (a.workspace/name).exists(), name
+  assert name.split('/')[0] in a.excluded_files or name in a.excluded_files, (name,a.excluded_files)
+ # And the agent cannot recreate/read them inside the workspace either.
+ for name in ['prod.env','id_dsa','auth_token.json','secrets/x.txt','credentials/x.txt']:
+  with pytest.raises(IsolationError): r.write(a,name,'x')
+  with pytest.raises(IsolationError): r.read(a,name)
+ assert (a.workspace/'app.py').exists()  # legitimate seeding unaffected
+def test_h1_adversarial_name_matrix(env):
+ r,orig,tmp=env
+ rejected=['PROD.ENV','Config.Env','id_rsa','id_ecdsa.pub','id_ed25519','api_key.txt',
+  'api-key.json','apikey.txt','client_secret.json','access-token.yaml','refresh_token.txt',
+  'private.key','cert.pem','store.p12','keystore.jks','kubeconfig','prod.kubeconfig',
+  '.env.local','.envrc','.npmrc','.hidden.txt','.config/settings.json','config.env.bak',
+  'prod.env~','aws-credentials','my-password.txt','token.json','auth.json','auth.yaml',
+  'deep/nested/secrets/a.py','prod-secrets/a.py','app/credentials/db.txt','.ssh/config',
+  'firebase-adminsdk-abc123.json','wallet.dat','backup.keystore','env.production']
+ accepted=['app.py','README.md','config.py','settings.json','auth.py','tokenizer.py',
+  'docs/tokenizer.md','environment.py','env_utils.py','identity.py','keyboard.py',
+  'monkey.py','account.py','service.py','data.csv','notes.txt','.gitignore',
+  '.editorconfig','src/main.rs','Makefile','Dockerfile']
+ for name in rejected:
+  p=orig/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('SECRET-VALUE\n')
+ for name in accepted:
+  p=orig/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('ok\n')
+ a=r.create_attempt('run')
+ for name in rejected:
+  assert not (a.workspace/name).exists(), name
+ for name in accepted:
+  assert (a.workspace/name).exists(), name
+def test_h1_private_key_content_refused_under_any_name(env):
+ r,orig,tmp=env
+ (orig/'notes.txt').write_text('-----BEGIN OPENSSH PRIVATE KEY-----\nZm9v\n-----END OPENSSH PRIVATE KEY-----\n')
+ (orig/'data.bin.txt').write_text('-----BEGIN RSA PRIVATE KEY-----\nZm9v\n')
+ a=r.create_attempt('run')
+ assert not (a.workspace/'notes.txt').exists() and 'notes.txt' in a.excluded_files
+ assert not (a.workspace/'data.bin.txt').exists()
+ with pytest.raises(IsolationError):
+  r.write(a,'innocent.txt','-----BEGIN PRIVATE KEY-----\nZm9v\n')
+ # Planted directly in the workspace (bypassing write): promotion refuses.
+ (a.workspace/'planted.txt').write_text('-----BEGIN EC PRIVATE KEY-----\nZm9v\n')
+ with pytest.raises(IsolationError): r.promote(a,'stage')
+ assert not (r.promotion_root/'stage/planted.txt').exists()
+def test_h1_excluded_files_recorded_for_owner_review(env):
+ r,orig,tmp=env
+ (orig/'prod.env').write_text('SECRET-VALUE\n'); (orig/'secrets').mkdir()
+ (orig/'secrets/a.txt').write_text('SECRET-VALUE\n')
+ a=r.create_attempt('run')
+ assert 'prod.env' in a.excluded_files and 'secrets' in a.excluded_files
+
+# --- Batch 01R.6 Checkpoint A / H2: atomic fencing ---
+def test_h2_supersede_mid_promote_cannot_interleave(env,monkeypatch):
+ # Original audit reproduction: superseding after promote's final
+ # fencing check, during its write loop, let the stale attempt finish
+ # writing into the promotion root. Now the supersede must block until
+ # promote linearizes (attempt was still current), and only then win.
+ import isolation as iso, threading
+ r,orig,tmp=env; a=r.create_attempt('run')
+ r.write(a,'app.py','current\n'); r.write(a,'b.txt','current2\n')
+ real=iso._safe_write_bytes; state={}
+ def hooked(root,rel,data):
+  if rel in ('app.py','b.txt') and 't' not in state:
+   state['t']=threading.Thread(target=lambda: state.__setitem__('b',r.create_attempt('run')))
+   state['t'].start(); state['t'].join(0.3)
+   state['blocked']=state['t'].is_alive()  # supersede cannot interleave
+   state['still_active']=a.active
+  return real(root,rel,data)
+ monkeypatch.setattr(iso,'_safe_write_bytes',hooked)
+ assert sorted(r.promote(a,'stage'))==['app.py','b.txt']
+ assert state['blocked'] and state['still_active']
+ state['t'].join(5); assert not state['t'].is_alive()  # no deadlock
+ assert (r.promotion_root/'stage/app.py').read_text()=='current\n'
+ # After linearization the new attempt owns the run; old worker is stale.
+ assert not a.active
+ with pytest.raises(IsolationError): r.write(a,'app.py','stale\n')
+ with pytest.raises(IsolationError): r.promote(a,'stage2')
+ r.write(state['b'],'app.py','new-owner\n')
+def test_h2_supersede_wins_first_promote_rejected(env):
+ r,orig,tmp=env; a=r.create_attempt('run'); r.write(a,'app.py','old\n')
+ b=r.create_attempt('run')  # supersede linearizes first
+ with pytest.raises(IsolationError): r.promote(a,'stage')
+ assert not (r.promotion_root/'stage').exists()
+ r.write(b,'app.py','new\n'); assert r.promote(b,'stage')==['app.py']
+ assert (r.promotion_root/'stage/app.py').read_text()=='new\n'
+def test_h2_expire_then_reacquire_old_worker_rejected(env):
+ r,orig,tmp=env; a=r.create_attempt('run'); r.write(a,'app.py','a\n')
+ r.expire(a); assert a.lease_status=='expired'
+ b=r.create_attempt('run')  # lease reacquired by a newer attempt
+ for op in (lambda: r.write(a,'app.py','stale\n'), lambda: r.read(a,'app.py'),
+            lambda: r.diff(a), lambda: r.artifact(a,'app.py'),
+            lambda: r.promote(a,'stage'), lambda: r.spawn_writer(a,'late.txt')):
+  with pytest.raises(IsolationError): op()
+ r.write(b,'app.py','b\n'); assert r.read(b,'app.py')=='b\n'
+def test_h2_concurrent_write_expire_and_promote_supersede_races(env):
+ import threading
+ r,orig,tmp=env
+ for i in range(30):
+  a=r.create_attempt(f'race-{i}'); r.write(a,'app.py','v0\n')
+  errors=[]
+  def writer():
+   try:
+    for j in range(20): r.write(a,'app.py',f'v{j}\n')
+   except IsolationError: errors.append('stale')
+  def expirer():
+   time.sleep(0.001*(i%5)); r.expire(a)
+  ts=[threading.Thread(target=writer),threading.Thread(target=expirer)]
+  [t.start() for t in ts]; [t.join(10) for t in ts]
+  assert not any(t.is_alive() for t in ts)  # no deadlock
+  # Whatever linearized, content is a whole written version, never torn,
+  # and after expiry the attempt can never write again.
+  assert (a.workspace/'app.py').read_text() in {f'v{j}\n' for j in range(20)}|{'v0\n'}
+  with pytest.raises(IsolationError): r.write(a,'app.py','after\n')
+ for i in range(20):
+  a=r.create_attempt(f'promo-{i}'); r.write(a,'app.py','x\n')
+  out={}
+  def promoter():
+   try: out['promoted']=r.promote(a,f'stage-{i}')
+   except IsolationError: out['promoted']=None
+  def superseder():
+   out['b']=r.create_attempt(f'promo-{i}')
+  ts=[threading.Thread(target=promoter),threading.Thread(target=superseder)]
+  [t.start() for t in ts]; [t.join(10) for t in ts]
+  assert not any(t.is_alive() for t in ts)
+  stage=r.promotion_root/f'stage-{i}/app.py'
+  # Either promote linearized while current (file present, whole) or
+  # supersede won first (no promotion at all). Never a stale partial.
+  if out['promoted'] is None: assert not stage.exists()
+  else: assert stage.read_text()=='x\n'
+  with pytest.raises(IsolationError): r.write(a,'app.py','stale\n')
+def test_h2_expire_blocks_until_write_linearizes(env,monkeypatch):
+ import isolation as iso, threading
+ r,orig,tmp=env; a=r.create_attempt('run')
+ real=iso._safe_write_bytes; state={}
+ def hooked(root,rel,data):
+  if rel=='app.py' and 't' not in state:
+   state['t']=threading.Thread(target=lambda: r.expire(a)); state['t'].start()
+   state['t'].join(0.3); state['blocked']=state['t'].is_alive()
+  return real(root,rel,data)
+ monkeypatch.setattr(iso,'_safe_write_bytes',hooked)
+ r.write(a,'app.py','written-while-current\n')
+ assert state['blocked']
+ state['t'].join(5); assert not state['t'].is_alive()
+ assert (a.workspace/'app.py').read_text()=='written-while-current\n'
+ with pytest.raises(IsolationError): r.write(a,'app.py','stale\n')
+
+# --- Batch 01R.7 Checkpoint B: M9/L3/L4/L5 ---
+def test_l3_promotion_target_reuse_refused(env):
+ r,orig,tmp=env;a=r.create_attempt('run');r.write(a,'feature.txt','new\n')
+ assert r.promote(a,'stage')==['feature.txt']
+ assert (r.promotion_root/'stage/.agentoria-promotion.json').exists()
+ b=r.create_attempt('run');r.write(b,'feature.txt','other\n')
+ with pytest.raises(IsolationError): r.promote(b,'stage')  # other attempt's target
+ assert (r.promotion_root/'stage/feature.txt').read_text()=='new\n'  # not overwritten
+ assert r.promote(b,'stage',allow_reuse=True)==['feature.txt']  # explicit reuse
+ # Foreign non-empty target without marker is refused too.
+ foreign=r.promotion_root/'foreign';foreign.mkdir();(foreign/'x.txt').write_text('x')
+ with pytest.raises(IsolationError): r.promote(b,'foreign')
+ assert (foreign/'x.txt').read_text()=='x'
+
+def test_l5_attempt_fd_and_reap(env):
+ r,orig,tmp=env;a=r.create_attempt('run');r.write(a,'f.txt','x')
+ assert a.attempt_id in r._attempt_fds
+ r.expire(a)
+ assert a.attempt_id not in r._attempt_fds  # fd released on expire
+ b=r.create_attempt('run');c=r.create_attempt('run')  # b superseded
+ assert b.attempt_id not in r._attempt_fds and c.attempt_id in r._attempt_fds
+ reaped=r.reap_inactive(remove_workspaces=True)
+ assert set(reaped)=={a.attempt_id,b.attempt_id}
+ assert not a.workspace.exists() and c.workspace.exists()
+ assert r.write(c,'ok.txt','still-current')  # fencing unaffected by reap
+ assert r.reap_inactive()==[]
+
+def test_m9_single_process_boundary_documented():
+ import isolation,sys,os
+ assert 'SINGLE-PROCESS BOUNDARY' in isolation.Runner.__doc__
+ assert 'BLOCKED' in isolation.Runner.__doc__
+ assert 'PATHNAME' in isolation.Runner.spawn_writer.__doc__
+ sys.path.insert(0,os.path.join(os.path.dirname(__file__),'..','reliability'))
+ from service import ResourceManager
+ assert 'SINGLE-PROCESS BOUNDARY' in ResourceManager.__doc__
+
+# --- Batch 01R.8 Checkpoint C: N1/N9 ---
+def test_n1_double_extension_and_variant_secrets_not_seeded(env):
+ r,orig,tmp=env
+ rejected=['prod.env.txt','cert.p12.txt','key.pem.txt','token.json.txt',
+  'wallet.dat.txt','signing.p12.bak.txt','prod.env.local',
+  'config.env.production','kubeconfig.yaml','kube-config.yaml',
+  'terraform.tfstate','prod.tfvars','authkey.p8','deploy_key.json',
+  'signing-key.json','key.json','ssh_key','access-key.json','shadow',
+  'envrc.txt','prod.env/config.txt','id_rsa/config.txt']
+ accepted=['monkey.json','keyboard.json','tokenizer.json','environment.txt',
+  'envelope.txt','config.json','hockey.json','token.py','key.py']
+ for name in rejected+accepted:
+  p=orig/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('x\n')
+ a=r.create_attempt('run')
+ for name in rejected:
+  assert not (a.workspace/name).exists(), name
+ for name in accepted:
+  assert (a.workspace/name).exists(), name
+ for name in ['prod.env.txt','prod.env/config.txt','id_rsa/config.txt']:
+  with pytest.raises(IsolationError): r.write(a,name,'x')
+  with pytest.raises(IsolationError): r.read(a,name)
+
+def test_n9_promote_partial_failure_retry_same_attempt(env,monkeypatch):
+ import isolation as iso,json
+ r,orig,tmp=env;a=r.create_attempt('run')
+ r.write(a,'one.txt','1');r.write(a,'two.txt','2')
+ real=iso._safe_write_bytes
+ def flaky(root,rel,data):
+  if rel=='two.txt': raise iso.IsolationError('simulated disk full')
+  return real(root,rel,data)
+ monkeypatch.setattr(iso,'_safe_write_bytes',flaky)
+ with pytest.raises(IsolationError): r.promote(a,'stage')
+ marker=json.loads((r.promotion_root/'stage/.agentoria-promotion.json').read_text())
+ assert marker['attempt_id']==a.attempt_id and marker['status']=='in-progress'
+ monkeypatch.setattr(iso,'_safe_write_bytes',real)
+ # Same attempt completes its partial promotion; content is whole.
+ assert sorted(r.promote(a,'stage'))==['one.txt','two.txt']
+ assert (r.promotion_root/'stage/two.txt').read_text()=='2'
+ marker=json.loads((r.promotion_root/'stage/.agentoria-promotion.json').read_text())
+ assert marker['status']=='complete'
+ # Another attempt is still refused.
+ b=r.create_attempt('run');r.write(b,'one.txt','other')
+ with pytest.raises(IsolationError): r.promote(b,'stage')
+ # Promote onto an existing file is a typed error, not NotADirectoryError.
+ (r.promotion_root/'afile').write_text('z')
+ with pytest.raises(IsolationError): r.promote(b,'afile')
+
+def test_n9_runner_lifecycle_typed_errors(env,tmp_path):
+ import isolation as iso,os
+ r,orig,tmp=env;a=r.create_attempt('run')
+ with pytest.raises(IsolationError): r.write(a,'b.txt',b'bytes')
+ (a.workspace/'bin.dat').write_bytes(b'\xff\xfe')
+ with pytest.raises(IsolationError): r.read(a,'bin.dat')
+ assert r.artifact(a,'bin.dat')['bytes']==2  # binary via artifact still works
+ with pytest.raises(IsolationError): r.create_attempt('../escape')
+ with pytest.raises(IsolationError): r.create_attempt('')
+ # Missing original: no directories created, no fd leaked.
+ before=len(os.listdir('/proc/self/fd'))
+ with pytest.raises(IsolationError):
+  iso.Runner(tmp_path/'att',tmp_path/'missing',tmp_path/'promo')
+ assert not (tmp_path/'att').exists() and not (tmp_path/'promo').exists()
+ assert len(os.listdir('/proc/self/fd'))==before
+ # Foreign expire is refused and does not touch the attempt.
+ r2=iso.Runner(tmp_path/'att2',orig,tmp_path/'promo2');a2=r2.create_attempt('run')
+ with pytest.raises(IsolationError): r.expire(a2)
+ assert a2.active; r2.write(a2,'ok.txt','still mine')
+ # Use after close is typed.
+ r2.close()
+ with pytest.raises(IsolationError): r2.write(a2,'x.txt','y')
+ with pytest.raises(IsolationError): r2.create_attempt('run')
+ with pytest.raises(IsolationError): r2.diff(a2)
+
+def test_n9_file_count_and_depth_caps(env,monkeypatch):
+ import isolation as iso
+ r,orig,tmp=env
+ for i in range(20): (orig/f'f{i}.txt').write_text('x')
+ monkeypatch.setattr(iso,'MAX_FILES',10)
+ with pytest.raises(IsolationError): r.create_attempt('run')
+ monkeypatch.setattr(iso,'MAX_FILES',10000)
+ deep=orig
+ for i in range(20): deep=deep/'d';deep.mkdir()
+ (deep/'f.txt').write_text('x')
+ monkeypatch.setattr(iso,'MAX_DEPTH',5)
+ with pytest.raises(IsolationError): r.create_attempt('run2')
+
+
+def test_d2_session_cookie_and_datastore_files_not_seeded(env):
+ import isolation as iso
+ r,orig,tmp=env
+ for n in ['private.json','auth.txt','cookies.json','session.json','bearer.txt',
+           'jwt.json','otp.txt','login.json','keystore.json','export.har',
+           'app.db','db.sqlite','dump.sql','dotenv.txt','wp-config.php',
+           'local_settings.py','htpasswd']:
+  (orig/n).write_text('secret-ish')
+ for n in ['auth.py','session.py','schema.sql','config.json','settings.py']:
+  (orig/n).write_text('code')
+ a=r.create_attempt('run')
+ for n in ['private.json','cookies.json','session.json','app.db','dump.sql',
+           'wp-config.php','local_settings.py']:
+  assert n in a.excluded_files and not (a.workspace/n).exists(),n
+ for n in ['auth.py','session.py','schema.sql','config.json','settings.py']:
+  assert (a.workspace/n).exists(),n
+ with pytest.raises(IsolationError): r.write(a,'cookies.json','x')

@@ -38,11 +38,7 @@ class Adapter:
     reports_usage: bool = True
 
     def generate(self, req: Request) -> Response:
-        if (isinstance(req.timeout_s,bool) or not isinstance(req.timeout_s,(int,float))
-                or not math.isfinite(req.timeout_s) or req.timeout_s <= 0):
-            raise ProviderError('timeout_s must be positive and finite', kind='invalid_request')
-        if not isinstance(req.prompt,str) or len(req.prompt) > 1_000_000:
-            raise ProviderError('prompt invalid or too large', kind='invalid_request')
+        _validate_request(req)
         if self.context_tokens is not None and len(req.prompt) > self.context_tokens * 4:
             raise ProviderError('prompt exceeds adapter context budget', kind='invalid_request')
         if (isinstance(self.delay_s,bool) or not isinstance(self.delay_s,(int,float))
@@ -94,6 +90,25 @@ class Adapter:
         return {'kind': 'unavailable', 'amount': None, 'currency': None,
                 'note': 'no dated official price configured; cost not estimated'}
 
+def _validate_request(req):
+    """Request contract, checked by BOTH Adapter.generate and
+    Gateway.generate (01R.8 N7) so a misbehaving adapter cannot bypass
+    it and malformed types surface as ProviderError, not TypeError."""
+    if not isinstance(req, Request):
+        raise ProviderError('request must be a Request', kind='invalid_request')
+    if (isinstance(req.timeout_s,bool) or not isinstance(req.timeout_s,(int,float))
+            or not math.isfinite(req.timeout_s) or req.timeout_s <= 0):
+        raise ProviderError('timeout_s must be positive and finite', kind='invalid_request')
+    if not isinstance(req.prompt,str) or len(req.prompt) > 1_000_000:
+        raise ProviderError('prompt invalid or too large', kind='invalid_request')
+    if not isinstance(req.classification,str) or not req.classification:
+        raise ProviderError('classification must be a non-empty string', kind='invalid_request')
+    if not isinstance(req.structured,bool):
+        raise ProviderError('structured must be a boolean', kind='invalid_request')
+    if req.tools is not None and (not isinstance(req.tools,list)
+                                  or len(req.tools) > 128):
+        raise ProviderError('tools must be a bounded list or None', kind='invalid_request')
+
 class Gateway:
     def __init__(self, adapters):
         names = [a.name for a in adapters]
@@ -101,36 +116,106 @@ class Gateway:
             raise ValueError('duplicate or empty adapter registry')
         if any(a.live for a in adapters):
             raise ValueError('live adapters are not implemented in this mock gateway')
+        for a in adapters:
+            if (not isinstance(a.name,str) or not a.name
+                    or not isinstance(a.model,str) or not a.model
+                    or not isinstance(a.structured_output,bool)
+                    or not isinstance(a.tool_calling,bool)
+                    or not (a.context_tokens is None or
+                            (isinstance(a.context_tokens,int)
+                             and not isinstance(a.context_tokens,bool)
+                             and a.context_tokens > 0))
+                    or not isinstance(a.allowed_classifications,(set,frozenset))
+                    or not a.allowed_classifications
+                    or not all(isinstance(c,str) and c for c in a.allowed_classifications)
+                    or a.fail_kind not in ('retryable','non_retryable','rate_limited')):
+                raise ValueError(f'adapter {a.name!r} metadata is malformed')
         self.adapters = {a.name: a for a in adapters}
 
     @staticmethod
-    def _validate(adapter, resp):
+    def _validate(adapter, resp, req=None):
+        """Enforce the response contract (01R.7 M7). The request is part
+        of validation: structured output that was requested MUST be
+        present as an object; cost amounts must be finite/non-negative
+        when estimated and absent when unavailable; latency must be a
+        finite non-negative number; text must be a string. A violating
+        adapter response is an invalid_response ProviderError (not
+        retryable, so fallback cannot launder a contract breach)."""
+        def bad(msg):
+            raise ProviderError(msg, kind='invalid_response')
+        if not isinstance(resp, Response):
+            bad('adapter did not return a Response')
         if resp.provider != adapter.name or resp.model != adapter.model:
-            raise ProviderError('adapter response identity mismatch', kind='invalid_response')
-        if resp.structured is not None and not isinstance(resp.structured, dict):
-            raise ProviderError('structured response is not an object', kind='invalid_response')
+            bad('adapter response identity mismatch')
+        if not isinstance(resp.text, str) or len(resp.text) > 1_000_000:
+            bad('response text is not a bounded string')
+        if req is not None and req.structured and resp.structured is None:
+            bad('structured output was requested but is missing')
+        if resp.structured is not None:
+            if not isinstance(resp.structured, dict):
+                bad('structured response is not an object')
+            try:
+                if len(json.dumps(resp.structured)) > 1_000_000:
+                    bad('structured response exceeds size limit')
+            except (TypeError, ValueError):
+                bad('structured response is not JSON-serializable')
         if resp.usage is not None:
-            if not isinstance(resp.usage, dict) or any(
-                    not isinstance(v,int) or isinstance(v,bool) or v < 0
-                    for v in resp.usage.values()):
-                raise ProviderError('usage is malformed', kind='invalid_response')
+            if (not isinstance(resp.usage, dict)
+                    or not {'inputTokens','outputTokens'} <= set(resp.usage)
+                    or any(not isinstance(k,str) or not isinstance(v,int)
+                           or isinstance(v,bool) or v < 0 or v > 10**9
+                           for k,v in resp.usage.items())):
+                bad('usage is malformed')
+        if (isinstance(resp.latency_s,bool)
+                or not isinstance(resp.latency_s,(int,float))
+                or not math.isfinite(resp.latency_s) or resp.latency_s < 0):
+            bad('latency_s must be finite and non-negative')
+        if req is not None and resp.latency_s > req.timeout_s + 1:
+            bad('latency_s exceeds the request deadline')
         if not isinstance(resp.cost, dict) or resp.cost.get('kind') not in ('estimated','unavailable'):
-            raise ProviderError('cost is malformed', kind='invalid_response')
+            bad('cost is malformed')
+        amount = resp.cost.get('amount')
+        if resp.cost['kind'] == 'estimated':
+            if (isinstance(amount,bool) or not isinstance(amount,(int,float))
+                    or not math.isfinite(amount) or amount < 0
+                    or amount > 10**12):
+                # Bounded like usage/latency/text (01R.9 D3): a finite
+                # but absurd amount (1e308) is a contract breach, not a
+                # cost anyone may record against a budget.
+                bad('estimated cost amount must be finite, non-negative and bounded')
+            cur = resp.cost.get('currency')
+            if not isinstance(cur, str) or len(cur) != 3 or not cur.isalpha() or cur != cur.upper():
+                bad('estimated cost requires an ISO-4217 alpha-3 uppercase currency')
+        elif amount is not None:
+            bad('unavailable cost must not carry an amount')
         return resp
 
     def _adapter(self, name):
+        if not isinstance(name,str):
+            raise ProviderError('provider name must be a string', kind='unknown_provider')
         try: return self.adapters[name]
         except KeyError:
             raise ProviderError(f'unknown provider {name!r}', kind='unknown_provider') from None
 
     def generate(self, provider, req, fallback=None):
+        _validate_request(req)
         if fallback is not None and fallback == provider:
             raise ProviderError('fallback must differ from provider', kind='invalid_request')
         self._adapter(provider)
         if fallback: self._adapter(fallback)
         started = time.monotonic()
         try:
-            return self._validate(self._adapter(provider), self._adapter(provider).generate(req))
+            resp = self._validate(self._adapter(provider),
+                                  self._adapter(provider).generate(req), req)
+            # Deadline honesty (01R.8 N7): a blocking in-process adapter
+            # cannot be preempted (BLOCKED -- needs process isolation),
+            # but a response that arrives after the deadline is no
+            # longer accepted as if it were on time. Grace covers
+            # scheduling jitter for adapters that honor the deadline.
+            if time.monotonic() - started > req.timeout_s + max(0.25, req.timeout_s * 0.5):
+                raise ProviderError('provider exceeded the request deadline',
+                                    retryable=True, kind='timeout')
+            return resp
         except ProviderError as e:
             # Fallback only when policy allows: retryable or rate-limited.
             # Non-retryable, classification, and unsupported-capability
@@ -144,8 +229,12 @@ class Gateway:
                 raise ProviderError('request deadline exhausted before fallback',
                                     retryable=True, kind='timeout') from e
             fb = self._adapter(fallback)
-            return self._validate(fb, fb.generate(
-                dataclasses.replace(req, timeout_s=remaining)))
+            fb_req = dataclasses.replace(req, timeout_s=remaining)
+            resp = self._validate(fb, fb.generate(fb_req), fb_req)
+            if time.monotonic() - started > req.timeout_s + max(0.25, req.timeout_s * 0.5):
+                raise ProviderError('fallback exceeded the request deadline',
+                                    retryable=True, kind='timeout')
+            return resp
 
 def default_gateway():
     # tool_calling=False everywhere: the mocks do not implement tool calls,

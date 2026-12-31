@@ -93,3 +93,10 @@ Local passes are not independent verification.
 - Transitive dependency hash-locking: Partially Proven.
 - Reservations have no TTL/sweeper; `unknown` tool results have no
   reconciliation transition yet.
+
+## Provenance correction (Batch 01R.4 CP3)
+The CP5 tested SHA cited above (`cb5cfd8...`) is a local-only commit
+(snapshot-push workflow) and is not resolvable on GitHub; its content
+was published remotely as `481f208`. Fresh gates were rerun in 01R.4
+against existing remote SHA `3246a8d4dc641a713d329fc7fabed7fdcf2be672`;
+see `evidence-remediation-01r4/provenance-manifest.txt`.

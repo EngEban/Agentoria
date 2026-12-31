@@ -55,8 +55,20 @@ def test_frontend_has_no_secret_or_shell():
  assert 'sessionSecret' not in text and 'X-Agentoria-Session' not in text
  assert 'shell:' not in text and 'allow-execute' not in text and 'fs:' not in text
 def test_occupied_port_fails():
+ # 01R.7 M8: valid stdio config (real secret, explicit port) so startup
+ # reaches the bind step; assert the BIND failure specifically. The old
+ # form passed no config and exited on the secret path regardless of
+ # the port, proving nothing about occupancy.
  s=socket.socket();s.bind(('127.0.0.1',0));s.listen(1);port=s.getsockname()[1]
+ secret=secrets.token_urlsafe(32)
+ env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp'),NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost')
  try:
-  r=subprocess.run([str(EXE),'--port',str(port)],capture_output=True,text=True,env=dict(os.environ,TMPDIR=str(ROOT/'evidence/tmp'),NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost'),timeout=20)
-  assert r.returncode!=0
+  r=subprocess.run([str(EXE),'--stdio-config'],input=json.dumps({'port':port,'sessionSecret':secret})+'\n',
+                   capture_output=True,text=True,env=env,timeout=20)
+  out=r.stdout+r.stderr
+  assert r.returncode!=0,out
+  assert '"starting"' in out,out  # config accepted, reached bind
+  assert 'address already in use' in out.lower() or 'errno 98' in out.lower(),out
+  assert 'session secret' not in out.lower(),out  # not the old wrong reason
+  assert secret not in out
  finally:s.close()
