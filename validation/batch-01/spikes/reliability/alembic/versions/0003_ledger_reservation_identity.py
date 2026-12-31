@@ -1,4 +1,12 @@
-"""ledger reservation identity + idempotency key (Batch 01R.1 recovery)"""
+"""ledger reservation identity + idempotency key (Batch 01R.1 recovery)
+
+Downgrade loss (documented, 01R.7 L7): dropping reservation_id and
+idempotency_key destroys reservation grouping and idempotency history.
+Amounts/kinds survive, but after a downgrade the lifecycle of a
+reservation can no longer be reconstructed and replay protection is
+gone; re-upgrade treats the rows as ungrouped legacy history (0005).
+Only downgrade with a backup if identity history matters.
+"""
 from alembic import op
 import sqlalchemy as sa
 revision = "0003_ledger_reservation"

@@ -585,3 +585,108 @@ def test_l2_budget_scope_enforced(tmp_path):
  with pytest.raises(LedgerError): st.reserve(1,scope='project-a')
  st.release_reservation(rid_g)                  # global still open
  assert st.reserve(10) is not None
+
+# --- Batch 01R.7 Checkpoint B: M3/M4/M5 ---
+def _alembic_env(db):
+ rel=os.path.dirname(__file__)
+ env=dict(os.environ,VALIDATION_DB_URL=f'sqlite:///{db}')
+ def alembic(*a):
+  return subprocess.run([sys.executable,'-m','alembic','-c',rel+'/alembic.ini',*a],
+                        cwd=rel,env=env,capture_output=True,text=True,timeout=60)
+ return alembic
+
+def test_m3_migration_0004_quarantines_dirty_legacy_rows(tmp_path):
+ import sqlite3
+ db=tmp_path/'dirty.db'; alembic=_alembic_env(db)
+ assert alembic('upgrade','0003_ledger_reservation').returncode==0
+ c=sqlite3.connect(db)
+ c.executemany("insert into ledger_entries(kind,amount_cents,job_id,note,reservation_id) values(?,?,?,?,?)",[
+  ('reserved',100,'job','','r-ok'),('actual',70,'job','','r-ok'),
+  ('reserved',0,'job','',None),('refunded',-5,'job','',None),
+  ('actual',-1,'job','',None),('adjustment',0,'job','',None),
+  ('mystery',10,'job','',None),('estimated',None,'job','',None)])
+ c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr  # no raw constraint failure
+ c=sqlite3.connect(db)
+ q=c.execute("select kind,amount_cents,reason from ledger_quarantine order by id").fetchall()
+ assert [(x[0],x[1]) for x in q]==[('reserved',0),('refunded',-5),('actual',-1),
+                                    ('adjustment',0),('mystery',10),('estimated',None)]
+ assert all(x[2] for x in q)  # every quarantined row explained
+ assert c.execute("select count(*) from ledger_entries").fetchone()[0]==2
+ c.close()
+ st=Store(f'sqlite:///{db}'); assert st.committed_cents()==170  # quarantined excluded
+ # Downgrade restores quarantined rows verbatim (amount-lossless).
+ r=alembic('downgrade','0003_ledger_reservation'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ assert c.execute("select count(*) from ledger_entries").fetchone()[0]==8
+ assert c.execute("select sum(amount_cents) from ledger_entries").fetchone()[0]==100+70+0-5-1+0+10
+ c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr  # resumable/repeatable
+ c=sqlite3.connect(db)
+ assert c.execute("select count(*) from ledger_quarantine").fetchone()[0]==6
+ c.close()
+
+def test_m4_old_form_0005_rows_converted_and_immutable(tmp_path):
+ import sqlite3
+ db=tmp_path/'oldform.db'; alembic=_alembic_env(db)
+ assert alembic('upgrade','0004_persistent_budget').returncode==0
+ c=sqlite3.connect(db)
+ # Old-form output: singleton rows carrying legacy:<own id> (an already
+ # released hold pair, as two ungrouped entries), plus a legitimate
+ # reservation named legacy:owner-1.
+ c.executemany("insert into ledger_entries(kind,amount_cents,job_id,note,reservation_id) values(?,?,?,?,?)",[
+  ('reserved',100,'job','',None),('released_reservation',100,'job','',None),
+  ('reserved',200,'job','','legacy:owner-1')])
+ c.execute("update ledger_entries set reservation_id='legacy:'||id where reservation_id is null")
+ c.commit(); c.close()
+ r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
+ c=sqlite3.connect(db)
+ rows=c.execute("select id,reservation_id,legacy_ungrouped,legacy_entry_id from ledger_entries order by id").fetchall()
+ assert rows[0][1] is None and rows[0][2]==1 and rows[0][3]=='legacy-entry:1'
+ assert rows[1][1] is None and rows[1][2]==1
+ assert rows[2][1]=='legacy:owner-1' and rows[2][2]==0  # legit untouched
+ c.close()
+ st=Store(f'sqlite:///{db}'); st.configure_budget(10000)
+ assert st.committed_cents()==200
+ with pytest.raises(LedgerError): st.release_reservation('legacy:1')  # no double-release
+ with pytest.raises(LedgerError): st.release_reservation('legacy-entry:1')
+ st.release_reservation('legacy:owner-1')  # legit lifecycle intact
+ assert st.committed_cents()==0
+
+def test_m4_service_guard_for_already_migrated_old_form_db(tmp_path):
+ import sqlite3
+ url=f"sqlite:///{tmp_path}/db.sqlite"; st=Store(url); st.configure_budget(1000)
+ c=sqlite3.connect(tmp_path/'db.sqlite')
+ c.execute("insert into ledger_entries(kind,amount_cents,note,reservation_id,scope) values('reserved',100,'','legacy:999','global')")
+ rid_row=c.execute("select last_insert_rowid()").fetchone()[0]
+ c.execute("update ledger_entries set reservation_id='legacy:'||id where id=?", (rid_row,))
+ c.commit(); c.close()
+ with pytest.raises(LedgerError): st.release_reservation(f'legacy:{rid_row}')
+ assert st.committed_cents()==100  # amount preserved, not released
+
+def test_m5_store_schema_verification_no_silent_mutation(tmp_path):
+ import sqlite3
+ from service import SchemaError
+ # Fresh DB bootstraps; bootstrap_schema=False refuses and creates nothing.
+ fresh=tmp_path/'fresh.db'
+ with pytest.raises(SchemaError): Store(f'sqlite:///{fresh}',bootstrap_schema=False)
+ assert not fresh.exists() or sqlite3.connect(fresh).execute(
+  "select count(*) from sqlite_master where type='table'").fetchone()[0]==0
+ st=Store(f'sqlite:///{fresh}'); st.configure_budget(10); assert st.reserve(5)
+ # Partially migrated DB: refused, schema untouched.
+ partial=tmp_path/'partial.db'; c=sqlite3.connect(partial)
+ c.execute("create table jobs (id varchar primary key)"); c.commit(); c.close()
+ before=sqlite3.connect(partial).execute(
+  "select name from sqlite_master where type='table' order by name").fetchall()
+ with pytest.raises(SchemaError) as e: Store(f'sqlite:///{partial}')
+ assert 'Alembic' in str(e.value)
+ after=sqlite3.connect(partial).execute(
+  "select name from sqlite_master where type='table' order by name").fetchall()
+ assert before==after  # no create_all mutation on open
+ # Unmigrated legacy DB (0001 shape): typed actionable error, not raw SQLAlchemy.
+ legacy=tmp_path/'legacy1.db'; alembic=_alembic_env(legacy)
+ assert alembic('upgrade','0001_initial').returncode==0
+ with pytest.raises(SchemaError): Store(f'sqlite:///{legacy}')
+ # Fully migrated DB opens normally.
+ assert alembic('upgrade','head').returncode==0
+ Store(f'sqlite:///{legacy}').configure_budget(100)

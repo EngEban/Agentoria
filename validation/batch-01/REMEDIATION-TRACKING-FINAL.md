@@ -112,7 +112,7 @@ stated instead of inventing detail.
   silently drop a real cost). Tests: close with open hold, settle above/
   below hold, adjust after close, reserve after close still refused.
 
-### M3 — Migration 0004 fails on dirty legacy data, no quarantine path — OPEN
+### M3 — Migration 0004 fails on dirty legacy data, no quarantine path — FIXED (Checkpoint B)
 - Components: `spikes/reliability/alembic/versions/0004_persistent_budget.py`.
 - Verified in code: upgrade adds check constraint
   `ck_ledger_amount_by_kind` over existing `ledger_entries` with no
@@ -126,7 +126,7 @@ stated instead of inventing detail.
   resumable upgrade. Tests: dirty fixtures per violation class, clean
   upgrade unchanged, amounts preserved exactly.
 
-### M4 — Old-form 0005 rows (`legacy:<id>` in `reservation_id`) undetected — OPEN
+### M4 — Old-form 0005 rows (`legacy:<id>` in `reservation_id`) undetected — FIXED (Checkpoint B)
 - Components: `0005_legacy_ledger_reconciliation.py`, `service.py`
   (`_reservation_state`, `reconcile_legacy_entry`).
 - Verified in code: current 0005 only marks rows with
@@ -145,7 +145,7 @@ stated instead of inventing detail.
   attempt refused, legitimate `legacy:`-prefixed reservation (01R.5
   collision case) still usable.
 
-### M5 — `Store.__init__` mutates schema via `create_all`, raw error on unmigrated DB — OPEN
+### M5 — `Store.__init__` mutates schema via `create_all`, raw error on unmigrated DB — FIXED (Checkpoint B)
 - Components: `service.py` (`Store.__init__`), `models.py`.
 - Verified in code: constructor calls `Base.metadata.create_all(engine)`
   unconditionally — opening a store silently creates missing tables

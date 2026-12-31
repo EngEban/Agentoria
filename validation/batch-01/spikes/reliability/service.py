@@ -17,6 +17,13 @@ class StaleWorker(Exception): pass
 class BudgetExceeded(Exception): pass
 class IdempotencyConflict(Exception): pass
 class LedgerError(Exception): pass
+class SchemaError(LedgerError):
+    """Database schema is missing/partial/unmigrated (01R.7 M5).
+    Raised instead of silently mutating schema via create_all or leaking
+    a raw SQLAlchemy error; the message says how to fix it."""
+# Alembic head this code expects; a DB stamped with anything else (or with
+# a shape that does not match the models) is refused, never auto-mutated.
+EXPECTED_ALEMBIC_HEAD = '0006_scope_ttl_resolution'
 
 def _is_int(v): return isinstance(v, int) and not isinstance(v, bool)
 def _valid_budget(b):
@@ -42,7 +49,20 @@ def _valid_lease(lease_s, maximum=MAX_LEASE_S):
         raise ValueError(f'lease_s must be positive, finite, and <= {maximum:g} seconds')
 
 class Store:
-    def __init__(self, url, budget_cents=None):
+    def __init__(self, url, budget_cents=None, bootstrap_schema=None):
+        """Open a store without silently mutating schema (01R.7 M5).
+
+        bootstrap_schema=None (default): create tables ONLY on a
+        completely empty database (fresh file / :memory:); an existing
+        database is verified read-only against the models (and the
+        Alembic head, when stamped) and refused with SchemaError if it
+        is unmigrated or partially migrated -- opening never creates
+        missing tables on an existing DB, which previously could mask a
+        half-applied migration and confuse Alembic.
+        bootstrap_schema=True: explicit opt-in to the same fresh-DB
+        creation (still refuses to patch an existing partial schema).
+        bootstrap_schema=False: never create; even a fresh DB must
+        already be migrated."""
         if not url.startswith('sqlite'):
             # Ledger atomicity is proven only on SQLite (BEGIN IMMEDIATE);
             # silently accepting PostgreSQL would race. Explicitly BLOCKED.
@@ -51,7 +71,7 @@ class Store:
         # timeout lets concurrent writers queue instead of erroring on SQLite locks.
         connect_args = {'timeout': 30} if url.startswith('sqlite') else {}
         self.engine = create_engine(url, connect_args=connect_args)
-        Base.metadata.create_all(self.engine)
+        self._verify_or_bootstrap_schema(bootstrap_schema)
         self.S = sessionmaker(bind=self.engine, expire_on_commit=False)
         self._reserve_lock = threading.Lock()
         if budget_cents is not None:
@@ -60,6 +80,46 @@ class Store:
                 self.configure_budget(budget_cents)
             elif existing['amount_cents'] != budget_cents:
                 raise LedgerError('persisted budget differs; constructor cannot override trusted budget state')
+
+    def _verify_or_bootstrap_schema(self, bootstrap_schema):
+        from sqlalchemy import inspect as _inspect
+        from sqlalchemy.exc import SQLAlchemyError
+        try:
+            insp = _inspect(self.engine)
+            existing = set(insp.get_table_names())
+        except SQLAlchemyError as e:
+            raise SchemaError(f'cannot open database: {type(e).__name__}; '
+                              'check the database path/permissions') from e
+        expected = {t.name: {c.name for c in t.columns}
+                    for t in Base.metadata.sorted_tables}
+        if not existing:
+            if bootstrap_schema is False:
+                raise SchemaError('database is empty and bootstrap_schema=False; '
+                                  'run Alembic migrations (upgrade head) first')
+            Base.metadata.create_all(self.engine)
+            return
+        problems = []
+        for table, cols in sorted(expected.items()):
+            if table not in existing:
+                problems.append(f'missing table {table}')
+            else:
+                have = {c['name'] for c in insp.get_columns(table)}
+                missing = sorted(cols - have)
+                if missing:
+                    problems.append(f'table {table} missing columns {missing}')
+        if 'alembic_version' in existing:
+            with self.engine.connect() as conn:
+                versions = [r[0] for r in conn.execute(
+                    text('SELECT version_num FROM alembic_version')).all()]
+            if versions != [EXPECTED_ALEMBIC_HEAD]:
+                problems.append(f'alembic revision {versions} != expected head '
+                                f'{EXPECTED_ALEMBIC_HEAD!r}')
+        if problems:
+            raise SchemaError(
+                'database schema is unmigrated or partially migrated ('
+                + '; '.join(problems)
+                + '); opening a Store never mutates an existing schema -- '
+                  'run Alembic migrations (upgrade head) or use a fresh database')
 
     def create_job(self):
         jid = str(uuid.uuid4())
