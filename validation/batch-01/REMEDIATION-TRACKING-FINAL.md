@@ -479,9 +479,66 @@ execution, cross-process Runner/ResourceManager fencing, preempting a
 blocking in-process adapter, killpg pid-reuse race, plaintext secrets
 in generically named files.
 
-Checkpoint C gate evidence and push status are recorded in the
-Checkpoint C report (unit/integration/packaging counts, local SHAs).
-Push note: snapshot-push approval for the first Checkpoint C group
-timed out unanswered, so no Checkpoint C commit was pushed and the
-push was not retried; remote head remains the Checkpoint B head
-until the owner approves a push of the accumulated local commits.
+Checkpoint C was pushed as one snapshot commit on
+`review/batch-01-final-closure`: local HEAD `259b821` corresponds to
+remote `e132f3be862b588200fb989936288e4f92bfb41d` (verified via
+`list_commits`). Gates at that point: unit 128, integration 4,
+packaging 1.
+
+## Checkpoint D evidence (01R.9: final validation + independent audit)
+Fresh-environment validation on local `259b821` (remote `e132f3b`):
+unit 128, integration 4, packaging 1, frontend build -- all exit 0.
+The independent final audit of the complete diff vs `main`
+(`15b467b`, 51 files) then reproduced four further defects by
+execution; all are FIXED with tests in Checkpoint D:
+
+### D1 — Cumulative ledger SUM overflows int64 (Medium, financial) — FIXED
+- Reproduced: two informational `estimated` entries of MAX_CENTS, or
+  three reserve/release cycles at a MAX_CENTS budget, made
+  `ledger_totals()`/`committed_cents()`/`reserve()` raise raw SQLite
+  `OperationalError: integer overflow`, although every individual
+  amount and the net committed value are in range. N5 bounded single
+  amounts; cumulative append-only history was unbounded.
+- Fix: exact Python summation in `_totals_conn`/`ledger_totals`/legacy
+  offset (O(rows), same scan as SQL SUM); totals may exceed int64
+  exactly. Tests: both reproductions now exact, reserve unblocked.
+
+### D2 — Session/cookie/auth data files and local data stores seeded (Medium, security) — FIXED
+- Reproduced `_is_excluded=False` for `private.json`, `auth.txt`,
+  `cookies.json`, `session.json`, `bearer.txt`, `jwt.json`, `otp.txt`,
+  `login.json`, `keystore.json`, `export.har`, `app.db`, `db.sqlite`,
+  `dump.sql`, `dotenv.txt`, `wp-config.php`, `local_settings.py`,
+  `htpasswd`.
+- Fix: credential-bearing data-file name class (data extensions only;
+  `auth.py`/`session.py` code still seeds), db/sqlite/sqlite3/har
+  extensions, database-dump names (`dump.sql`; `schema.sql` source
+  still seeds), known files `wp-config.php`/`local_settings.py`/
+  `settings_local.py`/`dotenv`/`htpasswd`. Residual unchanged:
+  secrets inside generically named config are not name-detectable.
+
+### D3 — Gateway cost amount unbounded; provider/tools types raw (Low) — FIXED
+- Reproduced: estimated amount `1e308` accepted; `generate(['x'],...)`
+  raw TypeError; 100k tools accepted.
+- Fix: amount cap 10^12, provider/fallback must be strings, tools
+  list capped at 128. Tests added.
+
+### D4 — Scope/id/note type errors leak raw driver errors (Low) — FIXED
+- Reproduced raw sqlite ProgrammingError for list scope in
+  change/close budget, list job_id in reserve/tool_result, int note.
+- Fix: `_valid_scope`/`_valid_optional_id`/note validation on all
+  affected paths; typed LedgerError. Tests added.
+
+Final gates and closure: see `BATCH-01-CLOSURE-REPORT.md` and
+`evidence-remediation-final/` (fresh venv from pinned requirements,
+clean `npm ci`, exact commands/exit codes/counts, provenance
+manifest). Blocked/unverified classifications are unchanged:
+Windows/native Tauri, OS isolation/untrusted execution, PostgreSQL,
+live providers, exactly-once external execution, cross-process
+fencing/capacity, OS resource limits.
+
+Final status (01R.9 Checkpoint D): all H/M/L/N/D findings FIXED or
+documented boundary (M9, L4); final fresh validation on tested source
+`9f39712`: unit 132, integration 4, packaging 1, frontend build, all
+exit 0. Closure report: `BATCH-01-CLOSURE-REPORT.md` --
+READY FOR FINAL HUMAN APPROVAL. No merge; `main` untouched; PR #1
+content synchronized by snapshot sync commit (not SHA fast-forward).

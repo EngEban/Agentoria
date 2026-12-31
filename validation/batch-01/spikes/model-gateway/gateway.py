@@ -105,8 +105,9 @@ def _validate_request(req):
         raise ProviderError('classification must be a non-empty string', kind='invalid_request')
     if not isinstance(req.structured,bool):
         raise ProviderError('structured must be a boolean', kind='invalid_request')
-    if req.tools is not None and not isinstance(req.tools,list):
-        raise ProviderError('tools must be a list or None', kind='invalid_request')
+    if req.tools is not None and (not isinstance(req.tools,list)
+                                  or len(req.tools) > 128):
+        raise ProviderError('tools must be a bounded list or None', kind='invalid_request')
 
 class Gateway:
     def __init__(self, adapters):
@@ -176,8 +177,12 @@ class Gateway:
         amount = resp.cost.get('amount')
         if resp.cost['kind'] == 'estimated':
             if (isinstance(amount,bool) or not isinstance(amount,(int,float))
-                    or not math.isfinite(amount) or amount < 0):
-                bad('estimated cost amount must be finite and non-negative')
+                    or not math.isfinite(amount) or amount < 0
+                    or amount > 10**12):
+                # Bounded like usage/latency/text (01R.9 D3): a finite
+                # but absurd amount (1e308) is a contract breach, not a
+                # cost anyone may record against a budget.
+                bad('estimated cost amount must be finite, non-negative and bounded')
             cur = resp.cost.get('currency')
             if not isinstance(cur, str) or len(cur) != 3 or not cur.isalpha() or cur != cur.upper():
                 bad('estimated cost requires an ISO-4217 alpha-3 uppercase currency')
@@ -186,6 +191,8 @@ class Gateway:
         return resp
 
     def _adapter(self, name):
+        if not isinstance(name,str):
+            raise ProviderError('provider name must be a string', kind='unknown_provider')
         try: return self.adapters[name]
         except KeyError:
             raise ProviderError(f'unknown provider {name!r}', kind='unknown_provider') from None

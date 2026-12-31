@@ -61,6 +61,9 @@ SENSITIVE_DIRS = {".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
 KEY_EXTENSIONS = {"pem", "key", "p12", "pfx", "ppk", "keystore", "jks",
                   "der", "asc", "gpg", "pgp", "kdbx", "keytab", "ovpn",
                   "wallet", "seed", "mnemonic", "p8", "jceks",
+                  # Local data stores / network captures routinely embed
+                  # session cookies and credentials (01R.9 D2).
+                  "db", "sqlite", "sqlite3", "har",
                   # Terraform state/vars routinely embed plaintext secrets.
                   "tfstate", "tfvars"}
 KNOWN_CREDENTIAL_FILES = {"kubeconfig", ".kubeconfig", "netrc", "_netrc",
@@ -69,13 +72,15 @@ KNOWN_CREDENTIAL_FILES = {"kubeconfig", ".kubeconfig", "netrc", "_netrc",
                           "application_default_credentials.json",
                           ".git-credentials", "credentials.json",
                           "service-account.json", "service_account.json",
-                          "shadow", "gshadow"}
+                          "shadow", "gshadow", "wp-config.php",
+                          "local_settings.py", "settings_local.py",
+                          "dotenv", "htpasswd"}
 # Phrases matched against the name with all separators removed, so
 # auth_token / auth-token / authToken / auth.token all collapse alike.
 CREDENTIAL_PHRASES = ("secret", "credential", "password", "passwd",
                       "apikey", "accesstoken", "refreshtoken", "authtoken",
                       "idtoken", "sessiontoken", "privatekey",
-                      "serviceaccount", "clientsecret", "adminsdk",
+                      "serviceaccount", "clientsecret", "adminsdk", "dotenv",
                       "firebaseadminsdk", "seedphrase", "mnemonic")
 BACKUP_SUFFIXES = (".bak", ".backup", ".old", ".orig", ".save", ".swp",
                    ".swo", ".tmp", ".temp", "~")
@@ -135,10 +140,19 @@ def _core_name_is_excluded(name: str, from_strip: bool = False) -> bool:
     # keyboard.py, monkey.json, or code files like token.py/key.py --
     # when reached by stripping an extension, a bare stem with no data
     # extension of its own does not count).
-    data_ext = ext in ("json", "yaml", "yml", "txt", "toml", "ini", "dat", "")
+    data_ext = ext in ("json", "yaml", "yml", "txt", "toml", "ini", "dat", "sql", "")
     if data_ext and not (from_strip and not dot):
-        if base in ("token", "tokens", "key"):
+        if base in ("token", "tokens", "key",
+                    # Credential-bearing data files (01R.9 D2): session/
+                    # cookie/auth exports are secrets in data form, while
+                    # same-named CODE files (auth.py, session.py) seed.
+                    "private", "auth", "cookie", "cookies", "session",
+                    "sessions", "bearer", "jwt", "otp", "login",
+                    "keystore", "htpasswd", "har"):
             return True
+        if ext == "sql" and base in ("dump", "backup", "db-dump",
+                                     "database-dump", "mysqldump"):
+            return True  # database dump, unlike schema.sql source
         if base.endswith(("_key", "-key")) or _compact(base) in (
                 "authkey", "masterkey", "signingkey", "deploykey",
                 "sshkey", "accesskey"):

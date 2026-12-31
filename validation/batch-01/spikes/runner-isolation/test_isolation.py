@@ -455,3 +455,22 @@ def test_n9_file_count_and_depth_caps(env,monkeypatch):
  (deep/'f.txt').write_text('x')
  monkeypatch.setattr(iso,'MAX_DEPTH',5)
  with pytest.raises(IsolationError): r.create_attempt('run2')
+
+
+def test_d2_session_cookie_and_datastore_files_not_seeded(env):
+ import isolation as iso
+ r,orig,tmp=env
+ for n in ['private.json','auth.txt','cookies.json','session.json','bearer.txt',
+           'jwt.json','otp.txt','login.json','keystore.json','export.har',
+           'app.db','db.sqlite','dump.sql','dotenv.txt','wp-config.php',
+           'local_settings.py','htpasswd']:
+  (orig/n).write_text('secret-ish')
+ for n in ['auth.py','session.py','schema.sql','config.json','settings.py']:
+  (orig/n).write_text('code')
+ a=r.create_attempt('run')
+ for n in ['private.json','cookies.json','session.json','app.db','dump.sql',
+           'wp-config.php','local_settings.py']:
+  assert n in a.excluded_files and not (a.workspace/n).exists(),n
+ for n in ['auth.py','session.py','schema.sql','config.json','settings.py']:
+  assert (a.workspace/n).exists(),n
+ with pytest.raises(IsolationError): r.write(a,'cookies.json','x')

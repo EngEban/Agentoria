@@ -135,3 +135,13 @@ def test_n7_contract_bounds_and_deadline():
  with pytest.raises(ProviderError) as e:
   Gateway([a]).generate('slow',Request('x',timeout_s=0.1))
  assert e.value.kind=='timeout'
+
+
+def test_d3_cost_amount_and_provider_types_bounded():
+ with pytest.raises(ProviderError) as e:
+  _evil_gateway(lambda r:setattr(r,'cost',{'kind':'estimated','amount':1e308,'currency':'USD'})).generate('evil',Request('x'))
+ assert e.value.kind=='invalid_response'
+ g=default_gateway()
+ with pytest.raises(ProviderError): g.generate(['gemini'],Request('x'))
+ with pytest.raises(ProviderError): g.generate('gemini',Request('x'),fallback=['grok'])
+ with pytest.raises(ProviderError): g.generate('gemini',Request('x',tools=[{}]*129))

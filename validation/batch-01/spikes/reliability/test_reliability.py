@@ -809,3 +809,29 @@ def test_n4_foreign_keys_enforced(tmp_path):
    c.execute(text("insert into attempts(id,job_id,worker,fencing_token,status) "
                   "values('a1','no-such-job','w',1,'running')"))
  jid=st.create_job(); assert st.claim(jid,'w',now=1000)  # legit path intact
+
+
+# --- Batch 01R.9 Checkpoint D audit: D1/D4 ---
+def test_d1_cumulative_ledger_sums_do_not_overflow(tmp_path):
+ from service import MAX_CENTS
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite",budget_cents=1000)
+ st.ledger_add('estimated',MAX_CENTS);st.ledger_add('estimated',MAX_CENTS)
+ # Exact totals beyond int64; informational history must not break reserve.
+ assert st.ledger_totals()['estimated']==2*MAX_CENTS
+ assert st.committed_cents()==0
+ rid=st.reserve(10);st.release_reservation(rid)
+ # Repeated reserve/release at the ceiling: cumulative reserved sum
+ # exceeds int64 while net committed stays 0.
+ st2=Store(f"sqlite:///{tmp_path}/db2.sqlite",budget_cents=MAX_CENTS)
+ for _ in range(3):
+  r=st2.reserve(MAX_CENTS);st2.release_reservation(r)
+ assert st2.committed_cents()==0
+ assert st2.ledger_totals()['reserved']==3*MAX_CENTS
+
+def test_d4_scope_and_id_types_are_typed_errors(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite",budget_cents=1000)
+ for fn in [lambda:st.change_budget(10,scope=['x']),lambda:st.close_budget(scope=['x']),
+            lambda:st.budget(scope=['x']),lambda:st.reserve(1,jid=['x']),
+            lambda:st.ledger_add('estimated',1,note=123),
+            lambda:st.committed_cents(scope=['x'])]:
+  with pytest.raises(LedgerError): fn()

@@ -8,7 +8,7 @@ before recording leaves the operation in 'unknown' state for reconciliation.
 import hashlib, json, math, re, threading, time, uuid
 _LEGACY_OLD_FORM = re.compile(r'legacy:(\d+)')
 import psutil
-from sqlalchemy import create_engine, select, update, func, text
+from sqlalchemy import create_engine, select, update, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from models import Base, Job, Attempt, Event, ToolResult, LedgerEntry, BudgetConfig
@@ -34,6 +34,12 @@ def _valid_cents(v, what='amount'):
         raise LedgerError(f'{what} must be an integer within +/-{MAX_CENTS} cents')
 def _valid_budget(b):
     if not _is_int(b) or b <= 0 or b > MAX_CENTS: raise LedgerError('budget must be a positive integer (cents) within int64 range')
+def _valid_scope(scope):
+    if not isinstance(scope,str) or not scope or len(scope)>128:
+        raise LedgerError('scope required (bounded string)')
+def _valid_optional_id(v,what):
+    if v is not None and (not isinstance(v,str) or not v or len(v)>512):
+        raise LedgerError(f'{what} must be a bounded string or None')
 def _valid_rid(rid):
     if not isinstance(rid,str) or not rid: raise LedgerError('reservation_id must be a non-empty string')
 def _valid_key(key, required=False):
@@ -311,6 +317,8 @@ class Store:
         return self._ledger_txn(fn)
 
     def tool_result(self, jid, tool_key):
+        if not isinstance(jid,str) or not isinstance(tool_key,str):
+            raise LedgerError('job_id and tool_key must be strings')
         with self.S() as s:
             scoped_id = hashlib.sha256(json.dumps([jid,tool_key]).encode()).hexdigest()
             r = s.get(ToolResult, scoped_id) or s.scalar(select(ToolResult).where(
@@ -410,20 +418,27 @@ class Store:
             raise LedgerError('informational amount must be a non-negative integer (cents) within int64 range')
         if kind == 'unavailable' and amount != 0:
             raise LedgerError('unavailable cost has no amount; use estimated with a dated price')
-        if not isinstance(scope,str) or not scope or len(scope)>128: raise LedgerError('scope required (bounded string)')
+        _valid_scope(scope); _valid_optional_id(jid,'job_id'); _valid_optional_id(aid,'attempt_id')
+        if not isinstance(note,str) or len(note)>4096: raise LedgerError('note must be a bounded string')
         with self.S() as s:
             s.add(LedgerEntry(kind=kind, amount_cents=amount, job_id=jid,
                               attempt_id=aid, note=note, scope=scope)); s.commit()
 
     def ledger_totals(self, scope=None):
-        with self.S() as s:
-            q = select(LedgerEntry.kind, func.sum(LedgerEntry.amount_cents))
-            if scope is not None: q = q.where(LedgerEntry.scope == scope)
-            rows = s.execute(q.group_by(LedgerEntry.kind)).all()
-            return {k: int(v) for k, v in rows}
+        # Exact Python summation (01R.9 D1): SQLite SUM over int64
+        # amounts overflows (raw OperationalError) once cumulative
+        # append-only history exceeds int64 -- e.g. two informational
+        # entries of MAX_CENTS, or repeated reserve/release cycles at
+        # the budget ceiling -- even though every individual amount and
+        # the net committed value are in range. Summing in Python is
+        # exact at any history length; the scan is O(rows) either way.
+        if scope is not None: _valid_scope(scope)
+        with self.engine.connect() as conn:
+            return self._totals_conn(conn, scope=scope)
 
     # --- Trusted persistent budget (Batch 01R.3 CP2) ---
     def budget(self, scope='global'):
+        _valid_scope(scope)
         with self.S() as s:
             row = s.get(BudgetConfig, scope)
             return None if row is None else {'scope': row.scope, 'currency': row.currency,
@@ -433,7 +448,7 @@ class Store:
         _valid_budget(amount_cents)
         if not isinstance(currency,str) or len(currency)!=3 or not currency.isalpha() or currency!=currency.upper():
             raise LedgerError('currency must be ISO-4217 alpha-3 uppercase')
-        if not isinstance(scope,str) or not scope or len(scope)>128: raise LedgerError('scope required (bounded string)')
+        _valid_scope(scope)
         def fn(conn):
             row = conn.execute(text('SELECT amount_cents FROM budget_config WHERE scope=:s'),{'s':scope}).first()
             if row is not None:
@@ -450,7 +465,7 @@ class Store:
         return self._ledger_txn(fn)
 
     def change_budget(self, amount_cents, scope='global'):
-        _valid_budget(amount_cents)
+        _valid_budget(amount_cents); _valid_scope(scope)
         def fn(conn):
             row = conn.execute(text('SELECT status FROM budget_config WHERE scope=:s'),{'s':scope}).first()
             if row is None: raise LedgerError('no budget configured')
@@ -477,6 +492,7 @@ class Store:
         written and flagged note='overage:closed-budget' for owner
         review -- flagged, never silently dropped and never silently
         treated as within budget. New reservations stay refused."""
+        _valid_scope(scope)
         def fn(conn):
             r = conn.execute(text("UPDATE budget_config SET status='closed', updated_at=:t WHERE scope=:s"),
                              {'t':time.time(),'s':scope})
@@ -512,14 +528,19 @@ class Store:
 
     @staticmethod
     def _totals_conn(conn, reservation_id=None, scope=None):
-        q = 'SELECT kind, COALESCE(SUM(amount_cents),0) FROM ledger_entries'
+        # Exact summation in Python, never SQL SUM (01R.9 D1, see
+        # ledger_totals): cumulative int64 history must not overflow.
+        q = 'SELECT kind, amount_cents FROM ledger_entries'
         args = {}; where = []
         if reservation_id is not None:
             where.append('reservation_id = :r'); args['r'] = reservation_id
         if scope is not None:
             where.append('scope = :scope'); args['scope'] = scope
         if where: q += ' WHERE ' + ' AND '.join(where)
-        return {k: int(v) for k, v in conn.execute(text(q + ' GROUP BY kind'), args).all()}
+        totals = {}
+        for kind, amount in conn.execute(text(q), args):
+            totals[kind] = totals.get(kind, 0) + int(amount)
+        return totals
 
     @classmethod
     def _committed(cls, t):
@@ -532,13 +553,16 @@ class Store:
         # a legacy deficit offsets committed permanently for budget checks.
         # Legacy history belongs to 'global' only (L2), so the offset
         # applies only there; other scopes count only their own entries.
-        legacy = {k: int(v) for k, v in conn.execute(text(
-            'SELECT kind, COALESCE(SUM(amount_cents),0) FROM ledger_entries '
-            'WHERE legacy_ungrouped=1 GROUP BY kind')).all()}
+        legacy = {}
+        for kind, amount in conn.execute(text(
+                'SELECT kind, amount_cents FROM ledger_entries '
+                'WHERE legacy_ungrouped=1')):
+            legacy[kind] = legacy.get(kind, 0) + int(amount)
         offset = max(0, -cls._committed(legacy)) if scope == 'global' else 0
         return cls._committed(cls._totals_conn(conn, scope=scope)) + offset
 
     def committed_cents(self, scope=None):
+        if scope is not None: _valid_scope(scope)
         with self.engine.connect() as conn:
             return self._committed(self._totals_conn(conn, scope=scope))
 
@@ -605,7 +629,7 @@ class Store:
         _valid_key(idempotency_key)
         if not _is_int(amount) or amount <= 0 or amount > MAX_CENTS:
             raise LedgerError('reservation amount must be a positive integer (cents) within int64 range')
-        if not isinstance(scope,str) or not scope or len(scope)>128: raise LedgerError('scope required (bounded string)')
+        _valid_scope(scope); _valid_optional_id(jid,'job_id'); _valid_optional_id(aid,'attempt_id')
         if ttl_s is not None: _valid_lease(ttl_s, MAX_RESERVATION_TTL_S)
         now = time.time() if now is None else now
         _valid_now(now)
