@@ -68,6 +68,10 @@ class LedgerEntry(Base):
     # Migration-owned marker (01R.4): ungrouped legacy entries are immutable
     # accounting history; acknowledgement never enables lifecycle mutation.
     legacy_ungrouped: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+    # Separate explicit legacy-entry identity (01R.5): distinct column =
+    # distinct namespace, so a migration-generated identity can never
+    # collide with, join, or be addressed as a reservation_id.
+    legacy_entry_id: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
 
 
 class BudgetConfig(Base):

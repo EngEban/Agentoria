@@ -374,8 +374,11 @@ class Store:
         return True
 
     def _reservation_state(self, conn, rid):
+        # A legacy-entry identity is not a reservation identity (01R.5):
+        # addressing ungrouped history through lifecycle APIs is refused
+        # explicitly, and can never shadow a legitimate reservation.
         legacy = conn.execute(text(
-            'SELECT COUNT(*) FROM ledger_entries WHERE reservation_id=:r AND legacy_ungrouped=1'),
+            'SELECT COUNT(*) FROM ledger_entries WHERE legacy_entry_id=:r AND legacy_ungrouped=1'),
             {'r':rid}).scalar()
         if legacy:
             raise LedgerError(
@@ -426,19 +429,29 @@ class Store:
             return rid
         return self._ledger_txn(fn)
 
-    def reconcile_reservation(self, rid):
-        """Owner acknowledgement that legacy history was reviewed. Clears
-        only the reconciliation_required flag (idempotent, amount-neutral);
-        legacy_ungrouped entries stay immutable forever (01R.4), so this
-        can never turn an ungrouped entry into a mutable reservation."""
-        _valid_rid(rid)
+    def reconcile_legacy_entry(self, legacy_entry_id):
+        """Owner acknowledgement that one ungrouped legacy entry was
+        reviewed. Targets ONLY the migration-owned legacy identity
+        (legacy_entry_id + legacy_ungrouped=1), never reservation_id, so
+        it cannot modify a legitimate reservation even one whose id
+        textually resembles a legacy identity (01R.5). Clears only
+        reconciliation_required (idempotent, amount-neutral); the entry
+        stays immutable forever (01R.4)."""
+        _valid_rid(legacy_entry_id)
         def fn(conn):
             r = conn.execute(text(
-                'UPDATE ledger_entries SET reconciliation_required=0 WHERE reservation_id=:r'),
-                {'r':rid})
-            if r.rowcount == 0: raise LedgerError(f'unknown reservation {rid}')
-            return rid
+                'UPDATE ledger_entries SET reconciliation_required=0 '
+                'WHERE legacy_entry_id=:r AND legacy_ungrouped=1'),
+                {'r':legacy_entry_id})
+            if r.rowcount == 0: raise LedgerError(f'unknown legacy entry {legacy_entry_id}')
+            return legacy_entry_id
         return self._ledger_txn(fn)
+
+    def reconcile_reservation(self, rid):
+        """Backward-compatible alias: acknowledgement is defined only
+        for legacy entries and resolves in the legacy identity
+        namespace, never against reservation_id."""
+        return self.reconcile_legacy_entry(rid)
 
     def refund_reservation(self, rid, amount, idempotency_key=None):
         _valid_rid(rid); _valid_key(idempotency_key, required=True)

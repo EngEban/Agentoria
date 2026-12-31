@@ -261,9 +261,11 @@ def test_legacy_ledger_migration_preserves_amounts_and_marks_reconciliation(tmp_
  c.commit(); c.close()
  r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
  c=sqlite3.connect(db)
- rows=c.execute("select kind,amount_cents,reservation_id,reconciliation_required from ledger_entries order by id").fetchall()
+ rows=c.execute("select kind,amount_cents,legacy_entry_id,reconciliation_required,reservation_id from ledger_entries order by id").fetchall()
  assert [x[1] for x in rows]==[100,70,100,50,50,10,999]  # no amount lost/changed
- assert all(x[2] and x[2].startswith('legacy:') and x[3]==1 for x in rows[:6])
+ # 01R.5: separate legacy identity namespace; reservation_id stays NULL.
+ assert all(x[2] and x[2].startswith('legacy-entry:') and x[3]==1 and x[4] is None for x in rows[:6])
+ assert len({x[2] for x in rows[:6]})==6  # per-entry identities unique
  assert rows[6][2] is None and rows[6][3]==0  # informational untouched
  c.close()
  st=Store(f'sqlite:///{db}')
@@ -281,7 +283,7 @@ def test_legacy_ledger_migration_preserves_amounts_and_marks_reconciliation(tmp_
  r=alembic('downgrade','0004_persistent_budget'); assert r.returncode==0, r.stderr
  c=sqlite3.connect(db)
  assert c.execute("select sum(amount_cents) from ledger_entries").fetchone()[0]==100+70+100+50+50+10+999+100+90+100
- assert c.execute("select count(*) from ledger_entries where reservation_id like 'legacy:%'").fetchone()[0]==0
+ assert c.execute("select count(*) from ledger_entries where reservation_id like 'legacy%'").fetchone()[0]==0
 
 # --- Batch 01R.4 CP1: legacy lifecycle adversarial ---
 def _legacy_db(tmp_path, entries, name='adv.db'):
@@ -297,7 +299,7 @@ def _legacy_db(tmp_path, entries, name='adv.db'):
                [(k,a,'job','') for k,a in entries]); c.commit(); c.close()
  r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
  c=sqlite3.connect(db)
- rows=c.execute("select id,kind,amount_cents,reservation_id from ledger_entries order by id").fetchall()
+ rows=c.execute("select id,kind,amount_cents,legacy_entry_id from ledger_entries order by id").fetchall()
  c.close(); return db,rows,alembic
 
 def _assert_immutable(st, rows):
@@ -378,7 +380,7 @@ def test_legacy_downgrade_preserves_legitimate_legacy_prefix_id(tmp_path):
  assert rows==[('reserved',200,'legacy:owner-1'),('actual',150,'legacy:owner-1'),
                ('reserved',100,None),('released_reservation',100,None)]
  cols=[x[1] for x in c.execute("pragma table_info(ledger_entries)")]
- assert 'legacy_ungrouped' not in cols and 'reconciliation_required' not in cols
+ assert 'legacy_ungrouped' not in cols and 'reconciliation_required' not in cols and 'legacy_entry_id' not in cols
  c.close()
  # Re-upgrade after downgrade re-marks only the ungrouped rows.
  r=alembic('upgrade','head'); assert r.returncode==0, r.stderr
