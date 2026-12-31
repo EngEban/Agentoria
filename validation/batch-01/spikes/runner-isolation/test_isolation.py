@@ -9,7 +9,7 @@ def test_stale_cannot_write_artifact_or_promote(env):
  r,orig,tmp=env;a=r.create_attempt('run1');r.write(a,'app.py','a\n');r.expire(a);b=r.create_attempt('run1');r.write(b,'app.py','b\n')
  with pytest.raises(IsolationError):r.write(a,'app.py','stale\n')
  with pytest.raises(IsolationError):r.artifact(a,'app.py')
- with pytest.raises(IsolationError):r.promote(a,tmp/'target')
+ with pytest.raises(IsolationError):r.promote(a,'target')
  assert (b.workspace/'app.py').read_text()=='b\n';assert (orig/'app.py').read_text()=='print("hi")\n'
  assert any(x.startswith('rejected-stale') for x in r.log)
 def test_path_traversal_and_symlink_escape(env):
@@ -19,7 +19,7 @@ def test_path_traversal_and_symlink_escape(env):
  with pytest.raises(IsolationError):r.write(a,'link/app.py','x')
 def test_parallel_attempts_isolated_and_promotion(env):
  r,orig,tmp=env;a=r.create_attempt('run');r.write(a,'feature.txt','new\n');assert r.diff(a)==['feature.txt']
- changed=r.promote(a,tmp/'promoted');assert changed==['feature.txt'];assert (tmp/'promoted/feature.txt').read_text()=='new\n';assert not (orig/'feature.txt').exists()
+ changed=r.promote(a,'promoted');assert changed==['feature.txt'];assert (r.promotion_root/'promoted/feature.txt').read_text()=='new\n';assert not (orig/'feature.txt').exists()
 def test_cancel_child_prevents_late_write(env):
  r,orig,tmp=env;a=r.create_attempt('run');p=r.spawn_writer(a,'late.txt',delay=0.5);r.expire(a);time.sleep(0.7)
  assert p.poll() is not None;assert not (a.workspace/'late.txt').exists()
@@ -35,3 +35,42 @@ def test_git_worktree_isolation(tmp_path):
  (repo/'f.txt').write_text('base\n');subprocess.check_call(['git','add','.'],cwd=repo);subprocess.check_call(['git','commit','-qm','base'],cwd=repo)
  wt=tmp_path/'wt';subprocess.check_call(['git','worktree','add','-q',str(wt)],cwd=repo);(wt/'f.txt').write_text('attempt\n')
  assert (repo/'f.txt').read_text()=='base\n'
+
+def test_independent_runs_do_not_invalidate_each_other(env):
+ r,orig,tmp=env;a=r.create_attempt('run-a');b=r.create_attempt('run-b')
+ # Creating run-b (and a newer run-b attempt) must not stale run-a.
+ r.write(a,'app.py','a-still-valid\n');b2=r.create_attempt('run-b')
+ r.write(a,'feature.txt','ok\n');assert r.artifact(a,'feature.txt')['bytes']==3
+ with pytest.raises(IsolationError):r.write(b,'app.py','stale\n')
+ r.write(b2,'app.py','b2\n')
+
+def test_secret_files_not_copied(env):
+ r,orig,tmp=env
+ (orig/'.env').write_text('KEY=do-not-copy\n');(orig/'private.key').write_text('k\n')
+ (orig/'credentials.json').write_text('{}\n');(orig/'.git').mkdir();(orig/'.git/config').write_text('x\n')
+ a=r.create_attempt('run')
+ for name in ['.env','private.key','credentials.json','.git/config']:
+  assert not (a.workspace/name).exists(),name
+ assert '.env' in a.excluded_files
+ with pytest.raises(IsolationError):r.write(a,'.env','x')
+
+def test_symlink_source_rejected(env):
+ r,orig,tmp=env;outside=tmp/'outside.txt';outside.write_text('secret\n')
+ (orig/'link.txt').symlink_to(outside)
+ with pytest.raises(IsolationError):r.create_attempt('run')
+
+def test_promote_into_original_or_outside_rejected(env):
+ r,orig,tmp=env;a=r.create_attempt('run');r.write(a,'app.py','changed\n')
+ for bad in [str(orig),'../original','../../etc','/tmp/evil']:
+  with pytest.raises(IsolationError):r.promote(a,bad)
+ assert (orig/'app.py').read_text()=='print("hi")\n'
+
+def test_deleted_files_in_diff_and_promotion(env):
+ r,orig,tmp=env;a=r.create_attempt('run')
+ r.promote(a,'stage')  # baseline promotion (no changes)
+ target=r.promotion_root/'stage';target.mkdir(parents=True,exist_ok=True)
+ (target/'README.md').write_text('desk\n')
+ (a.workspace/'README.md').unlink()
+ assert r.diff_details(a)=={'changed':[],'deleted':['README.md']}
+ assert r.promote(a,'stage')==['README.md']
+ assert not (target/'README.md').exists()
