@@ -485,3 +485,103 @@ def test_legacy_identity_collision_downgrade_reupgrade_cycles(tmp_path):
  st.release_reservation('legacy:1')
  with pytest.raises(LedgerError): st.release_reservation('legacy-entry:2')
  assert st.committed_cents()==590-200
+
+# --- Batch 01R.7 Checkpoint B: M1/M2/M6/L1/L2 ---
+def test_m1_change_and_configure_use_effective_committed(tmp_path):
+ # Negative legacy history: raw committed -100, effective 0.
+ db,rows,_=_legacy_db(tmp_path,[('released_reservation',100)],'m1.db')
+ st=Store(f'sqlite:///{db}')
+ with pytest.raises(LedgerError): st.configure_budget(0)
+ st.configure_budget(100)
+ rid=st.reserve(100)  # effective committed now 100, raw 0
+ with pytest.raises(LedgerError): st.change_budget(50)   # below effective (raw check would allow)
+ st.change_budget(100)  # exactly effective: allowed, zero headroom
+ st.settle_reservation(rid,100)  # pre-existing hold still settles in full
+ assert st.committed_cents()==0
+ # Configure below already-committed legacy amount is refused.
+ db2,rows2,_=_legacy_db(tmp_path,[('reserved',100),('actual',70),('released_reservation',100)],'m1b.db')
+ st2=Store(f'sqlite:///{db2}')
+ with pytest.raises(LedgerError): st2.configure_budget(69)
+ st2.configure_budget(70)
+
+def test_m2_closed_budget_records_real_costs_but_no_new_holds(tmp_path):
+ import sqlite3
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); st.configure_budget(100)
+ rid=st.reserve(80); rid2=st.reserve(20)
+ st.close_budget()
+ with pytest.raises(LedgerError): st.reserve(1)  # new holds refused
+ st.settle_reservation(rid,90)   # above hold, after close: recorded
+ st.settle_reservation(rid2,30)  # pushes committed to 120 > budget 100
+ assert st.committed_cents()==120  # real cost never dropped
+ c=sqlite3.connect(tmp_path/'db.sqlite')
+ notes=[x[0] for x in c.execute("select note from ledger_entries where kind='actual' order by id")]
+ assert notes[1]=='overage:closed-budget'  # overage flagged, not silent
+ st.adjust_reservation(rid,5,idempotency_key='post-close-adj')  # adjust after close
+ assert st.committed_cents()==125
+ st.adjust_reservation(rid,-25,idempotency_key='post-close-adj2')
+ st.refund_reservation(rid2,10,idempotency_key='post-close-refund')
+ assert st.committed_cents()==90
+ with pytest.raises(LedgerError): st.reserve(1)  # still closed
+
+def test_m6_unknown_result_resolution(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); jid=st.create_job(); a=st.claim(jid,'w1')
+ st.save_tool_result(jid,'op','unknown','',request_hash='h',aid=a[0],token=a[1])
+ assert st.tool_result(jid,'op')==('unknown','')
+ with pytest.raises(LedgerError): st.resolve_tool_result(jid,'op','unknown',evidence='x')
+ with pytest.raises(LedgerError): st.resolve_tool_result(jid,'op','succeeded',evidence='  ')
+ with pytest.raises(LedgerError): st.resolve_tool_result(jid,'missing','failed',evidence='receipt')
+ assert st.resolve_tool_result(jid,'op','succeeded','done',evidence='provider receipt 42')=='resolved'
+ assert st.tool_result(jid,'op')==('succeeded','done')
+ assert st.resolve_tool_result(jid,'op','succeeded','done',evidence='provider receipt 42')=='replayed'
+ with pytest.raises(IdempotencyConflict):
+  st.resolve_tool_result(jid,'op','failed','',evidence='other evidence')
+ # Original recording preserved; identical replay still replays.
+ st.save_tool_result(jid,'op','unknown','',request_hash='h',aid=a[0],token=a[1])
+ # A non-unknown result cannot be "resolved".
+ st.save_tool_result(jid,'op2','succeeded','ok',request_hash='h2',aid=a[0],token=a[1])
+ with pytest.raises(LedgerError): st.resolve_tool_result(jid,'op2','failed',evidence='x')
+
+def test_m6_reservation_ttl_expiry_frees_headroom_once(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); st.configure_budget(100)
+ rid=st.reserve(100,ttl_s=10,now=1000)
+ with pytest.raises(BudgetExceeded): st.reserve(1,now=1005)
+ assert st.expire_reservations(now=1009)==[]
+ assert st.expire_reservations(now=1010)==[rid]
+ assert st.expire_reservations(now=1011)==[]  # exactly once
+ assert st.committed_cents()==0
+ with pytest.raises(LedgerError): st.settle_reservation(rid,50)  # after sweep: refused
+ rid2=st.reserve(100,now=1012)  # headroom freed
+ # Settle before sweep linearizes even past the deadline.
+ rid3=None; st.release_reservation(rid2)
+ rid3=st.reserve(60,ttl_s=5,now=2000); st.settle_reservation(rid3,60)
+ assert st.expire_reservations(now=3000)==[] and st.committed_cents()==60
+ # Opportunistic sweep inside reserve.
+ rid4=st.reserve(40,ttl_s=5,now=4000)
+ rid5=st.reserve(40,now=4010)  # sweeps rid4, then fits
+ assert st.committed_cents()==100
+ with pytest.raises(ValueError): st.reserve(1,ttl_s=10**9)
+
+def test_l1_lease_ceilings(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite"); jid=st.create_job()
+ with pytest.raises(ValueError): st.claim(jid,'w1',lease_s=10**9)
+ a=st.claim(jid,'w1',lease_s=3600,now=1000); assert a
+ with pytest.raises(ValueError): st.renew(jid,a[0],a[1],lease_s=3601,now=1001)
+ rm=ResourceManager(max_concurrent=1)
+ with pytest.raises(ValueError): rm.acquire('w',ttl_s=10**9,available_mb=99999)
+
+def test_l2_budget_scope_enforced(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite")
+ st.configure_budget(100)                      # global
+ st.configure_budget(50,scope='project-a')
+ rid_a=st.reserve(50,scope='project-a')
+ with pytest.raises(BudgetExceeded): st.reserve(1,scope='project-a')
+ rid_g=st.reserve(100)                          # global unaffected by project-a hold
+ assert st.committed_cents(scope='project-a')==50
+ assert st.committed_cents(scope='global')==100
+ st.settle_reservation(rid_a,40)                # settles against its own scope
+ assert st.committed_cents(scope='project-a')==40
+ with pytest.raises(LedgerError): st.reserve(1,scope='unconfigured')
+ st.close_budget(scope='project-a')
+ with pytest.raises(LedgerError): st.reserve(1,scope='project-a')
+ st.release_reservation(rid_g)                  # global still open
+ assert st.reserve(10) is not None

@@ -10,7 +10,7 @@ and the reliability module docstring).
 Status legend: OPEN (not started in this checkpoint) · IN PROGRESS ·
 FIXED (code + tests, evidence below) · BLOCKED.
 
-Checkpoint A covers **H1 + H2 only**. M1–M9 and Lows are recorded here,
+Checkpoint A covers **H1 + H2 only**. Checkpoint B (01R.7) covers M1–M9 and Lows. Findings are recorded here,
 verified against the code at local HEAD `8494ce5` (branch
 `review/batch-01-final-closure`), and left OPEN for later checkpoints.
 Where a finding could not be fully confirmed from code alone, that is
@@ -79,7 +79,7 @@ stated instead of inventing detail.
 
 ## Medium
 
-### M1 — `change_budget` compares against raw committed, not effective — OPEN
+### M1 — `change_budget` compares against raw committed, not effective — FIXED (Checkpoint B)
 - Components: `spikes/reliability/service.py` (`change_budget`,
   `configure_budget`, `_committed`, `_effective_committed`).
 - Verified in code: `change_budget` rejects `amount < _committed(totals)`
@@ -97,7 +97,7 @@ stated instead of inventing detail.
   their hold) is allowed. Tests: negative-legacy fixture, lower-budget
   boundary, settle existing hold after change, configure below committed.
 
-### M2 — Closed budget blocks later settle/adjust; real cost unrecordable — OPEN
+### M2 — Closed budget blocks later settle/adjust; real cost unrecordable — FIXED (Checkpoint B)
 - Components: `service.py` (`close_budget`, `_budget_conn`,
   `settle_reservation`, `adjust_reservation`, `refund_reservation`,
   `release_reservation`).
@@ -158,7 +158,7 @@ stated instead of inventing detail.
   (or an explicit, opt-in bootstrap for fresh DBs). Tests: fresh DB,
   unmigrated legacy DB, partially migrated DB, no mutation on open.
 
-### M6 — No recovery path for `unknown` results; no TTL for leaked reservations — OPEN
+### M6 — No recovery path for `unknown` results; no TTL for leaked reservations — FIXED (Checkpoint B)
 - Components: `service.py` (`save_tool_result`, `tool_result`,
   `reserve`/`settle_reservation`/`release_reservation`).
 - Verified in code: `unknown` tool results can be recorded and read back

@@ -5,7 +5,8 @@ per (job, tool key) and rejects stale/expired workers. It does NOT provide
 exactly-once external execution: a crash after an external side effect but
 before recording leaves the operation in 'unknown' state for reconciliation.
 """
-import hashlib, json, math, threading, time, uuid
+import hashlib, json, math, re, threading, time, uuid
+_LEGACY_OLD_FORM = re.compile(r'legacy:(\d+)')
 import psutil
 from sqlalchemy import create_engine, select, update, func, text
 from sqlalchemy.exc import IntegrityError
@@ -31,9 +32,14 @@ def _valid_key(key, required=False):
 def _valid_now(now):
     if isinstance(now,bool) or not isinstance(now,(int,float)) or not math.isfinite(now):
         raise ValueError('now must be finite')
-def _valid_lease(lease_s):
-    if isinstance(lease_s, bool) or not isinstance(lease_s,(int,float)) or not math.isfinite(lease_s) or lease_s <= 0:
-        raise ValueError('lease_s must be positive and finite')
+# Lease/TTL ceilings (01R.7 L1): an unbounded positive TTL (e.g. 10^9 s)
+# silently disables expiry, which is the whole point of a lease. Values
+# above the ceiling are refused, not clamped, so misconfiguration is loud.
+MAX_LEASE_S = 3600.0            # job claim/renew + ResourceManager leases
+MAX_RESERVATION_TTL_S = 7 * 86400.0
+def _valid_lease(lease_s, maximum=MAX_LEASE_S):
+    if isinstance(lease_s, bool) or not isinstance(lease_s,(int,float)) or not math.isfinite(lease_s) or lease_s <= 0 or lease_s > maximum:
+        raise ValueError(f'lease_s must be positive, finite, and <= {maximum:g} seconds')
 
 class Store:
     def __init__(self, url, budget_cents=None):
@@ -191,7 +197,58 @@ class Store:
             scoped_id = hashlib.sha256(json.dumps([jid,tool_key]).encode()).hexdigest()
             r = s.get(ToolResult, scoped_id) or s.scalar(select(ToolResult).where(
                 ToolResult.job_id==jid, ToolResult.tool_key==tool_key))
-            return None if not r else (r.status, r.output)
+            if not r: return None
+            # Effective view: a resolved unknown reports its resolution;
+            # the original recording row is never overwritten (M6).
+            if r.resolved_status is not None:
+                return (r.resolved_status, r.resolved_output or '')
+            return (r.status, r.output)
+
+    def resolve_tool_result(self, jid, tool_key, resolved_status, output='', evidence='', now=None):
+        """Resolve an 'unknown' tool result with evidence (01R.7 M6).
+
+        This is the reconciliation path for a crash after an external side
+        effect but before recording: the owner confirms, from evidence
+        outside this spike (provider receipt, idempotency lookup, manual
+        check), whether the operation succeeded or failed. Rules:
+        - only a recorded 'unknown' can be resolved, and only to
+          'succeeded' or 'failed'; evidence is required;
+        - the original row (status/output/payload_hash) is preserved;
+          the resolution is stored alongside it (at-most-once recording
+          is untouched, no second result row is created);
+        - replaying the identical resolution is idempotent; a conflicting
+          second resolution is refused, never silently overwritten.
+        It does NOT make external execution exactly-once."""
+        if resolved_status not in ('succeeded','failed'):
+            raise LedgerError('resolved_status must be succeeded|failed')
+        if not all(isinstance(x,str) for x in (jid,tool_key,output,evidence)) or not jid or not tool_key:
+            raise LedgerError('tool result fields must be non-empty strings')
+        if not evidence.strip():
+            raise LedgerError('resolution evidence is required')
+        if len(output) > 1_000_000 or len(evidence) > 10_000:
+            raise LedgerError('resolution exceeds size limit')
+        now = time.time() if now is None else now
+        _valid_now(now)
+        def fn(conn):
+            row = conn.execute(text(
+                'SELECT status, resolved_status, resolved_output, resolution_evidence '
+                'FROM tool_results WHERE job_id=:j AND tool_key=:k'),
+                {'j':jid,'k':tool_key}).first()
+            if row is None: raise LedgerError('unknown tool result; nothing to resolve')
+            if row[1] is not None:
+                if (row[1], row[2] or '', row[3] or '') == (resolved_status, output, evidence):
+                    return 'replayed'
+                raise IdempotencyConflict('tool result already resolved differently')
+            if row[0] != 'unknown':
+                raise LedgerError(f"tool result is {row[0]!r}, not 'unknown'; only unknown results can be resolved")
+            r = conn.execute(text(
+                'UPDATE tool_results SET resolved_status=:s, resolved_output=:o, '
+                'resolution_evidence=:e, resolved_at=:t '
+                'WHERE job_id=:j AND tool_key=:k AND status=:u AND resolved_status IS NULL'),
+                {'s':resolved_status,'o':output,'e':evidence,'t':now,'j':jid,'k':tool_key,'u':'unknown'})
+            if r.rowcount != 1: raise IdempotencyConflict('tool result resolved concurrently')
+            return 'resolved'
+        return self._ledger_txn(fn)
 
     def recover_expired(self, now=None):
         now = time.time() if now is None else now
@@ -223,21 +280,23 @@ class Store:
     # transactionally at reservation/settle/adjust time.
     _INFO_KINDS = {'estimated', 'unavailable', 'subscription', 'local_resource'}
 
-    def ledger_add(self, kind, amount, jid=None, aid=None, note=''):
+    def ledger_add(self, kind, amount, jid=None, aid=None, note='', scope='global'):
         if kind not in self._INFO_KINDS:
             raise LedgerError(f'kind {kind!r} must go through the reservation lifecycle API')
         if not _is_int(amount) or amount < 0:
             raise LedgerError('informational amount must be a non-negative integer (cents)')
         if kind == 'unavailable' and amount != 0:
             raise LedgerError('unavailable cost has no amount; use estimated with a dated price')
+        if not isinstance(scope,str) or not scope: raise LedgerError('scope required')
         with self.S() as s:
             s.add(LedgerEntry(kind=kind, amount_cents=amount, job_id=jid,
-                              attempt_id=aid, note=note)); s.commit()
+                              attempt_id=aid, note=note, scope=scope)); s.commit()
 
-    def ledger_totals(self):
+    def ledger_totals(self, scope=None):
         with self.S() as s:
-            rows = s.execute(select(LedgerEntry.kind, func.sum(LedgerEntry.amount_cents))
-                             .group_by(LedgerEntry.kind)).all()
+            q = select(LedgerEntry.kind, func.sum(LedgerEntry.amount_cents))
+            if scope is not None: q = q.where(LedgerEntry.scope == scope)
+            rows = s.execute(q.group_by(LedgerEntry.kind)).all()
             return {k: int(v) for k, v in rows}
 
     # --- Trusted persistent budget (Batch 01R.3 CP2) ---
@@ -256,6 +315,12 @@ class Store:
             row = conn.execute(text('SELECT amount_cents FROM budget_config WHERE scope=:s'),{'s':scope}).first()
             if row is not None:
                 raise LedgerError('budget already configured; use change_budget')
+            # M1: a first budget may not be configured below what is
+            # already effectively committed in this scope (incl. the
+            # legacy-deficit offset); exactly-equal is allowed (zero
+            # headroom, existing holds still settle up to their hold).
+            if amount_cents < self._effective_committed(conn, scope):
+                raise LedgerError('budget cannot be configured below effectively committed amount')
             conn.execute(text('INSERT INTO budget_config (scope,currency,amount_cents,status,updated_at) VALUES (:s,:c,:a,:st,:t)'),
                          {'s':scope,'c':currency,'a':amount_cents,'st':'active','t':time.time()})
             return amount_cents
@@ -266,14 +331,29 @@ class Store:
         def fn(conn):
             row = conn.execute(text('SELECT status FROM budget_config WHERE scope=:s'),{'s':scope}).first()
             if row is None: raise LedgerError('no budget configured')
-            if amount_cents < self._committed(self._totals_conn(conn)):
-                raise LedgerError('budget cannot be lowered below committed amount')
+            # M1: compare against EFFECTIVE committed (raw + legacy
+            # deficit offset), the same quantity reserve/settle enforce.
+            # Comparing against raw committed let the budget drop below
+            # effective committed, throttling settlement of pre-existing
+            # holds. Lowering to exactly effective committed is allowed.
+            if amount_cents < self._effective_committed(conn, scope):
+                raise LedgerError('budget cannot be lowered below effectively committed amount')
             conn.execute(text('UPDATE budget_config SET amount_cents=:a, updated_at=:t WHERE scope=:s'),
                          {'a':amount_cents,'t':time.time(),'s':scope})
             return amount_cents
         return self._ledger_txn(fn)
 
     def close_budget(self, scope='global'):
+        """Close a budget to NEW reservations (01R.7 M2).
+
+        Closing is a stop-spending switch, not an accounting freeze:
+        settlement/adjustment/refund/release of pre-existing holds remain
+        recordable after close, because a real incurred cost must never
+        become unrecordable. If recording such a cost pushes effective
+        committed above the (closed) budget amount, the entry is still
+        written and flagged note='overage:closed-budget' for owner
+        review -- flagged, never silently dropped and never silently
+        treated as within budget. New reservations stay refused."""
         def fn(conn):
             r = conn.execute(text("UPDATE budget_config SET status='closed', updated_at=:t WHERE scope=:s"),
                              {'t':time.time(),'s':scope})
@@ -281,13 +361,16 @@ class Store:
         return self._ledger_txn(fn)
 
     @staticmethod
-    def _budget_conn(conn, scope='global'):
+    def _budget_conn(conn, scope='global', allow_closed=False):
+        """Return (amount_cents, status). New reservations require an
+        active budget; recording costs of pre-existing holds passes
+        allow_closed=True (M2) and handles overage explicitly."""
         row = conn.execute(text('SELECT amount_cents, status FROM budget_config WHERE scope=:s'),{'s':scope}).first()
         if row is None:
             raise LedgerError('no trusted budget configured; financial operations are refused')
-        if row[1] != 'active':
+        if row[1] != 'active' and not allow_closed:
             raise LedgerError('budget is closed')
-        return int(row[0])
+        return int(row[0]), row[1]
 
     def _ledger_txn(self, fn):
         """Run fn(conn) inside one write transaction (BEGIN IMMEDIATE on
@@ -305,11 +388,14 @@ class Store:
                     conn.rollback(); raise
 
     @staticmethod
-    def _totals_conn(conn, reservation_id=None):
+    def _totals_conn(conn, reservation_id=None, scope=None):
         q = 'SELECT kind, COALESCE(SUM(amount_cents),0) FROM ledger_entries'
-        args = {}
+        args = {}; where = []
         if reservation_id is not None:
-            q += ' WHERE reservation_id = :r'; args['r'] = reservation_id
+            where.append('reservation_id = :r'); args['r'] = reservation_id
+        if scope is not None:
+            where.append('scope = :scope'); args['scope'] = scope
+        if where: q += ' WHERE ' + ' AND '.join(where)
         return {k: int(v) for k, v in conn.execute(text(q + ' GROUP BY kind'), args).all()}
 
     @classmethod
@@ -318,33 +404,81 @@ class Store:
         return held + t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
 
     @classmethod
-    def _effective_committed(cls, conn):
+    def _effective_committed(cls, conn, scope='global'):
         # Negative legacy history must never create budget headroom (01R.4):
         # a legacy deficit offsets committed permanently for budget checks.
+        # Legacy history belongs to 'global' only (L2), so the offset
+        # applies only there; other scopes count only their own entries.
         legacy = {k: int(v) for k, v in conn.execute(text(
             'SELECT kind, COALESCE(SUM(amount_cents),0) FROM ledger_entries '
             'WHERE legacy_ungrouped=1 GROUP BY kind')).all()}
-        return cls._committed(cls._totals_conn(conn)) + max(0, -cls._committed(legacy))
+        offset = max(0, -cls._committed(legacy)) if scope == 'global' else 0
+        return cls._committed(cls._totals_conn(conn, scope=scope)) + offset
 
-    def committed_cents(self):
+    def committed_cents(self, scope=None):
         with self.engine.connect() as conn:
-            return self._committed(self._totals_conn(conn))
+            return self._committed(self._totals_conn(conn, scope=scope))
 
     @staticmethod
-    def _insert(conn, kind, amount, jid=None, aid=None, rid=None, idem=None):
+    def _insert(conn, kind, amount, jid=None, aid=None, rid=None, idem=None,
+                scope='global', expires_at=None, note=''):
         conn.execute(text(
-            'INSERT INTO ledger_entries (kind, amount_cents, job_id, attempt_id, note, reservation_id, idempotency_key) '
-            'VALUES (:k,:a,:j,:t,:n,:r,:i)'),
-            {'k': kind, 'a': amount, 'j': jid, 't': aid, 'n': '', 'r': rid, 'i': idem})
+            'INSERT INTO ledger_entries (kind, amount_cents, job_id, attempt_id, note, reservation_id, idempotency_key, scope, expires_at) '
+            'VALUES (:k,:a,:j,:t,:n,:r,:i,:scope,:exp)'),
+            {'k': kind, 'a': amount, 'j': jid, 't': aid, 'n': note, 'r': rid,
+             'i': idem, 'scope': scope, 'exp': expires_at})
 
-    def reserve(self, amount, jid=None, aid=None, idempotency_key=None):
+    def _expire_conn(self, conn, now):
+        """Release every open hold whose TTL has passed (M6). Runs inside
+        the caller's ledger transaction; the per-reservation idempotency
+        key plus the held>0 recheck make double-release impossible even
+        if the sweeper runs concurrently or repeatedly. A hold that was
+        settled before the sweep is untouched (settle linearizes first);
+        settle after a sweep is refused as already-released."""
+        rows = conn.execute(text(
+            "SELECT reservation_id FROM ledger_entries WHERE kind='reserved' "
+            'AND expires_at IS NOT NULL AND expires_at <= :now '
+            'AND reservation_id IS NOT NULL'), {'now':now}).all()
+        expired = []
+        for (rid,) in rows:
+            t = self._totals_conn(conn, rid)
+            held = t.get('reserved', 0) - t.get('released_reservation', 0)
+            if held <= 0 or 'actual' in t: continue
+            key = f'expire:{rid}'
+            if conn.execute(text('SELECT COUNT(*) FROM ledger_entries WHERE idempotency_key=:i'),
+                            {'i':key}).scalar(): continue
+            scope = conn.execute(text(
+                "SELECT scope FROM ledger_entries WHERE reservation_id=:r AND kind='reserved' "
+                'ORDER BY id LIMIT 1'), {'r':rid}).scalar() or 'global'
+            self._insert(conn, 'released_reservation', held, rid=rid, idem=key,
+                         scope=scope, note='expired:ttl')
+            expired.append(rid)
+        return expired
+
+    def expire_reservations(self, now=None):
+        """Sweep leaked/expired reservation holds (M6); returns the
+        reservation ids released by this sweep (empty on replay)."""
+        now = time.time() if now is None else now
+        _valid_now(now)
+        return self._ledger_txn(lambda conn: self._expire_conn(conn, now))
+
+    def reserve(self, amount, jid=None, aid=None, idempotency_key=None,
+                scope='global', ttl_s=None, now=None):
         """Atomically hold `amount` against the budget; returns reservation_id.
         Replay with the same idempotency_key and parameters returns the same
-        reservation without double-holding; different parameters conflict."""
+        reservation without double-holding; different parameters conflict.
+        scope selects the budget enforced (L2); ttl_s optionally bounds
+        the hold's life (M6) -- expired holds are swept opportunistically
+        here and via expire_reservations(), freeing headroom exactly once."""
         _valid_key(idempotency_key)
         if not _is_int(amount) or amount <= 0:
             raise LedgerError('reservation amount must be a positive integer (cents)')
+        if not isinstance(scope,str) or not scope: raise LedgerError('scope required')
+        if ttl_s is not None: _valid_lease(ttl_s, MAX_RESERVATION_TTL_S)
+        now = time.time() if now is None else now
+        _valid_now(now)
         def fn(conn):
+            self._expire_conn(conn, now)
             if idempotency_key:
                 row = conn.execute(text(
                     'SELECT reservation_id, amount_cents, job_id FROM ledger_entries '
@@ -352,14 +486,17 @@ class Store:
                 if row is not None:
                     if row[1] != amount or row[2] != jid:
                         raise IdempotencyConflict('idempotency key reused with different reservation')
-                    t, held = self._reservation_state(conn, row[0])
+                    t, held, _scope = self._reservation_state(conn, row[0])
                     if held <= 0:
                         raise IdempotencyConflict('reservation already settled/released; replay is not an active hold')
                     return row[0]
-            if self._effective_committed(conn) + amount > self._budget_conn(conn):
+            budget_amount, _status = self._budget_conn(conn, scope)
+            if self._effective_committed(conn, scope) + amount > budget_amount:
                 raise BudgetExceeded('budget exhausted')
             rid = str(uuid.uuid4())
-            self._insert(conn, 'reserved', amount, jid, aid, rid, idempotency_key)
+            self._insert(conn, 'reserved', amount, jid, aid, rid, idempotency_key,
+                         scope=scope,
+                         expires_at=(now + ttl_s) if ttl_s is not None else None)
             return rid
         return self._ledger_txn(fn)
 
@@ -397,11 +534,35 @@ class Store:
             {'r':rid}).scalar()
         if marked:
             raise LedgerError(f'reservation {rid} requires explicit reconciliation before lifecycle operations')
+        # Old-form 0005 guard (01R.7 M4), for databases that already ran
+        # the earlier revision and will not re-run the fixed migration:
+        # a singleton financial row whose reservation_id is exactly
+        # 'legacy:<its own id>' is old-migration output, not a live
+        # reservation. Refuse lifecycle ops on it (amount preserved).
+        # A legitimate reservation merely *named* legacy:<other> (the
+        # 01R.5 collision case) is unaffected. A legitimate singleton
+        # coincidentally named legacy:<own row id> is indistinguishable
+        # from old-form output and is refused fail-safe; documented.
+        m = _LEGACY_OLD_FORM.fullmatch(rid)
+        if m:
+            row = conn.execute(text(
+                'SELECT COUNT(*) FROM ledger_entries WHERE reservation_id=:r'),
+                {'r':rid}).scalar()
+            own = conn.execute(text(
+                'SELECT COUNT(*) FROM ledger_entries WHERE id=:i AND reservation_id=:r'),
+                {'i':int(m.group(1)),'r':rid}).scalar()
+            if own and row == 1:
+                raise LedgerError(
+                    f'reservation {rid} is old-form legacy history and immutable; '
+                    'run migration 0005 (fixed form) to convert it to the legacy namespace')
         t = self._totals_conn(conn, rid)
         if 'reserved' not in t:
             raise LedgerError(f'unknown reservation {rid}')
         held = t.get('reserved', 0) - t.get('released_reservation', 0)
-        return t, held
+        scope = conn.execute(text(
+            "SELECT scope FROM ledger_entries WHERE reservation_id=:r AND kind='reserved' "
+            'ORDER BY id LIMIT 1'), {'r':rid}).scalar() or 'global'
+        return t, held, scope
 
     def settle_reservation(self, rid, actual_cents):
         """Convert a hold into actual cost, releasing the remainder.
@@ -411,17 +572,24 @@ class Store:
         if not _is_int(actual_cents) or actual_cents < 0:
             raise LedgerError('actual must be a non-negative integer (cents)')
         def fn(conn):
-            t, held = self._reservation_state(conn, rid)
+            t, held, scope = self._reservation_state(conn, rid)
             if 'actual' in t:
                 if t['actual'] != actual_cents:
                     raise IdempotencyConflict('reservation already settled with different actual')
                 return rid
             if held <= 0:
                 raise LedgerError('reservation already released; cannot settle')
-            if self._effective_committed(conn) - held + actual_cents > self._budget_conn(conn):
-                raise BudgetExceeded('settlement would exceed budget')
-            self._insert(conn, 'actual', actual_cents, rid=rid)
-            self._insert(conn, 'released_reservation', held, rid=rid)
+            # M2: a closed budget still records the real cost of a
+            # pre-existing hold; overage is flagged, never dropped.
+            budget_amount, status = self._budget_conn(conn, scope, allow_closed=True)
+            after = self._effective_committed(conn, scope) - held + actual_cents
+            note = ''
+            if after > budget_amount:
+                if status == 'active':
+                    raise BudgetExceeded('settlement would exceed budget')
+                note = 'overage:closed-budget'
+            self._insert(conn, 'actual', actual_cents, rid=rid, scope=scope, note=note)
+            self._insert(conn, 'released_reservation', held, rid=rid, scope=scope)
             return rid
         return self._ledger_txn(fn)
 
@@ -429,11 +597,11 @@ class Store:
         """Free an unsettled hold. Idempotent once fully released."""
         _valid_rid(rid)
         def fn(conn):
-            t, held = self._reservation_state(conn, rid)
+            t, held, scope = self._reservation_state(conn, rid)
             if 'actual' in t:
                 raise LedgerError('settled reservation cannot be released; use refund/adjustment')
             if held > 0:
-                self._insert(conn, 'released_reservation', held, rid=rid)
+                self._insert(conn, 'released_reservation', held, rid=rid, scope=scope)
             return rid
         return self._ledger_txn(fn)
 
@@ -468,11 +636,11 @@ class Store:
         def fn(conn):
             if idempotency_key and self._idem_replay(conn, idempotency_key, 'refunded', amount, rid):
                 return rid
-            t, held = self._reservation_state(conn, rid)
+            t, held, scope = self._reservation_state(conn, rid)
             refundable = t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
             if amount > refundable:
                 raise LedgerError('refund exceeds settled actual')
-            self._insert(conn, 'refunded', amount, rid=rid, idem=idempotency_key)
+            self._insert(conn, 'refunded', amount, rid=rid, idem=idempotency_key, scope=scope)
             return rid
         return self._ledger_txn(fn)
 
@@ -485,15 +653,20 @@ class Store:
         def fn(conn):
             if idempotency_key and self._idem_replay(conn, idempotency_key, 'adjustment', delta_cents, rid):
                 return rid
-            t, held = self._reservation_state(conn, rid)
+            t, held, scope = self._reservation_state(conn, rid)
             if 'actual' not in t:
                 raise LedgerError('only settled reservations can be adjusted')
             net = t.get('actual', 0) - t.get('refunded', 0) + t.get('adjustment', 0)
             if net + delta_cents < 0:
                 raise LedgerError('adjustment would make reservation net negative')
-            if self._effective_committed(conn) + delta_cents > self._budget_conn(conn):
-                raise BudgetExceeded('adjustment would exceed budget')
-            self._insert(conn, 'adjustment', delta_cents, rid=rid, idem=idempotency_key)
+            budget_amount, status = self._budget_conn(conn, scope, allow_closed=True)
+            note = ''
+            if self._effective_committed(conn, scope) + delta_cents > budget_amount:
+                if status == 'active':
+                    raise BudgetExceeded('adjustment would exceed budget')
+                note = 'overage:closed-budget'  # M2: record + flag
+            self._insert(conn, 'adjustment', delta_cents, rid=rid,
+                         idem=idempotency_key, scope=scope, note=note)
             return rid
         return self._ledger_txn(fn)
 
@@ -506,7 +679,14 @@ class ResourceManager:
     expiry so a crashed owner cannot leak capacity forever. Invariant:
     unexpired leases never exceed max_concurrent, enforced under a lock.
     This is admission accounting, NOT OS resource enforcement (cgroup/Job
-    Object limits remain BLOCKED platform work)."""
+    Object limits remain BLOCKED platform work).
+    SINGLE-PROCESS BOUNDARY (01R.7 M9): leases live in this process's
+    memory only. Two ResourceManager processes do NOT capacity-limit each
+    other, and a restart loses all lease state (owners then hold tokens
+    nobody recognizes; capacity resets). Proven scope is one process;
+    multi-process capacity needs shared state (DB/file locking or a
+    supervisor) and is BLOCKED/unverified until built. Do not read this
+    class as a cross-process or OS-level limit."""
     def __init__(self, max_concurrent=2, min_available_mb=512):
         if not _is_int(max_concurrent) or max_concurrent < 1:
             raise ValueError('max_concurrent must be a positive integer')

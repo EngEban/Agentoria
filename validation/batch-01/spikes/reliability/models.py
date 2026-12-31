@@ -39,6 +39,13 @@ class ToolResult(Base):
     payload_hash: Mapped[str] = mapped_column(String, default='')
     status: Mapped[str] = mapped_column(String)
     output: Mapped[str] = mapped_column(String, default='')
+    # Unknown-result reconciliation (01R.7 M6): the original recording is
+    # never overwritten. A resolution is stored alongside it, so the
+    # at-most-once record and the evidence that resolved it both survive.
+    resolved_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    resolved_output: Mapped[str | None] = mapped_column(String, nullable=True)
+    resolution_evidence: Mapped[str | None] = mapped_column(String, nullable=True)
+    resolved_at: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 class LedgerEntry(Base):
     __tablename__ = 'ledger_entries'
@@ -72,6 +79,32 @@ class LedgerEntry(Base):
     # distinct namespace, so a migration-generated identity can never
     # collide with, join, or be addressed as a reservation_id.
     legacy_entry_id: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+    # Budget scope this entry counts against (01R.7 L2): previously scope
+    # was configurable but never enforced because entries carried none.
+    # Legacy/ungrouped history belongs to 'global' by construction.
+    scope: Mapped[str] = mapped_column(String, default='global', server_default='global')
+    # Reservation TTL (01R.7 M6): set only on the 'reserved' row; the
+    # sweeper releases an expired open hold exactly once.
+    expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class LedgerQuarantine(Base):
+    """Rows migration 0004 could not admit under the amount constraint
+    (01R.7 M3). Amounts and original ids are preserved verbatim for owner
+    review; quarantined rows do NOT count toward committed totals until
+    the owner re-admits them through a corrected entry. Downgrading 0004
+    restores them to ledger_entries."""
+    __tablename__ = 'ledger_quarantine'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)  # original ledger id
+    kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    amount_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    job_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    attempt_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    note: Mapped[str | None] = mapped_column(String, nullable=True)
+    reservation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    reason: Mapped[str] = mapped_column(String, default='')
+    quarantined_at: Mapped[float] = mapped_column(Float, default=0.0)
 
 
 class BudgetConfig(Base):
