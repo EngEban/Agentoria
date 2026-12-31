@@ -9,7 +9,7 @@ def test_claim_lease_fencing_stale_rejected(tmp_path):
  st.register_result(jid,b[0],b[1],'done','artifact://new',now=1025)
 def test_crash_recovery_and_tool_persistence(tmp_path):
  url=f"sqlite:///{tmp_path}/db.sqlite";st=Store(url);jid=st.create_job();a=st.claim(jid,'w1',lease_s=5,now=1000)
- st.save_tool_result(jid,'tool-1','succeeded','output',request_hash='h1');st.save_tool_result(jid,'unknown-op','unknown','',request_hash='h2')
+ st.save_tool_result(jid,'tool-1','succeeded','output',request_hash='h1',aid=a[0],token=a[1],now=1001);st.save_tool_result(jid,'unknown-op','unknown','',request_hash='h2',aid=a[0],token=a[1],now=1001)
  # Simulate restart with a new Store over same DB; expired lease recovers, tool result not re-run.
  st2=Store(url);assert st2.recover_expired(now=1010)==[jid];assert st2.tool_result(jid,'tool-1')==('succeeded','output');assert st2.tool_result(jid,'unknown-op')[0]=='unknown'
  b=st2.claim(jid,'w2',now=1011);st2.register_result(jid,b[0],b[1],'recovered',now=1012)
@@ -55,13 +55,14 @@ def test_concurrent_budget_reservations(tmp_path):
 
 def test_tool_result_scoped_and_conflict(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite");j1=st.create_job();j2=st.create_job()
- st.save_tool_result(j1,'tool-1','succeeded','one',request_hash='h')
- st.save_tool_result(j2,'tool-1','succeeded','two',request_hash='h')  # same key, other job: independent
+ a1=st.claim(j1,'w1');a2=st.claim(j2,'w2')
+ st.save_tool_result(j1,'tool-1','succeeded','one',request_hash='h',aid=a1[0],token=a1[1])
+ st.save_tool_result(j2,'tool-1','succeeded','two',request_hash='h',aid=a2[0],token=a2[1])  # same key, other job: independent
  assert st.tool_result(j1,'tool-1')==('succeeded','one')
  assert st.tool_result(j2,'tool-1')==('succeeded','two')
- st.save_tool_result(j1,'tool-1','succeeded','one',request_hash='h')  # idempotent replay
+ st.save_tool_result(j1,'tool-1','succeeded','one',request_hash='h',aid=a1[0],token=a1[1])  # idempotent replay
  with pytest.raises(IdempotencyConflict):
-  st.save_tool_result(j1,'tool-1','failed','different',request_hash='h')
+  st.save_tool_result(j1,'tool-1','failed','different',request_hash='h',aid=a1[0],token=a1[1])
 
 # --- Batch 01R.1 recovery tests ---
 def test_reservation_lifecycle_and_idempotent_replay(tmp_path):
@@ -89,11 +90,12 @@ def test_settle_above_hold_respects_budget(tmp_path):
 def test_concurrent_tool_result_recording(tmp_path):
  import threading
  st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();out=[]
- def w():out.append(st.save_tool_result(jid,'t','succeeded','o',request_hash='r1'))
+ a=st.claim(jid,'w1')
+ def w():out.append(st.save_tool_result(jid,'t','succeeded','o',request_hash='r1',aid=a[0],token=a[1]))
  ts=[threading.Thread(target=w) for _ in range(8)];[t.start() for t in ts];[t.join() for t in ts]
  assert sorted(out)==['recorded']+['replayed']*7
  with pytest.raises(IdempotencyConflict):
-  st.save_tool_result(jid,'t','succeeded','o',request_hash='DIFFERENT-REQUEST')
+  st.save_tool_result(jid,'t','succeeded','o',request_hash='DIFFERENT-REQUEST',aid=a[0],token=a[1])
 def test_resource_lease_expiry_reclaim_and_ownership():
  rm=ResourceManager(max_concurrent=1,min_available_mb=1)
  tok=rm.acquire('w1',ttl_s=5,now=1000,available_mb=4096);assert tok
@@ -123,10 +125,11 @@ def test_ledger_adversarial_retries_and_types(tmp_path):
  with pytest.raises(LedgerError): st.refund_reservation(rid,1000,idempotency_key='ref-c')
 def test_tool_result_identity_no_cross_job_collision(tmp_path):
  st=Store(f"sqlite:///{tmp_path}/db.sqlite"); j1=st.create_job(); j2=st.create_job()
- assert st.save_tool_result(j1,'a:b','succeeded','one',request_hash='h1')=='recorded'
- assert st.save_tool_result(j2,'a','succeeded','two',request_hash='h2')=='recorded'
+ a1=st.claim(j1,'w1');a2=st.claim(j2,'w2')
+ assert st.save_tool_result(j1,'a:b','succeeded','one',request_hash='h1',aid=a1[0],token=a1[1])=='recorded'
+ assert st.save_tool_result(j2,'a','succeeded','two',request_hash='h2',aid=a2[0],token=a2[1])=='recorded'
  assert st.tool_result(j1,'a:b')==('succeeded','one'); assert st.tool_result(j2,'a')==('succeeded','two')
- with pytest.raises(LedgerError): st.save_tool_result('no-such-job','k','succeeded','x',request_hash='h')
+ with pytest.raises(LedgerError): st.save_tool_result('no-such-job','k','succeeded','x',request_hash='h',aid=a1[0],token=a1[1])
 def test_migration_populated_old_db(tmp_path):
  import sqlite3
  rel=os.path.dirname(__file__); db=tmp_path/'old.db'
@@ -206,3 +209,36 @@ def test_concurrent_overspend_against_persistent_budget(tmp_path):
  ts=[threading.Thread(target=w) for _ in range(10)]
  [t.start() for t in ts]; [t.join() for t in ts]
  assert results.count('ok')==3 and Store(url).committed_cents()==90
+
+# --- Batch 01R.3 CP3: atomic attempt fencing for tool results ---
+def test_tool_result_requires_attempt_identity(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job();a=st.claim(jid,'w1')
+ with pytest.raises(StaleWorker): st.save_tool_result(jid,'t','succeeded','o',request_hash='h')
+ with pytest.raises(StaleWorker): st.save_tool_result(jid,'t','succeeded','o',request_hash='h',aid=a[0])
+ with pytest.raises(StaleWorker): st.save_tool_result(jid,'t','succeeded','o',request_hash='h',aid=a[0],token=a[1]+99)
+ assert st.tool_result(jid,'t') is None
+def test_stale_worker_cannot_record_after_reclaim(tmp_path):
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
+ a=st.claim(jid,'w1',lease_s=5,now=1000)
+ b=st.claim(jid,'w2',lease_s=5,now=1010)  # reclaim after expiry
+ assert st.save_tool_result(jid,'t','succeeded','new',request_hash='h',aid=b[0],token=b[1],now=1011)=='recorded'
+ with pytest.raises(StaleWorker):
+  st.save_tool_result(jid,'t2','succeeded','stale',request_hash='h2',aid=a[0],token=a[1],now=1011)
+ with pytest.raises(StaleWorker):  # even identical replay by stale worker is refused
+  st.save_tool_result(jid,'t','succeeded','new',request_hash='h',aid=a[0],token=a[1],now=1011)
+ assert st.tool_result(jid,'t')==('succeeded','new'); assert st.tool_result(jid,'t2') is None
+def test_concurrent_reclaim_vs_delayed_stale_write(tmp_path):
+ import threading
+ st=Store(f"sqlite:///{tmp_path}/db.sqlite");jid=st.create_job()
+ a=st.claim(jid,'w1',lease_s=5,now=1000)
+ outcomes=[]
+ def stale():
+  try: outcomes.append(st.save_tool_result(jid,'t','succeeded','stale',request_hash='h',aid=a[0],token=a[1],now=2000))
+  except StaleWorker: outcomes.append('stale-rejected')
+ def reclaim():
+  b=st.claim(jid,'w2',lease_s=100,now=2000)
+  outcomes.append(('reclaimed',b is not None))
+ ts=[threading.Thread(target=stale),threading.Thread(target=reclaim)]
+ [t.start() for t in ts]; [t.join() for t in ts]
+ # Lease already expired at now=2000, so the stale write can never record.
+ assert 'stale-rejected' in outcomes and st.tool_result(jid,'t') is None

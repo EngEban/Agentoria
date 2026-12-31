@@ -135,14 +135,16 @@ class Store:
             s.commit()
 
     def save_tool_result(self, jid, tool_key, status, output='', request_hash='', aid=None, token=None, now=None):
-        """Atomically record a tool result per (job, key).
+        """Atomically record a tool result per (job, key) (Batch 01R.3 CP3).
 
-        Insert-first against the unique constraint (not check-then-insert),
-        so genuinely concurrent duplicates cannot both record: the loser
-        re-reads the winner and either replays (identical request+result)
-        or raises IdempotencyConflict. Guarantee: at-most-once *recording*;
-        external execution may still have happened more than once / be
-        unknown after a crash -- never exactly-once."""
+        Worker-originated writes REQUIRE a valid attempt identity and
+        fencing token. Fencing validation and insertion run in ONE
+        BEGIN IMMEDIATE transaction, so a lease expiry/reclaim cannot
+        interleave between check and insert: either this transaction
+        commits first (worker was still owner) or the reclaim committed
+        first and validation fails. Identical replay returns 'replayed';
+        different request/result conflicts. Guarantee: at-most-once
+        *recording*; external execution is never exactly-once."""
         if status not in ('succeeded','failed','unknown'):
             raise LedgerError('status must be succeeded|failed|unknown')
         if not request_hash:
@@ -151,29 +153,38 @@ class Store:
             raise LedgerError('tool result fields must be non-empty strings')
         if len(output) > 1_000_000 or len(tool_key) > 512:
             raise LedgerError('tool result exceeds size limit')
-        with self.S() as s:
-            if s.get(Job, jid) is None: raise LedgerError('unknown job')
-            if aid is not None:
-                self._check(s, jid, aid, token, time.time() if now is None else now)
-        # Length-delimited identity: 'a:b'+'c' must not collide with 'a'+'b:c'.
+        if not aid or not _is_int(token):
+            raise StaleWorker('attempt identity and fencing token are required')
+        now = time.time() if now is None else now
+        _valid_now(now)
         scoped_id = hashlib.sha256(json.dumps([jid,tool_key]).encode()).hexdigest()
         payload_hash = hashlib.sha256(json.dumps([request_hash,status,output]).encode()).hexdigest()
-        with self.S() as s:
-            s.add(ToolResult(id=scoped_id, job_id=jid, tool_key=tool_key,
-                             payload_hash=payload_hash, status=status, output=output))
-            try:
-                s.commit(); return 'recorded'
-            except IntegrityError:
-                s.rollback()
-        with self.S() as s:
-            existing = s.get(ToolResult, scoped_id) or s.scalar(select(ToolResult).where(
-                ToolResult.job_id==jid, ToolResult.tool_key==tool_key))
-            if existing is None:
-                raise IdempotencyConflict('concurrent record vanished; retry required')
-            if existing.payload_hash != payload_hash:
-                raise IdempotencyConflict(
-                    f'tool key {tool_key!r} for job {jid} reused with different request/result')
-            return 'replayed'
+        def fn(conn):
+            job = conn.execute(text(
+                'SELECT status, fencing_token, lease_owner, lease_expires FROM jobs WHERE id=:j'),
+                {'j':jid}).first()
+            if job is None: raise LedgerError('unknown job')
+            att = conn.execute(text(
+                'SELECT job_id, worker, fencing_token, status FROM attempts WHERE id=:a'),
+                {'a':aid}).first()
+            if (att is None or att[0] != jid or job[1] != token or att[2] != token
+                    or att[3] != 'running' or job[0] != 'running'
+                    or job[2] != att[1] or not job[3] or job[3] <= now):
+                raise StaleWorker('stale, expired, or non-owning worker')
+            existing = conn.execute(text(
+                'SELECT payload_hash FROM tool_results WHERE job_id=:j AND tool_key=:k'),
+                {'j':jid,'k':tool_key}).first()
+            if existing is not None:
+                if existing[0] != payload_hash:
+                    raise IdempotencyConflict(
+                        f'tool key {tool_key!r} for job {jid} reused with different request/result')
+                return 'replayed'
+            conn.execute(text(
+                'INSERT INTO tool_results (id, job_id, tool_key, payload_hash, status, output) '
+                'VALUES (:i,:j,:k,:p,:s,:o)'),
+                {'i':scoped_id,'j':jid,'k':tool_key,'p':payload_hash,'s':status,'o':output})
+            return 'recorded'
+        return self._ledger_txn(fn)
 
     def tool_result(self, jid, tool_key):
         with self.S() as s:
