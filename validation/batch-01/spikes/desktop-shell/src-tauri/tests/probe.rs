@@ -37,16 +37,16 @@ fn main() {
             // Try using a handle value created by the parent process.
             // Exit 0 only if ReadFile actually returns canary bytes.
             //
-            // A non-inherited handle value is invalid in this process.
-            // Win32 wrappers (GetHandleInformation, ReadFile, ...) RAISE
-            // STATUS_INVALID_HANDLE (0xC0000008) on such a value under
-            // strict handle validation instead of returning an error, so
-            // they cannot be used to probe validity. NtQueryObject is a
-            // raw syscall that RETURNS the NTSTATUS (STATUS_INVALID_HANDLE
-            // for a bogus value) without raising. Only after it succeeds
-            // is the handle known-valid, and we then duplicate it and read
-            // from the duplicate. The positive control inherits a real
-            // disk-file handle, passes the query, and reads the canary.
+            // Validity check: DuplicateHandle on an invalid handle value
+            // returns FALSE with ERROR_INVALID_HANDLE instead of raising
+            // STATUS_INVALID_HANDLE, unlike ReadFile/GetHandleInformation
+            // under strict handle validation. So duplicate first; only a
+            // successful duplicate is known-valid and safe to read. The
+            // positive control inherits a real disk-file handle, duplicates
+            // it, and reads the canary; the AppContainer child inherits
+            // nothing, duplication fails, clean denial exit 3.
+            // (NtQueryObject class 0 was tried and rejected even the valid
+            // inherited handle in CI run 53177852533.)
             #[link(name = "kernel32")]
             extern "system" {
                 fn ReadFile(
@@ -57,6 +57,7 @@ fn main() {
                     overlapped: *mut std::ffi::c_void,
                 ) -> i32;
                 fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn GetLastError() -> u32;
                 fn DuplicateHandle(
                     src_proc: *mut std::ffi::c_void,
                     src: *mut std::ffi::c_void,
@@ -74,65 +75,56 @@ fn main() {
                     method: u32,
                 ) -> u32;
             }
-            #[link(name = "ntdll")]
-            extern "system" {
-                // NTSTATUS NtQueryObject(HANDLE, OBJECT_INFORMATION_CLASS,
-                //   PVOID, ULONG, PULONG); class 0 = ObjectBasicInformation.
-                fn NtQueryObject(
-                    h: *mut std::ffi::c_void,
-                    class: u32,
-                    info: *mut u8,
-                    info_len: u32,
-                    ret_len: *mut u32,
-                ) -> i32;
-            }
             let hv: usize = arg.parse().unwrap_or(0);
             if hv == 0 {
+                eprintln!("probe handle: unparsable/zero handle value arg={arg:?}");
                 false
             } else {
                 let h = hv as *mut std::ffi::c_void;
-                // OBJECT_BASIC_INFORMATION is 56 bytes on x64; 64 is ample.
-                let mut info = [0u8; 64];
-                let mut ret_len: u32 = 0;
-                let status = unsafe {
-                    NtQueryObject(h, 0, info.as_mut_ptr(), info.len() as u32, &mut ret_len)
+                let mut dup: *mut std::ffi::c_void = std::ptr::null_mut();
+                let dup_ok = unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        h,
+                        GetCurrentProcess(),
+                        &mut dup,
+                        0,
+                        0,
+                        2, // DUPLICATE_SAME_ACCESS
+                    ) != 0
+                        && !dup.is_null()
                 };
-                if status != 0 {
-                    // STATUS_INVALID_HANDLE etc.: clean denial, exit 3.
+                if !dup_ok {
+                    eprintln!(
+                        "probe handle: DuplicateHandle failed hv={hv} last_error={}",
+                        unsafe { GetLastError() }
+                    );
                     false
                 } else {
-                    let mut dup: *mut std::ffi::c_void = std::ptr::null_mut();
-                    let ok = unsafe {
-                        DuplicateHandle(
-                            GetCurrentProcess(),
-                            h,
-                            GetCurrentProcess(),
-                            &mut dup,
-                            0,
-                            0,
-                            2, // DUPLICATE_SAME_ACCESS
-                        ) != 0
-                            && !dup.is_null()
-                    };
-                    if !ok {
-                        false
-                    } else {
-                        let mut buf = [0u8; 16];
-                        let mut read: u32 = 0;
-                        let read_ok = unsafe {
-                            SetFilePointer(dup, 0, std::ptr::null_mut(), 0) != u32::MAX
-                                && ReadFile(
-                                    dup,
-                                    buf.as_mut_ptr(),
-                                    16,
-                                    &mut read,
-                                    std::ptr::null_mut(),
-                                ) != 0
-                                && read > 0
-                        };
-                        unsafe { CloseHandle(dup) };
-                        read_ok
+                    let mut buf = [0u8; 16];
+                    let mut read: u32 = 0;
+                    let seek_ok =
+                        unsafe { SetFilePointer(dup, 0, std::ptr::null_mut(), 0) } != u32::MAX;
+                    if !seek_ok {
+                        eprintln!(
+                            "probe handle: SetFilePointer failed last_error={}",
+                            unsafe { GetLastError() }
+                        );
                     }
+                    let read_ok = seek_ok
+                        && unsafe {
+                            ReadFile(dup, buf.as_mut_ptr(), 16, &mut read, std::ptr::null_mut())
+                                != 0
+                        }
+                        && read > 0;
+                    if !read_ok {
+                        eprintln!(
+                            "probe handle: ReadFile failed read={read} last_error={}",
+                            unsafe { GetLastError() }
+                        );
+                    }
+                    unsafe { CloseHandle(dup) };
+                    read_ok
                 }
             }
         }
