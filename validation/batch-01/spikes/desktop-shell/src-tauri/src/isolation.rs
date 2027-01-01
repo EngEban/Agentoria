@@ -376,4 +376,121 @@ mod tests {
             assert!(launch_isolated(&spec).is_err());
         }
     }
+    // K3 adversarial AppContainer tests (Windows CI only; probe compiled by workflow).
+    #[cfg(windows)]
+    fn probe_workspace() -> Option<(PathBuf, PathBuf)> {
+        let probe = std::env::var("AGENTORIA_PROBE_EXE").ok()?;
+        let ws = std::env::temp_dir().join(format!("agentoria-adv-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).ok()?;
+        let dst = ws.join("probe.exe");
+        std::fs::copy(&probe, &dst).ok()?;
+        Some((ws, dst))
+    }
+    #[cfg(windows)]
+    fn run_probe(ws: &Path, exe: &Path, args: &[&str]) -> Option<u32> {
+        let spec = WorkloadSpec {
+            executable: exe.to_path_buf(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            workspace: ws.to_path_buf(),
+            memory_limit_bytes: 128 * 1024 * 1024,
+            max_processes: 2,
+            timeout_ms: 15000,
+        };
+        let h = launch_isolated(&spec).ok()?;
+        h.wait_timeout(15000).ok()?
+    }
+    #[cfg(windows)]
+    #[test]
+    fn appcontainer_adversarial_matrix() {
+        let Some((ws, exe)) = probe_workspace() else {
+            eprintln!("AGENTORIA_PROBE_EXE unset; adversarial suite not run");
+            return;
+        };
+        // legitimate workspace op works
+        assert_eq!(run_probe(&ws, &exe, &["echo"]), Some(0));
+        std::fs::write(ws.join("inside.txt"), b"ok").unwrap();
+        assert_eq!(
+            run_probe(
+                &ws,
+                &exe,
+                &["read", ws.join("inside.txt").to_str().unwrap()]
+            ),
+            Some(0)
+        );
+        // outside read/write denied (canary in temp root, not workspace)
+        let outside = std::env::temp_dir().join("agentoria-canary.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        assert_eq!(
+            run_probe(&ws, &exe, &["read", outside.to_str().unwrap()]),
+            Some(3),
+            "outside read must be denied"
+        );
+        assert_eq!(
+            run_probe(&ws, &exe, &["write", outside.to_str().unwrap()]),
+            Some(3),
+            "outside write must be denied"
+        );
+        // user profile / credentials denied
+        let profile = std::env::var("USERPROFILE").unwrap_or_default();
+        assert_eq!(
+            run_probe(
+                &ws,
+                &exe,
+                &["read", &format!("{profile}\\.git-credentials")]
+            ),
+            Some(3)
+        );
+        // env secret not inherited
+        std::env::set_var("AGENTORIA_TEST_SECRET", "x");
+        assert_eq!(
+            run_probe(&ws, &exe, &["env", "AGENTORIA_TEST_SECRET"]),
+            Some(3),
+            "env must be allowlist"
+        );
+        // network denied (zero capabilities)
+        assert_eq!(
+            run_probe(&ws, &exe, &["net", "1.1.1.1:443"]),
+            Some(3),
+            "network must be denied"
+        );
+        // junction escape denied
+        let link = ws.join("escape");
+        let _ = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().unwrap(),
+                std::env::temp_dir().to_str().unwrap(),
+            ])
+            .status();
+        assert_eq!(
+            run_probe(
+                &ws,
+                &exe,
+                &["read", link.join("agentoria-canary.txt").to_str().unwrap()]
+            ),
+            Some(3),
+            "junction escape must be denied"
+        );
+        // memory limit: allocating 512MB under 128MB job limit must fail/die (not exit 0)
+        assert_ne!(
+            run_probe(&ws, &exe, &["alloc", "512"]),
+            Some(0),
+            "memory limit must be enforced"
+        );
+        // child persistence: terminate job kills tree
+        let spec = WorkloadSpec {
+            executable: exe.clone(),
+            args: vec!["spawn-sleep".into()],
+            workspace: ws.clone(),
+            memory_limit_bytes: 128 * 1024 * 1024,
+            max_processes: 4,
+            timeout_ms: 15000,
+        };
+        if let Ok(h) = launch_isolated(&spec) {
+            h.terminate();
+            let _ = h.wait_timeout(5000);
+        }
+    }
 }

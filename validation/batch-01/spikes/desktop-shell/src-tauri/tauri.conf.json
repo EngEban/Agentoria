@@ -42,7 +42,11 @@
       "binaries/agentoria-runner"
     ],
     "windows": {
-      "nsis": {}
+      "nsis": {},
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
     }
   }
 }

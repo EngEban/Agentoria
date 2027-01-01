@@ -41,7 +41,11 @@ clock; a process whose lease expires mid-operation is fenced at its
 next validation/publication transaction, which is why promotion
 re-checks ownership inside the pointer transaction itself.
 """
-import math, os, pathlib, sqlite3, time
+
+import math
+import pathlib
+import sqlite3
+import time
 
 MAX_LEASE_S = 3600.0
 
@@ -59,43 +63,71 @@ def _set_wal(conn, attempts=50):
     a bounded retry converges; anything else re-raises."""
     for i in range(attempts):
         try:
-            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute("PRAGMA journal_mode=WAL")
             return
         except sqlite3.OperationalError as e:
-            if 'locked' not in str(e).lower() or i == attempts - 1:
+            if "locked" not in str(e).lower() or i == attempts - 1:
                 raise
             time.sleep(0.02 * (i + 1))
 
 
 def _valid_lease(lease_s):
-    if (isinstance(lease_s, bool) or not isinstance(lease_s, (int, float))
-            or not math.isfinite(lease_s) or lease_s <= 0
-            or lease_s > MAX_LEASE_S):
-        raise FencingError(
-            f'lease_s must be positive, finite, and <= {MAX_LEASE_S:g} seconds')
+    if (
+        isinstance(lease_s, bool)
+        or not isinstance(lease_s, (int, float))
+        or not math.isfinite(lease_s)
+        or lease_s <= 0
+        or lease_s > MAX_LEASE_S
+    ):
+        raise FencingError(f"lease_s must be positive, finite, and <= {MAX_LEASE_S:g} seconds")
 
 
 def _valid_now(now):
-    if (isinstance(now, bool) or not isinstance(now, (int, float))
-            or not math.isfinite(now)):
-        raise FencingError('now must be a finite number')
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        raise FencingError("now must be a finite number")
 
 
 def _valid_name(value, what):
-    if (not isinstance(value, str) or not value.strip()
-            or len(value) > 256 or any(ord(c) < 32 for c in value)):
-        raise FencingError(f'{what} must be a bounded non-empty string')
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 256
+        or any(ord(c) < 32 for c in value)
+    ):
+        raise FencingError(f"{what} must be a bounded non-empty string")
 
 
 _SCHEMA = {
-    'runner_ownership': {'run_id', 'generation', 'owner', 'attempt_id',
-                         'lease_expires', 'status', 'updated_at'},
-    'runner_publications': {'name', 'run_id', 'generation', 'owner',
-                            'attempt_id', 'staging', 'manifest_sha256',
-                            'published_at'},
-    'runner_publication_history': {'id', 'name', 'run_id', 'generation',
-                                   'owner', 'attempt_id', 'staging',
-                                   'manifest_sha256', 'published_at'},
+    "runner_ownership": {
+        "run_id",
+        "generation",
+        "owner",
+        "attempt_id",
+        "lease_expires",
+        "status",
+        "updated_at",
+    },
+    "runner_publications": {
+        "name",
+        "run_id",
+        "generation",
+        "owner",
+        "attempt_id",
+        "staging",
+        "manifest_sha256",
+        "published_at",
+    },
+    "runner_publication_history": {
+        "id",
+        "name",
+        "run_id",
+        "generation",
+        "owner",
+        "attempt_id",
+        "staging",
+        "manifest_sha256",
+        "published_at",
+    },
 }
 
 _DDL = (
@@ -142,53 +174,59 @@ class OwnershipStore:
             # Fail closed on a pre-existing database whose shape is not
             # exactly this schema: CREATE IF NOT EXISTS must not mask a
             # foreign/partial database that happens to share table names.
-            existing = {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%'")}
+            existing = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                )
+            }
             foreign = existing - set(_SCHEMA)
             if foreign:
                 raise FencingError(
-                    f'ownership database contains foreign tables {sorted(foreign)}; '
-                    'refusing to share it')
+                    f"ownership database contains foreign tables {sorted(foreign)}; "
+                    "refusing to share it"
+                )
             for table in existing:
-                cols = {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}
+                cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
                 if cols != _SCHEMA[table]:
                     raise FencingError(
-                        f'ownership table {table} has unexpected columns '
-                        f'{sorted(cols)}; refusing to use it')
-            conn.execute('BEGIN IMMEDIATE')
+                        f"ownership table {table} has unexpected columns "
+                        f"{sorted(cols)}; refusing to use it"
+                    )
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 for ddl in _DDL:
                     conn.execute(ddl)
                 conn.commit()
             except BaseException:
-                conn.rollback(); raise
+                conn.rollback()
+                raise
         finally:
             conn.close()
 
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=30,
-                               isolation_level=None)
+        conn = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
         # busy_timeout MUST precede journal_mode: switching to (or
         # confirming) WAL needs a brief exclusive lock, and with the
         # default timeout of 0 concurrent spawn processes opening the
         # same database raced into 'database is locked' here.
-        conn.execute('PRAGMA busy_timeout=30000')
+        conn.execute("PRAGMA busy_timeout=30000")
         _set_wal(conn)
-        conn.execute('PRAGMA synchronous=FULL')
-        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _txn(self, fn):
         conn = self._connect()
         try:
-            conn.execute('BEGIN IMMEDIATE')
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 out = fn(conn)
                 conn.commit()
                 return out
             except BaseException:
-                conn.rollback(); raise
+                conn.rollback()
+                raise
         finally:
             conn.close()
 
@@ -202,93 +240,104 @@ class OwnershipStore:
         itself, never by timing luck. The conditional UPDATE re-checks
         the observed generation inside the write transaction (CAS), so
         two racing claims cannot both land on the same generation."""
-        _valid_name(run_id, 'run_id'); _valid_name(owner, 'owner')
-        _valid_name(attempt_id, 'attempt_id'); _valid_lease(lease_s)
+        _valid_name(run_id, "run_id")
+        _valid_name(owner, "owner")
+        _valid_name(attempt_id, "attempt_id")
+        _valid_lease(lease_s)
         now = time.time() if now is None else now
         _valid_now(now)
 
         def fn(conn):
             row = conn.execute(
-                'SELECT generation FROM runner_ownership WHERE run_id=?',
-                (run_id,)).fetchone()
+                "SELECT generation FROM runner_ownership WHERE run_id=?", (run_id,)
+            ).fetchone()
             if row is None:
                 conn.execute(
-                    'INSERT INTO runner_ownership VALUES (?,?,?,?,?,?,?)',
-                    (run_id, 1, owner, attempt_id, now + lease_s,
-                     'active', now))
+                    "INSERT INTO runner_ownership VALUES (?,?,?,?,?,?,?)",
+                    (run_id, 1, owner, attempt_id, now + lease_s, "active", now),
+                )
                 return 1
             generation = int(row[0]) + 1
             cur = conn.execute(
-                'UPDATE runner_ownership SET generation=?, owner=?, '
-                'attempt_id=?, lease_expires=?, status=?, updated_at=? '
-                'WHERE run_id=? AND generation=?',
-                (generation, owner, attempt_id, now + lease_s, 'active',
-                 now, run_id, int(row[0])))
+                "UPDATE runner_ownership SET generation=?, owner=?, "
+                "attempt_id=?, lease_expires=?, status=?, updated_at=? "
+                "WHERE run_id=? AND generation=?",
+                (generation, owner, attempt_id, now + lease_s, "active", now, run_id, int(row[0])),
+            )
             if cur.rowcount != 1:
-                raise FencingError('ownership claim raced; retry')
+                raise FencingError("ownership claim raced; retry")
             return generation
+
         return self._txn(fn)
 
-    def renew(self, run_id, generation, owner, attempt_id,
-              lease_s=300, now=None):
+    def renew(self, run_id, generation, owner, attempt_id, lease_s=300, now=None):
         """Extend the lease iff this exact generation is still current
         and unexpired. An expired lease cannot be renewed back to life:
         the owner must claim a new generation (fencing everyone who
         observed the expiry). Returns the new expiry."""
-        _valid_name(run_id, 'run_id'); _valid_name(owner, 'owner')
-        _valid_name(attempt_id, 'attempt_id'); _valid_lease(lease_s)
+        _valid_name(run_id, "run_id")
+        _valid_name(owner, "owner")
+        _valid_name(attempt_id, "attempt_id")
+        _valid_lease(lease_s)
         if isinstance(generation, bool) or not isinstance(generation, int):
-            raise FencingError('generation must be an integer')
+            raise FencingError("generation must be an integer")
         now = time.time() if now is None else now
         _valid_now(now)
 
         def fn(conn):
             cur = conn.execute(
-                'UPDATE runner_ownership SET lease_expires=?, updated_at=? '
-                'WHERE run_id=? AND generation=? AND owner=? AND attempt_id=? '
+                "UPDATE runner_ownership SET lease_expires=?, updated_at=? "
+                "WHERE run_id=? AND generation=? AND owner=? AND attempt_id=? "
                 "AND status='active' AND lease_expires > ?",
-                (now + lease_s, now, run_id, generation, owner,
-                 attempt_id, now))
+                (now + lease_s, now, run_id, generation, owner, attempt_id, now),
+            )
             if cur.rowcount != 1:
-                raise FencingError(
-                    'cannot renew: generation is stale, expired, or not owned')
+                raise FencingError("cannot renew: generation is stale, expired, or not owned")
             return now + lease_s
+
         return self._txn(fn)
 
-    def expire(self, run_id, generation, owner, attempt_id, now=None,
-               status='expired'):
+    def expire(self, run_id, generation, owner, attempt_id, now=None, status="expired"):
         """CAS-transition the exact current generation to expired/closed.
         A stale owner expiring 'its' run cannot expire the successor:
         the generation/owner/attempt must still match. Returns True iff
         this call performed the transition."""
-        if status not in ('expired', 'closed'):
-            raise FencingError('status must be expired|closed')
+        if status not in ("expired", "closed"):
+            raise FencingError("status must be expired|closed")
         now = time.time() if now is None else now
         _valid_now(now)
 
         def fn(conn):
             cur = conn.execute(
-                'UPDATE runner_ownership SET status=?, lease_expires=?, '
-                'updated_at=? WHERE run_id=? AND generation=? AND owner=? '
+                "UPDATE runner_ownership SET status=?, lease_expires=?, "
+                "updated_at=? WHERE run_id=? AND generation=? AND owner=? "
                 "AND attempt_id=? AND status='active'",
-                (status, now, now, run_id, generation, owner, attempt_id))
+                (status, now, now, run_id, generation, owner, attempt_id),
+            )
             return cur.rowcount == 1
+
         return self._txn(fn)
 
     def current(self, run_id):
         conn = self._connect()
         try:
             row = conn.execute(
-                'SELECT run_id, generation, owner, attempt_id, '
-                'lease_expires, status FROM runner_ownership WHERE run_id=?',
-                (run_id,)).fetchone()
+                "SELECT run_id, generation, owner, attempt_id, "
+                "lease_expires, status FROM runner_ownership WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
         finally:
             conn.close()
         if row is None:
             return None
-        return {'run_id': row[0], 'generation': row[1], 'owner': row[2],
-                'attempt_id': row[3], 'lease_expires': row[4],
-                'status': row[5]}
+        return {
+            "run_id": row[0],
+            "generation": row[1],
+            "owner": row[2],
+            "attempt_id": row[3],
+            "lease_expires": row[4],
+            "status": row[5],
+        }
 
     def validate(self, run_id, generation, owner, attempt_id, now=None):
         """True iff (generation, owner, attempt) is the current, active,
@@ -297,15 +346,28 @@ class OwnershipStore:
         now = time.time() if now is None else now
         _valid_now(now)
         row = self.current(run_id)
-        return bool(row and row['generation'] == generation
-                    and row['owner'] == owner
-                    and row['attempt_id'] == attempt_id
-                    and row['status'] == 'active'
-                    and row['lease_expires'] > now)
+        return bool(
+            row
+            and row["generation"] == generation
+            and row["owner"] == owner
+            and row["attempt_id"] == attempt_id
+            and row["status"] == "active"
+            and row["lease_expires"] > now
+        )
 
     # -- transactional publication pointer -----------------------------------
-    def publish(self, name, run_id, generation, owner, attempt_id,
-                staging, manifest_sha256, allow_reuse=False, now=None):
+    def publish(
+        self,
+        name,
+        run_id,
+        generation,
+        owner,
+        attempt_id,
+        staging,
+        manifest_sha256,
+        allow_reuse=False,
+        now=None,
+    ):
         """Swap the publication pointer for `name` to `staging`, iff the
         publisher is still the current owner at transaction time.
 
@@ -316,83 +378,118 @@ class OwnershipStore:
         A publication name belongs to the run that first published it;
         a different run may only take it over with allow_reuse=True,
         and even then only while it is the current owner of its run."""
-        _valid_name(name, 'publication name'); _valid_name(run_id, 'run_id')
-        _valid_name(owner, 'owner'); _valid_name(attempt_id, 'attempt_id')
-        _valid_name(staging, 'staging')
-        if (not isinstance(manifest_sha256, str)
-                or len(manifest_sha256) != 64):
-            raise FencingError('manifest_sha256 must be a sha256 hex digest')
+        _valid_name(name, "publication name")
+        _valid_name(run_id, "run_id")
+        _valid_name(owner, "owner")
+        _valid_name(attempt_id, "attempt_id")
+        _valid_name(staging, "staging")
+        if not isinstance(manifest_sha256, str) or len(manifest_sha256) != 64:
+            raise FencingError("manifest_sha256 must be a sha256 hex digest")
         now = time.time() if now is None else now
         _valid_now(now)
 
         def fn(conn):
             row = conn.execute(
-                'SELECT generation, owner, attempt_id, lease_expires, status '
-                'FROM runner_ownership WHERE run_id=?', (run_id,)).fetchone()
-            if (row is None or row[0] != generation or row[1] != owner
-                    or row[2] != attempt_id or row[3] <= now
-                    or row[4] != 'active'):
-                raise FencingError(
-                    'stale attempt: publication refused, pointer unchanged')
+                "SELECT generation, owner, attempt_id, lease_expires, status "
+                "FROM runner_ownership WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row[0] != generation
+                or row[1] != owner
+                or row[2] != attempt_id
+                or row[3] <= now
+                or row[4] != "active"
+            ):
+                raise FencingError("stale attempt: publication refused, pointer unchanged")
             existing = conn.execute(
-                'SELECT run_id FROM runner_publications WHERE name=?',
-                (name,)).fetchone()
+                "SELECT run_id FROM runner_publications WHERE name=?", (name,)
+            ).fetchone()
             if existing is not None and existing[0] != run_id and not allow_reuse:
                 raise FencingError(
-                    'publication name belongs to another run; '
-                    'choose a fresh name or pass allow_reuse=True')
+                    "publication name belongs to another run; "
+                    "choose a fresh name or pass allow_reuse=True"
+                )
             conn.execute(
-                'INSERT INTO runner_publications VALUES (?,?,?,?,?,?,?,?) '
-                'ON CONFLICT(name) DO UPDATE SET run_id=excluded.run_id, '
-                'generation=excluded.generation, owner=excluded.owner, '
-                'attempt_id=excluded.attempt_id, staging=excluded.staging, '
-                'manifest_sha256=excluded.manifest_sha256, '
-                'published_at=excluded.published_at',
-                (name, run_id, generation, owner, attempt_id, staging,
-                 manifest_sha256, now))
+                "INSERT INTO runner_publications VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET run_id=excluded.run_id, "
+                "generation=excluded.generation, owner=excluded.owner, "
+                "attempt_id=excluded.attempt_id, staging=excluded.staging, "
+                "manifest_sha256=excluded.manifest_sha256, "
+                "published_at=excluded.published_at",
+                (name, run_id, generation, owner, attempt_id, staging, manifest_sha256, now),
+            )
             conn.execute(
-                'INSERT INTO runner_publication_history '
-                '(name, run_id, generation, owner, attempt_id, staging, '
-                'manifest_sha256, published_at) VALUES (?,?,?,?,?,?,?,?)',
-                (name, run_id, generation, owner, attempt_id, staging,
-                 manifest_sha256, now))
-            return {'name': name, 'run_id': run_id,
-                    'generation': generation, 'owner': owner,
-                    'attempt_id': attempt_id, 'staging': staging,
-                    'manifest_sha256': manifest_sha256, 'published_at': now}
+                "INSERT INTO runner_publication_history "
+                "(name, run_id, generation, owner, attempt_id, staging, "
+                "manifest_sha256, published_at) VALUES (?,?,?,?,?,?,?,?)",
+                (name, run_id, generation, owner, attempt_id, staging, manifest_sha256, now),
+            )
+            return {
+                "name": name,
+                "run_id": run_id,
+                "generation": generation,
+                "owner": owner,
+                "attempt_id": attempt_id,
+                "staging": staging,
+                "manifest_sha256": manifest_sha256,
+                "published_at": now,
+            }
+
         return self._txn(fn)
 
     def publication(self, name):
         conn = self._connect()
         try:
             row = conn.execute(
-                'SELECT name, run_id, generation, owner, attempt_id, '
-                'staging, manifest_sha256, published_at '
-                'FROM runner_publications WHERE name=?', (name,)).fetchone()
+                "SELECT name, run_id, generation, owner, attempt_id, "
+                "staging, manifest_sha256, published_at "
+                "FROM runner_publications WHERE name=?",
+                (name,),
+            ).fetchone()
         finally:
             conn.close()
         if row is None:
             return None
-        keys = ('name', 'run_id', 'generation', 'owner', 'attempt_id',
-                'staging', 'manifest_sha256', 'published_at')
-        return dict(zip(keys, row))
+        keys = (
+            "name",
+            "run_id",
+            "generation",
+            "owner",
+            "attempt_id",
+            "staging",
+            "manifest_sha256",
+            "published_at",
+        )
+        return dict(zip(keys, row, strict=False))
 
     def publication_history(self, name=None):
         conn = self._connect()
         try:
             if name is None:
                 rows = conn.execute(
-                    'SELECT name, run_id, generation, owner, attempt_id, '
-                    'staging, manifest_sha256, published_at '
-                    'FROM runner_publication_history ORDER BY id').fetchall()
+                    "SELECT name, run_id, generation, owner, attempt_id, "
+                    "staging, manifest_sha256, published_at "
+                    "FROM runner_publication_history ORDER BY id"
+                ).fetchall()
             else:
                 rows = conn.execute(
-                    'SELECT name, run_id, generation, owner, attempt_id, '
-                    'staging, manifest_sha256, published_at '
-                    'FROM runner_publication_history WHERE name=? ORDER BY id',
-                    (name,)).fetchall()
+                    "SELECT name, run_id, generation, owner, attempt_id, "
+                    "staging, manifest_sha256, published_at "
+                    "FROM runner_publication_history WHERE name=? ORDER BY id",
+                    (name,),
+                ).fetchall()
         finally:
             conn.close()
-        keys = ('name', 'run_id', 'generation', 'owner', 'attempt_id',
-                'staging', 'manifest_sha256', 'published_at')
-        return [dict(zip(keys, r)) for r in rows]
+        keys = (
+            "name",
+            "run_id",
+            "generation",
+            "owner",
+            "attempt_id",
+            "staging",
+            "manifest_sha256",
+            "published_at",
+        )
+        return [dict(zip(keys, r, strict=False)) for r in rows]

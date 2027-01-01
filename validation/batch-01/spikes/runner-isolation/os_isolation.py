@@ -16,7 +16,9 @@ Required platform designs before such a claim may be made:
   workspace only, escape tests (symlink, /proc, fd inheritance).
 Each requires platform integration tests; documentation alone proves nothing.
 """
+
 import platform
+
 
 def capability_report():
     return {
@@ -25,6 +27,9 @@ def capability_report():
         "safe_untrusted_code_execution": "BLOCKED",
         "filesystem_checks": "application-level only (POSIX dir_fd/O_NOFOLLOW); not a sandbox",
         "git_worktree_is_sandbox": False,
-        "required": ["OS isolation boundary per platform design in module docstring",
-                     "platform integration/escape tests", "resource-exhaustion limits"],
+        "required": [
+            "OS isolation boundary per platform design in module docstring",
+            "platform integration/escape tests",
+            "resource-exhaustion limits",
+        ],
     }

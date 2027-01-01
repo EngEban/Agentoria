@@ -1,0 +1,21 @@
+# K4: Ruff static quality tooling for validation spikes.
+# Minimal explicit rule set; no mass rewrites. E501 excluded: spike/test
+# code contains long literal fixtures; line length is not a correctness gate.
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [".venv-01r5", "spikes/desktop-shell"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.ruff.lint.per-file-ignores]
+# Spike modules insert sibling dirs into sys.path before imports (E402) and
+# tests define closures executed within the same loop iteration (B023).
+"spikes/**" = ["E402"]
+"scripts/**" = ["E402"]
+"**/test_*.py" = ["B023"]

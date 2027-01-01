@@ -51,8 +51,10 @@ reservation_id=NULL, i.e. ungrouped, rather than regaining their
 old-form 'legacy:<id>' value). Re-upgrade re-derives marks/identities
 deterministically; acknowledgement must be redone.
 """
-from alembic import op
+
 import sqlalchemy as sa
+from alembic import op
+
 revision = "0005_legacy_recon"
 down_revision = "0004_persistent_budget"
 branch_labels = None
@@ -60,17 +62,22 @@ depends_on = None
 
 FINANCIAL = "('reserved','released_reservation','actual','refunded','adjustment')"
 
+
 def upgrade():
     bind = op.get_bind()
     cols = {c["name"] for c in sa.inspect(bind).get_columns("ledger_entries")}
     uniques = {c["name"] for c in sa.inspect(bind).get_unique_constraints("ledger_entries")}
     with op.batch_alter_table("ledger_entries") as b:
         if "reconciliation_required" not in cols:
-            b.add_column(sa.Column("reconciliation_required", sa.Integer(),
-                                   nullable=False, server_default="0"))
+            b.add_column(
+                sa.Column(
+                    "reconciliation_required", sa.Integer(), nullable=False, server_default="0"
+                )
+            )
         if "legacy_ungrouped" not in cols:
-            b.add_column(sa.Column("legacy_ungrouped", sa.Integer(),
-                                   nullable=False, server_default="0"))
+            b.add_column(
+                sa.Column("legacy_ungrouped", sa.Integer(), nullable=False, server_default="0")
+            )
         if "legacy_entry_id" not in cols:
             b.add_column(sa.Column("legacy_entry_id", sa.String(), nullable=True))
         if "uq_ledger_legacy_entry_id" not in uniques:
@@ -84,11 +91,14 @@ def upgrade():
         f"WHERE reservation_id = 'legacy:' || id AND kind IN {FINANCIAL} "
         f"AND NOT EXISTS (SELECT 1 FROM ledger_entries x "
         f"WHERE x.reservation_id = ledger_entries.reservation_id "
-        f"AND x.id <> ledger_entries.id)")
+        f"AND x.id <> ledger_entries.id)"
+    )
     op.execute(
         f"UPDATE ledger_entries SET legacy_entry_id = 'legacy-entry:' || id, "
         f"reconciliation_required = 1, legacy_ungrouped = 1 "
-        f"WHERE reservation_id IS NULL AND kind IN {FINANCIAL}")
+        f"WHERE reservation_id IS NULL AND kind IN {FINANCIAL}"
+    )
+
 
 def downgrade():
     with op.batch_alter_table("ledger_entries") as b:
