@@ -2,9 +2,37 @@
 name = "agentoria-validation"
 version = "0.1.0"
 edition = "2021"
+# Matches the pinned toolchain in /rust-toolchain.toml (repo root).
+rust-version = "1.101"
+
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Process-group signalling for sidecar tree cleanup on Unix.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Job Object containment, suspended spawn/resume, and BCryptGenRandom
+# for the session secret on Windows. No shell plugin: sidecars are
+# launched with std::process from the host only.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    # CoTaskMemFree (combase) for GetAppContainerFolderPath allocation;
+    # without this feature windows-sys generates no combase import lib
+    # and MSVC linking fails with LNK1181.
+    "Win32_System_Com",
+] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -1,0 +1,10 @@
+date: 2026-12-31T15:24:18+00:00
+git HEAD: cb5cfd850409674c747620a374ca08ad178ae782
+python: Python 3.12.3
+node: v24.22.1 npm: 10.9.4
+command: .venv-fresh/bin/python scripts/run_all.py unit
+=== unit ===
+........................................................................ [ 93%]
+.....                                                                    [100%]
+77 passed in 10.35s
+exit: 0

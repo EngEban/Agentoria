@@ -25,6 +25,12 @@
   },
   "bundle": {
     "active": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
     "targets": [
       "nsis",
       "appimage",
@@ -36,7 +42,11 @@
       "binaries/agentoria-runner"
     ],
     "windows": {
-      "nsis": {}
+      "nsis": {},
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
     }
   }
 }

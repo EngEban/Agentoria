@@ -1,0 +1,13 @@
+=== unit ===
+................................................                         [100%]
+48 passed in 4.68s
+=== integration ===
+....                                                                     [100%]
+4 passed in 3.47s
+=== packaging ===
+.                                                                        [100%]
+1 passed in 2.99s
+run_all exit=0
+
+=== frontend ===
+npm run build -> passed, JS 224.82 kB / gzip 69.94 kB, exit 0

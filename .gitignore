@@ -1,0 +1,42 @@
+.venv/
+node_modules/
+__pycache__/
+.pytest_cache/
+dist/
+build/
+*.tar.gz
+*.zip
+.env
+*.pem
+*.key
+bundle-stage/
+*.tsbuildinfo
+.env.*
+!.env.example
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+credentials*.json
+*.db
+*.sqlite*
+
+# Tauri/Rust build outputs and generated sidecar/icon artifacts.
+# Icons are generated deterministically by src-tauri/build.rs if missing;
+# sidecar binaries are built by CI (PyInstaller) into src-tauri/binaries.
+validation/batch-01/spikes/desktop-shell/src-tauri/target/
+validation/batch-01/spikes/desktop-shell/src-tauri/binaries/
+validation/batch-01/spikes/desktop-shell/src-tauri/icons/
+validation/batch-01/spikes/desktop-shell/src-tauri/gen/
+validation/batch-01/spikes/desktop-shell/src-tauri/permissions/
+
+.venv-*/
+*.db-wal
+*.db-journal
+.coverage
+.mypy_cache/
+*.keystore
+*.jks
+*.p8
+id_ecdsa*
+service-account*.json
