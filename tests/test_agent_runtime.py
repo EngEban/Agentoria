@@ -736,6 +736,7 @@ def test_approval_rejection_and_tampered_binding(client):
         json={"approval_id": rejected_id},
         headers=H,
     )
+    assert resumed.status_code == 200, resumed.text
     assert resumed.json()["status"] == "failed"
     assert resumed.json()["error_class"] == "approval_rejected"
 
@@ -1729,22 +1730,42 @@ def _awaiting_run_with_unknown_cost(client):
     return run
 
 
+def _set_approval_expiry(client, approval_id, expires_at):
+    """Set expiry via a Core UPDATE and verify the committed value.
+
+    ORM JSON change-tracking on a reassigned dict is the flaky seam:
+    under CI timing the resume request could still observe the old
+    72h expiry, see an approved (not expired) approval, and 409 on
+    unknown cost instead of terminating. A Core update + readback
+    makes the state the next request observes deterministic.
+    """
+    with db_session(client) as db:
+        step = db.get(ar.AgentStep, approval_id)
+        detail = {**step.detail, "expires_at": expires_at}
+        db.execute(
+            update(ar.AgentStep).where(ar.AgentStep.id == approval_id).values(detail=detail)
+        )
+        db.commit()
+    with db_session(client) as db:
+        assert db.get(ar.AgentStep, approval_id).detail["expires_at"] == expires_at
+
+
 def test_rejected_and_approved_expired_with_unknown_cost_terminate(client):
     rejected_run = _awaiting_run_with_unknown_cost(client)
     rejected_id = rejected_run["pending_approval_id"]
-    assert (
-        client.post(
-            f"/api/v1/agent-runs/{rejected_run['id']}/approvals/{rejected_id}/reject",
-            json={},
-            headers=HO,
-        ).status_code
-        == 200
+    _set_approval_expiry(client, rejected_id, "2999-01-01T00:00:00+00:00")
+    rejected = client.post(
+        f"/api/v1/agent-runs/{rejected_run['id']}/approvals/{rejected_id}/reject",
+        json={},
+        headers=HO,
     )
+    assert rejected.status_code == 200, rejected.text
     resumed = client.post(
         f"/api/v1/agent-runs/{rejected_run['id']}/resume",
         json={"approval_id": rejected_id},
         headers=H,
     )
+    assert resumed.status_code == 200, resumed.text
     assert resumed.json()["status"] == "failed"
     assert resumed.json()["error_class"] == "approval_rejected"
     assert resumed.json()["cost_actual"] is None  # unknown stays unknown
@@ -1752,23 +1773,20 @@ def test_rejected_and_approved_expired_with_unknown_cost_terminate(client):
 
     expired_run = _awaiting_run_with_unknown_cost(client)
     expired_id = expired_run["pending_approval_id"]
-    assert (
-        client.post(
-            f"/api/v1/agent-runs/{expired_run['id']}/approvals/{expired_id}/approve",
-            json={},
-            headers=HO,
-        ).status_code
-        == 200
+    _set_approval_expiry(client, expired_id, "2999-01-01T00:00:00+00:00")
+    approved = client.post(
+        f"/api/v1/agent-runs/{expired_run['id']}/approvals/{expired_id}/approve",
+        json={},
+        headers=HO,
     )
-    with db_session(client) as db:
-        step = db.get(ar.AgentStep, expired_id)
-        step.detail = {**step.detail, "expires_at": "2000-01-01T00:00:00+00:00"}
-        db.commit()
+    assert approved.status_code == 200, approved.text
+    _set_approval_expiry(client, expired_id, "2000-01-01T00:00:00+00:00")
     resumed = client.post(
         f"/api/v1/agent-runs/{expired_run['id']}/resume",
         json={"approval_id": expired_id},
         headers=H,
     )
+    assert resumed.status_code == 200, resumed.text
     assert resumed.json()["status"] == "failed"
     assert resumed.json()["error_class"] == "approval_expired"
     assert resumed.json()["cost_actual"] is None
