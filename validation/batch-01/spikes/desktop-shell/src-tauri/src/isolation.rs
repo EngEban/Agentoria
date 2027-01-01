@@ -72,19 +72,85 @@ pub fn workspace_is_dir(p: &Path) -> bool {
     p.is_dir()
 }
 
+/// Environment entries for an AppContainer workload.
+///
+/// Root cause of CI error 203 (ERROR_ENVVAR_NOT_FOUND) persisting after
+/// the CREATE_UNICODE_ENVIRONMENT fix: the flag (0x400, verified in
+/// windows-sys), UTF-16 encoding, double-NUL termination and sorting
+/// were all correct -- the *contents* were incomplete. An explicit
+/// lpEnvironment REPLACES the environment Windows would synthesize for
+/// the AppContainer profile; it does not supplement it. Microsoft
+/// documents that profile creation establishes LOCALAPPDATA=<profile>\\AC
+/// and TEMP/TMP=<profile>\\AC\\Temp for the container, and process
+/// creation inside the container looks those variables up. The old
+/// block omitted LOCALAPPDATA/APPDATA/USERPROFILE entirely and pointed
+/// TEMP/TMP at the host workspace, so CreateProcessW failed with 203
+/// even though the block was byte-level well-formed.
+///
+/// This allowlist therefore carries the documented profile variables
+/// (derived from GetAppContainerFolderPath, never inherited) plus the
+/// minimal system variables a Win32 loader expects. No inherited
+/// credentials/tokens; PATH is system dirs only.
+pub fn env_entries(sysroot: &str, profile_ac: &str, workspace: &str) -> Vec<String> {
+    let temp = format!("{profile_ac}\\Temp");
+    let drive = sysroot.get(..2).unwrap_or("C:");
+    let mut entries = vec![
+        "AGENTORIA_ISOLATED=1".to_string(),
+        format!("APPDATA={profile_ac}"),
+        format!("ComSpec={sysroot}\\system32\\cmd.exe"),
+        format!("HOMEDRIVE={drive}"),
+        format!("HOMEPATH={profile_ac}"),
+        format!("LOCALAPPDATA={profile_ac}"),
+        format!("PATH={sysroot}\\system32;{sysroot}"),
+        "PATHEXT=.COM;.EXE;.BAT;.CMD".to_string(),
+        format!("ProgramData={drive}\\ProgramData"),
+        format!("SystemRoot={sysroot}"),
+        format!("TEMP={temp}"),
+        format!("TMP={temp}"),
+        format!("USERPROFILE={profile_ac}"),
+        format!("WINDIR={sysroot}"),
+        // Per-drive current-directory entry for the workspace drive,
+        // as a normal Windows environment block carries (=C:=...).
+        // '=' sorts before letters, so sorting keeps it first.
+        format!("{}={workspace}", drive_entry_name(workspace)),
+    ];
+    entries.sort_by_key(|e| e.to_ascii_lowercase());
+    entries
+}
+
+fn drive_entry_name(workspace: &str) -> String {
+    let drive = workspace.get(..2).unwrap_or("C:");
+    format!("={drive}")
+}
+
+/// Serialize entries as a UTF-16 environment block: each entry
+/// NUL-terminated, plus a final extra NUL (double-NUL end). Must be
+/// passed with CREATE_UNICODE_ENVIRONMENT (0x400).
+pub fn env_block(entries: &[String]) -> Vec<u16> {
+    let mut block: Vec<u16> = Vec::new();
+    for e in entries {
+        block.extend(e.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 #[cfg(windows)]
 mod windows_impl {
-    use super::{IsolationError, WorkloadHandle, WorkloadSpec};
+    use super::{env_block, env_entries, IsolationError, WorkloadHandle, WorkloadSpec};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::Authorization::{
         GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
         SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+        GetAppContainerFolderPath,
     };
     use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES};
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -230,8 +296,25 @@ mod windows_impl {
                 return Err(err("UpdateProcThreadAttribute(SECURITY_CAPABILITIES)"));
             }
 
-            // Environment allowlist only (no inherited credentials/tokens).
-            let env = build_env_block(&spec.workspace);
+            // Environment allowlist only (no inherited credentials/tokens),
+            // but it MUST carry the AppContainer profile variables
+            // (LOCALAPPDATA/TEMP/TMP under <profile>\AC): an explicit
+            // lpEnvironment replaces the profile environment Windows
+            // would synthesize, and omitting them fails CreateProcessW
+            // with ERROR_ENVVAR_NOT_FOUND (203). See env_entries.
+            let profile_ac = appcontainer_ac_folder(sid)?;
+            let _ = std::fs::create_dir_all(profile_ac.join("Temp"));
+            let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let entries = env_entries(
+                &sysroot,
+                &profile_ac.to_string_lossy(),
+                &spec.workspace.to_string_lossy(),
+            );
+            let env_keys: Vec<&str> = entries
+                .iter()
+                .map(|e| e.split('=').next().unwrap_or(""))
+                .collect();
+            let env = env_block(&entries);
             let exe = wide(spec.executable.as_os_str());
             let mut cmdline = quote(&spec.executable.to_string_lossy());
             for a in &spec.args {
@@ -261,7 +344,18 @@ mod windows_impl {
                 &mut pi,
             );
             if ok == 0 {
-                return Err(IsolationError(format!("CreateProcessW(AppContainer) failed: {} (env keys: AGENTORIA_ISOLATED,PATH,SystemRoot,TEMP,TMP,WINDIR)", std::io::Error::last_os_error())));
+                let flags = CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT;
+                return Err(IsolationError(format!(
+                    "CreateProcessW(AppContainer) failed: {} (flags={flags:#x}, env keys: {}, profile_ac={}, exe={}, cwd={})",
+                    std::io::Error::last_os_error(),
+                    env_keys.join(","),
+                    profile_ac.display(),
+                    spec.executable.display(),
+                    spec.workspace.display()
+                )));
             }
             let process = OwnedHandle(pi.hProcess);
             let thread = OwnedHandle(pi.hThread);
@@ -372,29 +466,46 @@ mod windows_impl {
         Ok(())
     }
 
-    fn build_env_block(workspace: &std::path::Path) -> Vec<u16> {
-        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        // Windows requires the block sorted alphabetically
-        // (case-insensitive) and CREATE_UNICODE_ENVIRONMENT for a
-        // UTF-16 block; without either, CreateProcessW fails with
-        // ERROR_ENVVAR_NOT_FOUND (203). Allowlist only: no inherited
-        // credentials/tokens; PATH is system dirs only.
-        let mut entries = vec![
-            "AGENTORIA_ISOLATED=1".to_string(),
-            format!("PATH={sysroot}\\system32;{sysroot}"),
-            format!("SystemRoot={sysroot}"),
-            format!("TEMP={}", workspace.display()),
-            format!("TMP={}", workspace.display()),
-            format!("WINDIR={sysroot}"),
-        ];
-        entries.sort_by_key(|e| e.to_ascii_lowercase());
-        let mut block: Vec<u16> = Vec::new();
-        for e in entries {
-            block.extend(e.encode_utf16());
-            block.push(0);
+    /// Resolve <profile>\AC via GetAppContainerFolderPath (authoritative;
+    /// never synthesize a Packages path). The API may return the profile
+    /// root (...\Packages\<sid-or-name>) or the AC folder itself
+    /// depending on Windows build; normalize to the AC folder, which is
+    /// what LOCALAPPDATA points at for the container.
+    unsafe fn appcontainer_ac_folder(sid: PSID) -> Result<std::path::PathBuf, IsolationError> {
+        let mut sid_str: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut sid_str) == 0 || sid_str.is_null() {
+            return Err(err("ConvertSidToStringSidW"));
         }
-        block.push(0);
-        block
+        let mut path_ptr: *mut u16 = ptr::null_mut();
+        let hr = GetAppContainerFolderPath(sid_str, &mut path_ptr);
+        windows_sys::Win32::Foundation::LocalFree(sid_str as *mut _);
+        if hr < 0 || path_ptr.is_null() {
+            return Err(IsolationError(format!(
+                "GetAppContainerFolderPath failed (hr={hr:#x}); refusing to synthesize profile path"
+            )));
+        }
+        let mut len = 0usize;
+        while *path_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
+        // GetAppContainerFolderPath allocates with CoTaskMemAlloc;
+        // declared directly to avoid a Win32_System_Com feature dep.
+        #[link(name = "combase")]
+        extern "system" {
+            fn CoTaskMemFree(pv: *const std::ffi::c_void);
+        }
+        CoTaskMemFree(path_ptr as *const _);
+        let folder = std::path::PathBuf::from(path);
+        if folder
+            .file_name()
+            .map(|n| n.eq_ignore_ascii_case("AC"))
+            .unwrap_or(false)
+        {
+            Ok(folder)
+        } else {
+            Ok(folder.join("AC"))
+        }
     }
 
     fn quote(s: &str) -> String {
@@ -409,6 +520,48 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_block_is_sorted_utf16_double_nul_with_profile_vars() {
+        let entries = env_entries(
+            "C:\\Windows",
+            "C:\\Users\\u\\AppData\\Local\\Packages\\Agentoria.Workload\\AC",
+            "C:\\Users\\u\\AppData\\Local\\Temp\\ws",
+        );
+        // Documented AppContainer profile variables must be present:
+        // omitting them is what produced error 203 in CI.
+        for key in ["LOCALAPPDATA=", "APPDATA=", "USERPROFILE=", "TEMP=", "TMP="] {
+            assert!(
+                entries.iter().any(|e| e.starts_with(key)),
+                "missing {key} in {entries:?}"
+            );
+        }
+        assert!(entries
+            .iter()
+            .any(|e| e.ends_with("\\AC\\Temp") && e.starts_with("TEMP=")));
+        // Sorted case-insensitively by whole entry ('=' drive entry first).
+        let lowered: Vec<String> = entries.iter().map(|e| e.to_ascii_lowercase()).collect();
+        let mut sorted = lowered.clone();
+        sorted.sort();
+        assert_eq!(lowered, sorted);
+        assert!(
+            entries[0].starts_with("=C:="),
+            "drive entry first: {entries:?}"
+        );
+        // Byte-level: UTF-16, each entry NUL-terminated, double-NUL end.
+        let block = env_block(&entries);
+        assert_eq!(&block[block.len() - 2..], &[0, 0]);
+        let decoded: Vec<String> = block[..block.len() - 1]
+            .split(|&u| u == 0)
+            .filter(|part| !part.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert_eq!(decoded, entries);
+        // No inherited-secret-shaped keys.
+        assert!(!entries
+            .iter()
+            .any(|e| e.contains("SECRET") || e.contains("TOKEN")));
+    }
 
     #[test]
     fn untrusted_execution_fails_closed_without_os_boundary() {
