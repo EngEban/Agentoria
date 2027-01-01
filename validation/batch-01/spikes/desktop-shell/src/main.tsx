@@ -26,7 +26,7 @@ const fallbackStatus: BackendStatus = {
 // Bounded polling: the Rust host reports "ready" only after the backend
 // sidecar passes its health + authenticated-status checks. The session
 // secret and backend port never reach the WebView.
-const MAX_POLLS = 240;
+const MAX_POLLS = 100000; // status must stay live; ready is not terminal
 const POLL_MS = 500;
 
 function App() {
@@ -49,13 +49,13 @@ function App() {
         .then((value) => {
           if (cancelled) return;
           setStatus(value);
-          const terminal = ['ready', 'failed', 'stopped'].includes(value.state);
+          const terminal = value.state === 'stopped';
           if (!terminal && polls < MAX_POLLS) {
             timer = window.setTimeout(poll, POLL_MS);
           }
         })
         .catch(() => {
-          if (!cancelled) setStatus(fallbackStatus);
+          if (!cancelled && polls < MAX_POLLS) timer = window.setTimeout(poll, POLL_MS);
         });
     };
     poll();

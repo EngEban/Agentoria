@@ -239,4 +239,4 @@ def test_n10_desktop_backend_status_honest():
     ).read_text()
     assert "placeholder-until-sidecar-proof" not in main_rs
     assert "backend_status" in main_rs  # real lifecycle status command
-    assert "AGENTORIA_VALIDATION_SESSION" in main_rs  # secret via stdin, stripped from child env
+    assert "env_clear" in main_rs  # sidecars get allowlisted env only, no secret inheritance

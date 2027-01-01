@@ -1,6 +1,5 @@
 """Run validation test groups. Usage: python scripts/run_all.py [unit|integration|packaging|all]
-unit: source-level spikes. integration: packaged backend security (builds
-binaries first if missing). packaging: Linux bundle (builds bundle first).
+unit: source-level spikes. integration: packaged backend security. packaging: Linux bundle.
 Windows/native Tauri tests are BLOCKED in this environment and not run."""
 
 import pathlib
@@ -32,14 +31,14 @@ def main():
         print(f"unknown group {group!r}; choose unit|integration|packaging|all")
         return 2
     names = list(GROUPS) if group == "all" else [group]
+    worst = 0
     for name in names:
         print(f"=== {name} ===", flush=True)
         r = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q"] + [str(ROOT / p) for p in GROUPS[name]]
+            [sys.executable, "-m", "pytest", "-q", "-rs"] + [str(ROOT / p) for p in GROUPS[name]]
         )
-        if r.returncode != 0:
-            return r.returncode
-    return 0
+        worst = max(worst, r.returncode)
+    return worst
 
 
 if __name__ == "__main__":

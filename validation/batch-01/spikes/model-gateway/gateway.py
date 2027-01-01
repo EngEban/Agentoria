@@ -47,14 +47,23 @@ class FrozenList(list):
     ) = __imul__ = _refuse
 
 
-def _deep_freeze(value):
-    """Deep-copy containers into immutable equivalents."""
+def _deep_freeze(value, _depth=0, _seen=None):
+    """Deep-copy containers into immutable equivalents (cycle/depth safe)."""
+    if _depth > 32:
+        raise ValueError("value nested too deeply")
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        _seen = set() if _seen is None else _seen
+        if id(value) in _seen:
+            raise ValueError("cyclic value cannot be frozen")
+        _seen = _seen | {id(value)}
     if isinstance(value, dict):
-        return FrozenDict((k, _deep_freeze(v)) for k, v in value.items())
+        return FrozenDict((k, _deep_freeze(v, _depth + 1, _seen)) for k, v in value.items())
     if isinstance(value, (list, tuple)):
-        return FrozenList(_deep_freeze(v) for v in value)
+        return FrozenList(_deep_freeze(v, _depth + 1, _seen) for v in value)
     if isinstance(value, (set, frozenset)):
-        return frozenset(_deep_freeze(v) for v in value)
+        return frozenset(_deep_freeze(v, _depth + 1, _seen) for v in value)
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
     return value
 
 
@@ -414,9 +423,13 @@ class Gateway:
         req = dataclasses.replace(req, tools=_deep_freeze(req.tools))
         if fallback is not None and fallback == provider:
             raise ProviderError("fallback must differ from provider", kind="invalid_request")
-        self._adapter(provider)
-        if fallback:
-            self._adapter(fallback)
+        for _name in [provider] + ([fallback] if fallback else []):
+            _ad = self._adapter(_name)
+            if req.classification not in _ad.allowed_classifications:
+                raise ProviderError(
+                    f"classification {req.classification!r} not allowed for {_name}",
+                    kind="classification_denied",
+                )
         started = time.monotonic()
         try:
             resp = self._validate(

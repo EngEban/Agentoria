@@ -29,3 +29,14 @@ validation/batch-01/spikes/desktop-shell/src-tauri/binaries/
 validation/batch-01/spikes/desktop-shell/src-tauri/icons/
 validation/batch-01/spikes/desktop-shell/src-tauri/gen/
 validation/batch-01/spikes/desktop-shell/src-tauri/permissions/
+
+.venv-*/
+*.db-wal
+*.db-journal
+.coverage
+.mypy_cache/
+*.keystore
+*.jks
+*.p8
+id_ecdsa*
+service-account*.json

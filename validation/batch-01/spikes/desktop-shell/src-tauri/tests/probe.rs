@@ -16,10 +16,35 @@ fn main() {
             let addr = arg.parse().unwrap();
             TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok()
         }
-        "spawn-sleep" => std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["sleep", "30"])
-            .spawn()
-            .is_ok(),
+        "spawn-sleep" => {
+            match std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["sleep", "30"])
+                .spawn()
+            {
+                Ok(child) => {
+                    let _ = std::fs::write(&arg, child.id().to_string());
+                    std::thread::sleep(Duration::from_secs(30));
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        "parent" => {
+            // Try opening parent process with full access; must be denied.
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+                fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+            }
+            let pid: u32 = arg.parse().unwrap_or(0);
+            let h = unsafe { OpenProcess(0x001F_FFFF, 0, pid) };
+            if h.is_null() {
+                false
+            } else {
+                unsafe { CloseHandle(h) };
+                true
+            }
+        }
         "sleep" => {
             std::thread::sleep(Duration::from_secs(arg.parse().unwrap_or(30)));
             true

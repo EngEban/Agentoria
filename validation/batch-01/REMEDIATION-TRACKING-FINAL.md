@@ -1,3 +1,5 @@
+> **SUPERSEDED:** current verdict is NOT READY — see BATCH-01-FINAL-ENGINEERING-CLOSURE-REPORT.md and PRE-CI-INDEPENDENT-AUDIT.md.
+
 # Agentoria Batch 01 Final Remediation (01R.6) — Tracking
 
 Scope: validation spike only. No Batch 02/01B/MVP, no merge, `main` untouched.

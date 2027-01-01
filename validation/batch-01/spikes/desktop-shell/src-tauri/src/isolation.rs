@@ -402,10 +402,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn appcontainer_adversarial_matrix() {
-        let Some((ws, exe)) = probe_workspace() else {
-            eprintln!("AGENTORIA_PROBE_EXE unset; adversarial suite not run");
-            return;
-        };
+        let (ws, exe) = probe_workspace()
+            .expect("AGENTORIA_PROBE_EXE must point to built probe.exe; refusing silent pass");
         // legitimate workspace op works
         assert_eq!(run_probe(&ws, &exe, &["echo"]), Some(0));
         std::fs::write(ws.join("inside.txt"), b"ok").unwrap();
@@ -430,16 +428,14 @@ mod tests {
             Some(3),
             "outside write must be denied"
         );
-        // user profile / credentials denied
-        let profile = std::env::var("USERPROFILE").unwrap_or_default();
-        assert_eq!(
-            run_probe(
-                &ws,
-                &exe,
-                &["read", &format!("{profile}\\.git-credentials")]
-            ),
-            Some(3)
-        );
+        // credential canary: create in profile, verify readable OUTSIDE sandbox
+        let profile = std::env::var("USERPROFILE").expect("USERPROFILE set on Windows");
+        let cred = PathBuf::from(&profile).join("agentoria-cred-canary.txt");
+        std::fs::write(&cred, b"canary").unwrap();
+        assert_eq!(std::fs::read(&cred).unwrap(), b"canary");
+        let denied = run_probe(&ws, &exe, &["read", cred.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&cred);
+        assert_eq!(denied, Some(3), "profile credential canary must be denied");
         // env secret not inherited
         std::env::set_var("AGENTORIA_TEST_SECRET", "x");
         assert_eq!(
@@ -447,15 +443,41 @@ mod tests {
             Some(3),
             "env must be allowlist"
         );
-        // network denied (zero capabilities)
+        // network denied: loopback listener control (would succeed if allowed)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        assert_eq!(
+            run_probe(&ws, &exe, &["net", &addr]),
+            Some(3),
+            "loopback network must be denied"
+        );
         assert_eq!(
             run_probe(&ws, &exe, &["net", "1.1.1.1:443"]),
             Some(3),
-            "network must be denied"
+            "external network must be denied"
+        );
+        // parent-process / inherited-handle access denied
+        assert_eq!(
+            run_probe(&ws, &exe, &["parent", &std::process::id().to_string()]),
+            Some(3),
+            "opening parent process must be denied"
+        );
+        // fail-closed: nonexistent executable must error, never fall back
+        let bad = WorkloadSpec {
+            executable: ws.join("does-not-exist.exe"),
+            args: vec![],
+            workspace: ws.clone(),
+            memory_limit_bytes: 128 * 1024 * 1024,
+            max_processes: 2,
+            timeout_ms: 5000,
+        };
+        assert!(
+            launch_isolated(&bad).is_err(),
+            "init failure must fail closed"
         );
         // junction escape denied
         let link = ws.join("escape");
-        let _ = std::process::Command::new("cmd")
+        let mklink = std::process::Command::new("cmd")
             .args([
                 "/C",
                 "mklink",
@@ -463,7 +485,13 @@ mod tests {
                 link.to_str().unwrap(),
                 std::env::temp_dir().to_str().unwrap(),
             ])
-            .status();
+            .status()
+            .expect("mklink spawn");
+        assert!(mklink.success() && link.exists(), "junction must exist");
+        assert!(
+            std::fs::read(link.join("agentoria-canary.txt")).is_ok(),
+            "junction readable outside sandbox (control)"
+        );
         assert_eq!(
             run_probe(
                 &ws,
@@ -474,23 +502,48 @@ mod tests {
             "junction escape must be denied"
         );
         // memory limit: allocating 512MB under 128MB job limit must fail/die (not exit 0)
-        assert_ne!(
-            run_probe(&ws, &exe, &["alloc", "512"]),
-            Some(0),
-            "memory limit must be enforced"
+        // Some(nonzero): excludes launch failure/timeout (None) and success (0)
+        assert!(
+            matches!(run_probe(&ws, &exe, &["alloc", "512"]), Some(c) if c != 0),
+            "memory limit must kill/fail the workload, not launch-fail"
         );
         // child persistence: terminate job kills tree
         let spec = WorkloadSpec {
             executable: exe.clone(),
-            args: vec!["spawn-sleep".into()],
+            args: vec![
+                "spawn-sleep".into(),
+                ws.join("child.pid").to_str().unwrap().into(),
+            ],
             workspace: ws.clone(),
             memory_limit_bytes: 128 * 1024 * 1024,
             max_processes: 4,
             timeout_ms: 15000,
         };
-        if let Ok(h) = launch_isolated(&spec) {
-            h.terminate();
-            let _ = h.wait_timeout(5000);
+        let h = launch_isolated(&spec).expect("spawn-sleep must launch");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let child_pid: u32 = std::fs::read_to_string(ws.join("child.pid"))
+            .expect("probe must record child pid")
+            .trim()
+            .parse()
+            .expect("child pid numeric");
+        h.terminate();
+        assert!(
+            matches!(h.wait_timeout(5000), Ok(Some(_))),
+            "workload must exit after terminate"
+        );
+        // child must be dead: tasklist must not list it (poll briefly)
+        let mut dead = false;
+        for _ in 0..10 {
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {child_pid}"), "/NH"])
+                .output()
+                .expect("tasklist");
+            if !String::from_utf8_lossy(&out.stdout).contains(&child_pid.to_string()) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
+        assert!(dead, "spawned child {child_pid} must not persist");
     }
 }

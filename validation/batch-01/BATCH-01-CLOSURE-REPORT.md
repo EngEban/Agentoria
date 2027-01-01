@@ -1,3 +1,5 @@
+> **SUPERSEDED:** current verdict is NOT READY — see BATCH-01-FINAL-ENGINEERING-CLOSURE-REPORT.md and PRE-CI-INDEPENDENT-AUDIT.md.
+
 # Agentoria Batch 01 — Closure Report (01R.9, Checkpoint D)
 
 ## Recommendation

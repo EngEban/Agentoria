@@ -14,6 +14,7 @@ function Step($name, $ok, $detail) {
   Write-Host ("[{0}] {1}: {2}" -f ($(if($ok){'PASS'}else{'FAIL'})), $name, $detail)
   if (-not $ok) { throw "STEP FAILED: $name - $detail" }
 }
+try {
 $installDir = Join-Path $env:RUNNER_TEMP "agentoria-install-test"
 if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
 $hash = (Get-FileHash $Installer -Algorithm SHA256).Hash
@@ -32,7 +33,7 @@ $app = Start-Process -FilePath $appExe.FullName -WorkingDirectory $installDir -R
 $ready = $false; $backend = $null
 for ($i=0; $i -lt 60; $i++) {
   Start-Sleep -Seconds 1
-  $backend = Get-Process -Name 'agentoria-backend' -ErrorAction SilentlyContinue | Select-Object -First 1
+  $backend = Get-Process -Name 'agentoria-backend' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$installDir*" } | Select-Object -First 1
   if ((Test-Path $errLog) -and (Select-String -Path $errLog -Pattern 'state=ready' -Quiet)) { $ready = $true; break }
   if ($app.HasExited) { break }
 }
@@ -52,17 +53,34 @@ try {
 $health = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -UseBasicParsing -TimeoutSec 5
 Step 'health-ok' ($health.StatusCode -eq 200) "status=$($health.StatusCode)"
 # Close app, verify no orphans
-Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 5
-$orphans = @(Get-Process -Name 'agentoria-backend','agentoria-runner' -ErrorAction SilentlyContinue)
-Step 'no-orphan-sidecars' ($orphans.Count -eq 0) "orphans=$($orphans.Count)"
+$graceful = $false
+try { $graceful = $app.CloseMainWindow() } catch {}
+for ($i=0; $i -lt 15 -and -not $app.HasExited; $i++) { Start-Sleep -Seconds 1 }
+if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+Step 'app-closed' $app.HasExited "gracefulCloseRequested=$graceful"
+Start-Sleep -Seconds 3
+$orphans = @(Get-Process -Name 'agentoria-backend','agentoria-runner' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$installDir*" })
+Step 'no-orphan-sidecars' ($orphans.Count -eq 0) "orphans=$($orphans.Count) scopedToInstallDir"
 foreach ($o in $orphans) { Stop-Process -Id $o.Id -Force -ErrorAction SilentlyContinue }
 # Silent uninstall
 $uninst = Get-ChildItem $installDir -Filter 'uninstall*.exe' | Select-Object -First 1
 Step 'uninstaller-present' ($null -ne $uninst) "$($uninst.Name)"
+$userData = Join-Path $env:APPDATA 'AgentoriaValidation\canary.txt'
+New-Item -ItemType Directory -Force (Split-Path $userData) | Out-Null
+Set-Content $userData 'preserve-me'
 $u = Start-Process -FilePath $uninst.FullName -ArgumentList '/S' -Wait -PassThru
-Start-Sleep -Seconds 3
+for ($i=0; $i -lt 30 -and (Test-Path $appExe.FullName); $i++) { Start-Sleep -Seconds 1 }
 Step 'silent-uninstall' ($u.ExitCode -eq 0) "exit=$($u.ExitCode)"
-Step 'files-removed' (-not (Test-Path $appExe.FullName)) 'app exe removed; user-data policy: validation app stores no user data outside install dir'
-$result | ConvertTo-Json -Depth 5 | Out-File (Join-Path $EvidenceDir 'lifecycle.json') -Encoding utf8
+Step 'files-removed' (-not (Test-Path $appExe.FullName)) 'app exe removed after poll'
+Step 'user-data-preserved' ((Test-Path $userData) -and ((Get-Content $userData) -eq 'preserve-me')) 'APPDATA canary preserved per policy'
+Remove-Item -Recurse -Force (Split-Path $userData) -ErrorAction SilentlyContinue
+} catch {
+  $result.error = "$_"
+  throw
+} finally {
+  $result | ConvertTo-Json -Depth 5 | Out-File (Join-Path $EvidenceDir 'lifecycle.json') -Encoding utf8
+  Get-Process -Name 'agentoria-backend','agentoria-runner' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -like "$installDir*" } |
+    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+}
 Write-Host 'INSTALLER LIFECYCLE: ALL PASS'

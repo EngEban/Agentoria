@@ -369,7 +369,7 @@ fn sanitize_line(raw: &[u8], redact: Option<&str>) -> String {
             line = line.replace(secret, "[redacted]");
         }
     }
-    line.chars().take(512).collect()
+    line.chars().filter(|c| !c.is_control()).take(512).collect()
 }
 
 /// Drain a child stream to the host log. If `forward` is set, each line
@@ -380,7 +380,7 @@ fn drain_stream<R: Read + Send + 'static>(
     stream: R,
     label: &'static str,
     redact: Option<Arc<str>>,
-    forward: Option<mpsc::Sender<String>>,
+    forward: Option<mpsc::SyncSender<String>>,
 ) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stream);
@@ -394,7 +394,7 @@ fn drain_stream<R: Read + Send + 'static>(
                         eprintln!("[agentoria:{label}] {line}");
                     }
                     if let Some(sender) = &forward {
-                        let _ = sender.send(line);
+                        let _ = sender.try_send(line); // drop on full: bounded
                     }
                 }
             }
@@ -655,7 +655,13 @@ impl Supervisor {
         let mut backend_cmd = Command::new(&backend_path);
         backend_cmd
             .arg("--stdio-config")
-            .env_remove("AGENTORIA_VALIDATION_SESSION")
+            .env_clear()
+            .envs(std::env::vars().filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "PATH" | "SystemRoot" | "TEMP" | "TMP" | "LANG" | "HOME" | "USERPROFILE"
+                )
+            }))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -723,7 +729,13 @@ impl Supervisor {
         let mut runner_cmd = Command::new(&runner_path);
         runner_cmd
             .arg("serve")
-            .env_remove("AGENTORIA_VALIDATION_SESSION")
+            .env_clear()
+            .envs(std::env::vars().filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "PATH" | "SystemRoot" | "TEMP" | "TMP" | "LANG" | "HOME" | "USERPROFILE"
+                )
+            }))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -748,7 +760,7 @@ impl Supervisor {
                 };
             }
         };
-        let (runner_tx, runner_rx) = mpsc::channel::<String>();
+        let (runner_tx, runner_rx) = mpsc::sync_channel::<String>(64); // bounded: flooding runner cannot grow host memory
         if let Some(stdout) = runner.stdout.take() {
             drain_stream(stdout, "runner", None, Some(runner_tx));
         }

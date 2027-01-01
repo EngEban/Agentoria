@@ -464,6 +464,8 @@ def ingestion_decision(rel, data=None):
         return {"decision": "allow", "reason": "ordinary-source"}
     raw = str(rel).replace("\\", "/")
     parts = [x for x in raw.split("/") if x not in ("", ".")]
+    if not parts:
+        return {"decision": "deny", "reason": "empty-path"}
     for comp in parts[:-1]:
         c = _normalize_component(comp)
         if _component_is_sensitive_dir(c):
