@@ -1133,6 +1133,12 @@ def test_local_heartbeat_transient_failure_retries(client, tmp_path, monkeypatch
     original_popen = execution_module.subprocess.Popen
 
     def long_lived_popen(*args, **kwargs):
+        # Only the runner spawn is replaced. subprocess.run(taskkill)
+        # during cancel also goes through Popen, with no stdin kwarg;
+        # intercepting it raised KeyError('stdin') on Windows.
+        command = args[0] if args else kwargs.get("args", [])
+        if "app.runner_main" not in command:
+            return original_popen(*args, **kwargs)
         return original_popen(
             [sys.executable, "-c", "import time; time.sleep(30)"],
             stdin=kwargs["stdin"],
@@ -1231,6 +1237,11 @@ def test_registry_pop_only_own_entry(client, monkeypatch):
     second_spawned = threading.Event()
 
     def popen_first_fails(*args, **kwargs):
+        # taskkill (subprocess.run) must pass through untouched: it
+        # has no stdin kwarg and is not a runner spawn to count.
+        command = args[0] if args else kwargs.get("args", [])
+        if "app.runner_main" not in command:
+            return original_popen(*args, **kwargs)
         spawn_count.append(True)
         if len(spawn_count) == 1:
             return original_popen(

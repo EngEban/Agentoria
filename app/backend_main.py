@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from pathlib import Path
 
 _MAX_CONFIG_BYTES = 65536
 _STDIN_TIMEOUT_SECONDS = 10.0
@@ -110,6 +111,16 @@ def main() -> None:
     if len(raw) > _MAX_CONFIG_BYTES + 1:
         _fail("too large")
     port, session_secret, owner_secret, db_path = parse_config(raw.strip())
+    # SQLite cannot create missing parent directories ("unable to
+    # open database file"). The native host creates its app-data dir,
+    # but the sidecar must not depend on that: a fresh install/CI
+    # checkout may hand it a path whose parent does not exist yet.
+    parent = Path(db_path).parent
+    if str(parent):
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            _fail("dbPath parent")
 
     import uvicorn
 

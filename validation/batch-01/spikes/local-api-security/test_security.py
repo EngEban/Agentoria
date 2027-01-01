@@ -12,6 +12,11 @@ import psutil
 client = httpx.Client(trust_env=False, timeout=5)
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / "spikes/python-sidecars/dist/onefile/agentoria-backend"
+# Fresh CI checkout: evidence/tmp is not committed, but it is both the
+# packaged backend's TMPDIR (PyInstaller extraction) and its dbPath
+# parent; without it the backend dies before binding (connection
+# refused / unable to open database file).
+(ROOT / "evidence/tmp").mkdir(parents=True, exist_ok=True)
 
 
 def _ensure_binary():

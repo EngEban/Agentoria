@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -637,7 +638,12 @@ def test_memory_database_and_synchronous_full():
 
 
 def test_dbpath_url_encoding_and_config_validation(tmp_path):
-    weird = tmp_path / "dir with spaces" / "cp#1?x%y.db"
+    # "?" is URL syntax worth proving on POSIX, but it is an illegal
+    # NTFS filename character: on Windows SQLite rightly reports
+    # "unable to open database file" for a path that cannot exist.
+    # Keep every other URL-significant character (#, %, spaces).
+    filename = "cp#1%y.db" if os.name == "nt" else "cp#1?x%y.db"
+    weird = tmp_path / "dir with spaces" / filename
     weird.parent.mkdir()
     app = create_app(db_url(str(weird)), session_secret=SECRET, owner_secret=OWNER)
     with TestClient(app, base_url="http://127.0.0.1") as c:
