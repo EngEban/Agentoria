@@ -80,7 +80,8 @@ mod windows_impl {
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::Security::Authorization::{
-        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, SE_FILE_OBJECT,
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+        SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -97,8 +98,8 @@ mod windows_impl {
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
         InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
         UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-        STARTUPINFOEXW,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROCESS_INFORMATION, STARTUPINFOEXW,
     };
 
     const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x00020009;
@@ -169,8 +170,14 @@ mod windows_impl {
             }
             let sid_guard = SidGuard(sid);
 
-            // Grant the AppContainer SID access to the workspace only.
+            // Grant workspace access, plus traverse-only on ancestors:
+            // AppContainer cannot reach a workspace under a private profile
+            // temp dir otherwise (CreateProcess fails access-denied).
+            // Traverse does not permit listing/reading ancestor contents.
             grant_workspace(&spec.workspace, sid)?;
+            for anc in spec.workspace.ancestors().skip(1) {
+                grant_acl(anc, sid, 0x0010_0020, 0)?; // SYNCHRONIZE|FILE_TRAVERSE
+            }
 
             // Job Object with limits, kill-on-close.
             let job = CreateJobObjectW(ptr::null(), ptr::null());
@@ -244,14 +251,17 @@ mod windows_impl {
                 ptr::null(),
                 ptr::null(),
                 0, // inherit NO handles
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT,
                 env.as_ptr() as *const _,
                 cwd.as_ptr(),
                 &si.StartupInfo,
                 &mut pi,
             );
             if ok == 0 {
-                return Err(err("CreateProcessW(AppContainer)"));
+                return Err(IsolationError(format!("CreateProcessW(AppContainer) failed: {} (env keys: AGENTORIA_ISOLATED,PATH,SystemRoot,TEMP,TMP,WINDIR)", std::io::Error::last_os_error())));
             }
             let process = OwnedHandle(pi.hProcess);
             let thread = OwnedHandle(pi.hThread);
@@ -291,14 +301,23 @@ mod windows_impl {
         workspace: &std::path::Path,
         sid: PSID,
     ) -> Result<(), IsolationError> {
+        grant_acl(workspace, sid, FILE_ALL_ACCESS, 3)
+    }
+
+    unsafe fn grant_acl(
+        path: &std::path::Path,
+        sid: PSID,
+        permissions: u32,
+        inheritance: u32,
+    ) -> Result<(), IsolationError> {
         use windows_sys::Win32::Security::Authorization::{
             GRANT_ACCESS, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         };
         use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
         let mut ea: EXPLICIT_ACCESS_W = std::mem::zeroed();
-        ea.grfAccessPermissions = FILE_ALL_ACCESS;
+        ea.grfAccessPermissions = permissions;
         ea.grfAccessMode = GRANT_ACCESS;
-        ea.grfInheritance = 3; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        ea.grfInheritance = inheritance;
         ea.Trustee = TRUSTEE_W {
             pMultipleTrustee: ptr::null_mut(),
             MultipleTrusteeOperation: 0,
@@ -306,13 +325,35 @@ mod windows_impl {
             TrusteeType: TRUSTEE_IS_UNKNOWN,
             ptstrName: sid as *mut u16,
         };
-        let mut acl = ptr::null_mut();
-        if SetEntriesInAclW(1, &ea, ptr::null(), &mut acl) != 0 {
-            return Err(err("SetEntriesInAclW"));
+        // Merge into existing DACL; never replace it (replacing strips
+        // owner/system entries and breaks the host process itself).
+        let wpath = wide(path.as_os_str());
+        let mut old_acl: *mut windows_sys::Win32::Security::ACL = ptr::null_mut();
+        let mut sd: *mut std::ffi::c_void = ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(
+            wpath.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut old_acl,
+            ptr::null_mut(),
+            &mut sd as *mut _ as *mut _,
+        );
+        if rc != 0 {
+            return Err(IsolationError(format!(
+                "GetNamedSecurityInfoW({}) failed: {rc}",
+                path.display()
+            )));
         }
-        let path = wide(workspace.as_os_str());
-        let rc = SetNamedSecurityInfoW(
-            path.as_ptr(),
+        let mut acl = ptr::null_mut();
+        let rc2 = SetEntriesInAclW(1, &ea, old_acl, &mut acl);
+        if rc2 != 0 {
+            windows_sys::Win32::Foundation::LocalFree(sd as *mut _);
+            return Err(IsolationError(format!("SetEntriesInAclW failed: {rc2}")));
+        }
+        let rc3 = SetNamedSecurityInfoW(
+            wpath.as_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
@@ -321,9 +362,11 @@ mod windows_impl {
             ptr::null(),
         );
         windows_sys::Win32::Foundation::LocalFree(acl as *mut _);
-        if rc != 0 {
+        windows_sys::Win32::Foundation::LocalFree(sd as *mut _);
+        if rc3 != 0 {
             return Err(IsolationError(format!(
-                "SetNamedSecurityInfoW(workspace ACL) failed: {rc}"
+                "SetNamedSecurityInfoW({}) failed: {rc3}",
+                path.display()
             )));
         }
         Ok(())
@@ -331,12 +374,20 @@ mod windows_impl {
 
     fn build_env_block(workspace: &std::path::Path) -> Vec<u16> {
         let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let entries = [
+        // Windows requires the block sorted alphabetically
+        // (case-insensitive) and CREATE_UNICODE_ENVIRONMENT for a
+        // UTF-16 block; without either, CreateProcessW fails with
+        // ERROR_ENVVAR_NOT_FOUND (203). Allowlist only: no inherited
+        // credentials/tokens; PATH is system dirs only.
+        let mut entries = vec![
+            "AGENTORIA_ISOLATED=1".to_string(),
+            format!("PATH={sysroot}\\system32;{sysroot}"),
             format!("SystemRoot={sysroot}"),
             format!("TEMP={}", workspace.display()),
             format!("TMP={}", workspace.display()),
-            "AGENTORIA_ISOLATED=1".to_string(),
+            format!("WINDIR={sysroot}"),
         ];
+        entries.sort_by_key(|e| e.to_ascii_lowercase());
         let mut block: Vec<u16> = Vec::new();
         for e in entries {
             block.extend(e.encode_utf16());
@@ -396,8 +447,12 @@ mod tests {
             max_processes: 2,
             timeout_ms: 15000,
         };
-        let h = launch_isolated(&spec).ok()?;
-        h.wait_timeout(15000).ok()?
+        let h = launch_isolated(&spec)
+            .unwrap_or_else(|e| panic!("probe launch failed args={args:?}: {e}"));
+        match h.wait_timeout(15000) {
+            Ok(code) => code,
+            Err(e) => panic!("probe wait failed args={args:?}: {e}"),
+        }
     }
     #[cfg(windows)]
     #[test]

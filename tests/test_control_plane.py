@@ -343,7 +343,7 @@ def test_alembic_fresh_upgrade_downgrade(tmp_path):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)")}
     assert {"expires_at", "version"} <= cols
     assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
-        "0002_approval_expiry"
+        "0003_execution_plane"
     )
     command.downgrade(cfg, "0001_control_plane")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)")}

@@ -407,6 +407,8 @@ def create_app(
         owner_secret if owner_secret is not None else os.environ.get("AGENTORIA_OWNER_SECRET", "")
     )
     eng = make_engine(url)
+    import app.execution  # noqa: F401  (registers Batch 03 tables on Base)
+
     Base.metadata.create_all(eng)
     _ensure_columns(eng)
     factory = sessionmaker(bind=eng, expire_on_commit=False)
@@ -930,6 +932,19 @@ def create_app(
             ]
         }
 
+    # Batch 03 Execution Plane routes (lazy import avoids a cycle;
+    # execution models share this module's Base/metadata).
+    from pathlib import Path
+
+    from app.execution import register_execution
+
+    register_execution(
+        app,
+        factory,
+        auth,
+        get_db,
+        Path(os.environ.get("AGENTORIA_WORKSPACE_ROOT", "./agentoria-workspaces")),
+    )
     app.state.engine = eng
     return app
 
