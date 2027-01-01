@@ -108,6 +108,25 @@ jobs:
           ruff check . 2>&1 | tee ../../ci-logs/linux/ruff-check.log
           ruff format --check . 2>&1 | tee ../../ci-logs/linux/ruff-format.log
 
+      - name: Ruff check and format (app Batch 02-04)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruff check app tests alembic 2>&1 | tee ci-logs/linux/ruff-app-check.log
+          ruff format --check app tests alembic 2>&1 | tee ci-logs/linux/ruff-app-format.log
+
+      - name: Tauri capability wiring guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          # control_plane_request must be registered in build.rs AND
+          # granted in the capability, or every WebView invoke is
+          # denied at runtime while builds/tests still pass.
+          grep -q '"control_plane_request"' validation/batch-01/spikes/desktop-shell/src-tauri/build.rs
+          grep -q '"allow-control-plane-request"' validation/batch-01/spikes/desktop-shell/src-tauri/capabilities/default.json
+          grep -q 'control_plane_request' validation/batch-01/spikes/desktop-shell/src-tauri/src/main.rs
+          echo "capability wiring present" | tee ci-logs/linux/capability-guard.txt
+
       - name: Unit tests
         working-directory: validation/batch-01
         shell: bash
@@ -115,6 +134,16 @@ jobs:
           set -euo pipefail
           python scripts/run_all.py unit \
             2>&1 | tee ../../ci-logs/linux/unit.log
+
+      - name: App tests (Batch 02-04)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q -rs \
+            tests/test_control_plane.py \
+            tests/test_execution.py \
+            tests/test_agent_runtime.py \
+            2>&1 | tee ci-logs/linux/app-tests.log
 
       - name: Integration tests
         working-directory: validation/batch-01
@@ -239,27 +268,55 @@ jobs:
             Tee-Object -FilePath ../../ci-logs/windows/unit.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: App tests (Batch 02-04)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pytest -q -rs tests/test_control_plane.py tests/test_execution.py tests/test_agent_runtime.py 2>&1 |
+            Tee-Object -FilePath ci-logs/windows/app-tests.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build PyInstaller sidecars into src-tauri binaries
         working-directory: validation/batch-01
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # H1: build the REAL sidecars (app/backend_main.py +
+          # app/runner_main.py at the repo root), not the Batch 01
+          # spikes -- the spike backend has no Control Plane API.
+          # Packaging (mirrors scripts/build_linux_binaries.py):
+          # --paths repo root so `import app...` resolves;
+          # --add-data alembic (backend runs migrations from disk at
+          # startup); --hidden-import app.runner_main (frozen backend
+          # re-invokes itself as `-m app.runner_main`); runtime hook
+          # dispatches that shape + the host runner serve protocol;
+          # explicit uvicorn impls (no httptools/uvloop in the lock).
           $binaries = 'spikes/desktop-shell/src-tauri/binaries'
           New-Item -ItemType Directory -Force $binaries | Out-Null
           python -m PyInstaller --onefile --clean --noconfirm `
             --name agentoria-backend-x86_64-pc-windows-msvc `
+            --paths ../.. `
+            --hidden-import app.runner_main `
+            --hidden-import uvicorn.protocols.http.h11_impl `
+            --hidden-import uvicorn.protocols.websockets.websockets_impl `
+            --hidden-import uvicorn.loops.asyncio `
+            --add-data "../../alembic;alembic" `
+            --runtime-hook scripts/sidecar_runtime_hook.py `
             --distpath $binaries `
             --workpath spikes/python-sidecars/build/ci-backend `
             --specpath spikes/python-sidecars/build/ci-backend `
-            spikes/python-sidecars/src/backend.py 2>&1 |
+            ../../app/backend_main.py 2>&1 |
             Tee-Object -FilePath ../../ci-logs/windows/pyinstaller-backend.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m PyInstaller --onefile --clean --noconfirm `
             --name agentoria-runner-x86_64-pc-windows-msvc `
+            --paths ../.. `
+            --hidden-import app.runner_main `
+            --runtime-hook scripts/sidecar_runtime_hook.py `
             --distpath $binaries `
             --workpath spikes/python-sidecars/build/ci-runner `
             --specpath spikes/python-sidecars/build/ci-runner `
-            spikes/python-sidecars/src/runner.py 2>&1 |
+            ../../app/runner_main.py 2>&1 |
             Tee-Object -FilePath ../../ci-logs/windows/pyinstaller-runner.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($exe in @(
@@ -272,6 +329,21 @@ jobs:
             Get-FileHash $exe -Algorithm SHA256 |
               Format-List |
               Tee-Object -FilePath ../../ci-logs/windows/sidecars.sha256.txt -Append
+          }
+          # Smoke: the bundled runner answers the host protocol, and
+          # the bundled backend rejects a malformed stdio config
+          # (proves the real entry points, not the spikes, shipped).
+          $selfTest = & "$binaries/agentoria-runner-x86_64-pc-windows-msvc.exe" self-test
+          if ($LASTEXITCODE -ne 0 -or $selfTest -notmatch '"status": "ok"') {
+            Write-Error "runner self-test failed: $selfTest"
+            exit 1
+          }
+          $selfTest | Tee-Object -FilePath ../../ci-logs/windows/runner-self-test.txt
+          'not-json' | & "$binaries/agentoria-backend-x86_64-pc-windows-msvc.exe" --stdio-config 2>&1 |
+            Tee-Object -FilePath ../../ci-logs/windows/backend-malformed-config.txt
+          if ($LASTEXITCODE -eq 0) {
+            Write-Error 'backend accepted a malformed stdio config'
+            exit 1
           }
 
       - name: Frontend install and build
@@ -312,9 +384,42 @@ jobs:
           cargo check --manifest-path $manifest --all-targets @locked 2>&1 |
             Tee-Object -FilePath ci-logs/windows/cargo-check.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --manifest-path $manifest --all-targets @locked 2>&1 |
+          cargo clippy --manifest-path $manifest --all-targets @locked -- -D warnings 2>&1 |
             Tee-Object -FilePath ci-logs/windows/cargo-clippy.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust unit tests (exact count)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Run the bin unit tests (main.rs + isolation.rs). The
+          # AppContainer adversarial test is excluded here -- it
+          # needs the probe binary and runs in its own K3 step below.
+          # Exact-count assertion: parse the libtest summary lines
+          # and require the precise passed/failed/filtered numbers,
+          # never a substring match ('1 passed' also matches
+          # '11 passed', and a filter matching nothing exits 0).
+          # EXPECTED: 18 #[test] fns on Windows (11 main + 7
+          # isolation) minus 1 skipped adversarial = 17 passed,
+          # 1 filtered out. Update this count when adding tests.
+          cargo test --manifest-path validation/batch-01/spikes/desktop-shell/src-tauri/Cargo.toml --locked --bin agentoria-validation -- --skip isolation::tests::appcontainer_adversarial_matrix 2>&1 |
+            Tee-Object -FilePath ci-logs/windows/cargo-unit-tests.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $log = Get-Content -Raw ci-logs/windows/cargo-unit-tests.log
+          $summaries = [regex]::Matches($log, '(?m)^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out')
+          if ($summaries.Count -eq 0) {
+            Write-Error 'No libtest summary line found; unit tests did not run'
+            exit 1
+          }
+          $passed = ($summaries | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum
+          $failed = ($summaries | ForEach-Object { [int]$_.Groups[2].Value } | Measure-Object -Sum).Sum
+          $filtered = ($summaries | ForEach-Object { [int]$_.Groups[4].Value } | Measure-Object -Sum).Sum
+          "rust unit tests: passed=$passed failed=$failed filtered=$filtered" |
+            Tee-Object -FilePath ci-logs/windows/cargo-unit-tests-count.txt
+          if ($passed -ne 17 -or $failed -ne 0 -or $filtered -ne 1) {
+            Write-Error "Exact Rust unit-test count mismatch: passed=$passed (want 17) failed=$failed (want 0) filtered=$filtered (want 1)"
+            exit 1
+          }
 
       - name: Install pinned tauri-cli
         shell: pwsh
@@ -352,10 +457,28 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           rustc --edition 2021 -O validation/batch-01/spikes/desktop-shell/src-tauri/tests/probe.rs -o $env:RUNNER_TEMP/probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:AGENTORIA_PROBE_EXE = "$env:RUNNER_TEMP/probe.exe"
-          cargo test --manifest-path validation/batch-01/spikes/desktop-shell/src-tauri/Cargo.toml --locked appcontainer_adversarial_matrix -- --nocapture 2>&1 |
+          # --exact with the full test path: a substring filter could
+          # match a different/renamed test, and cargo test exits 0
+          # when a filter matches NOTHING. Require exactly 1 passed.
+          cargo test --manifest-path validation/batch-01/spikes/desktop-shell/src-tauri/Cargo.toml --locked -- --exact --nocapture isolation::tests::appcontainer_adversarial_matrix 2>&1 |
             Tee-Object -FilePath ci-logs/windows/appcontainer-adversarial.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Exact-count parse of the libtest summary (not a substring
+          # search: '1 passed' would also match '11 passed').
+          $log = Get-Content -Raw ci-logs/windows/appcontainer-adversarial.log
+          $summaries = [regex]::Matches($log, '(?m)^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out')
+          if ($summaries.Count -eq 0) {
+            Write-Error 'K3: no libtest summary line; exact test did not run'
+            exit 1
+          }
+          $passed = ($summaries | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Sum).Sum
+          $failed = ($summaries | ForEach-Object { [int]$_.Groups[2].Value } | Measure-Object -Sum).Sum
+          if ($passed -ne 1 -or $failed -ne 0) {
+            Write-Error "K3 exact test count mismatch: passed=$passed (want 1) failed=$failed (want 0)"
+            exit 1
+          }
 
       - name: WebView2 runtime presence (K2)
         shell: pwsh
