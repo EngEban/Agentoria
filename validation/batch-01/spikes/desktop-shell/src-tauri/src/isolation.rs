@@ -98,8 +98,8 @@ mod windows_impl {
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
         InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
         UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-        STARTUPINFOEXW,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROCESS_INFORMATION, STARTUPINFOEXW,
     };
 
     const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x00020009;
@@ -251,14 +251,17 @@ mod windows_impl {
                 ptr::null(),
                 ptr::null(),
                 0, // inherit NO handles
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT,
                 env.as_ptr() as *const _,
                 cwd.as_ptr(),
                 &si.StartupInfo,
                 &mut pi,
             );
             if ok == 0 {
-                return Err(err("CreateProcessW(AppContainer)"));
+                return Err(IsolationError(format!("CreateProcessW(AppContainer) failed: {} (env keys: AGENTORIA_ISOLATED,PATH,SystemRoot,TEMP,TMP,WINDIR)", std::io::Error::last_os_error())));
             }
             let process = OwnedHandle(pi.hProcess);
             let thread = OwnedHandle(pi.hThread);
@@ -371,12 +374,20 @@ mod windows_impl {
 
     fn build_env_block(workspace: &std::path::Path) -> Vec<u16> {
         let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let entries = [
+        // Windows requires the block sorted alphabetically
+        // (case-insensitive) and CREATE_UNICODE_ENVIRONMENT for a
+        // UTF-16 block; without either, CreateProcessW fails with
+        // ERROR_ENVVAR_NOT_FOUND (203). Allowlist only: no inherited
+        // credentials/tokens; PATH is system dirs only.
+        let mut entries = vec![
+            "AGENTORIA_ISOLATED=1".to_string(),
+            format!("PATH={sysroot}\\system32;{sysroot}"),
             format!("SystemRoot={sysroot}"),
             format!("TEMP={}", workspace.display()),
             format!("TMP={}", workspace.display()),
-            "AGENTORIA_ISOLATED=1".to_string(),
+            format!("WINDIR={sysroot}"),
         ];
+        entries.sort_by_key(|e| e.to_ascii_lowercase());
         let mut block: Vec<u16> = Vec::new();
         for e in entries {
             block.extend(e.encode_utf16());
