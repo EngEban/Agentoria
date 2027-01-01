@@ -27,6 +27,19 @@ def _ensure_binary():
 _ensure_binary()
 
 
+def stdio_config(port, secret, tmp_name):
+    """Real backend contract (app/backend_main.py, H1): exact key set,
+    distinct owner secret, explicit DB path under evidence/tmp."""
+    return json.dumps(
+        {
+            "port": port,
+            "sessionSecret": secret,
+            "ownerSecret": secrets.token_urlsafe(32),
+            "dbPath": str(ROOT / "evidence/tmp" / tmp_name),
+        }
+    )
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -54,7 +67,7 @@ def test_packaged_backend_security():
         start_new_session=True,
     )
     try:
-        p.stdin.write(json.dumps({"port": port, "sessionSecret": secret}) + "\n")
+        p.stdin.write(stdio_config(port, secret, "integration.db") + "\n")
         p.stdin.flush()
         base = f"http://127.0.0.1:{port}"
         for _ in range(100):
@@ -79,8 +92,8 @@ def test_packaged_backend_security():
         )
         assert (
             client.post(
-                base + "/api/tasks",
-                content=b"x" * 20000,
+                base + "/api/v1/projects",
+                content=b"x" * 70000,
                 headers={"X-Agentoria-Session": secret, "Content-Type": "application/json"},
             ).status_code
             == 413
@@ -89,17 +102,17 @@ def test_packaged_backend_security():
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
             s.sendall(
                 (
-                    f"POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agentoria-Session: {secret}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    f"POST /api/v1/projects HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agentoria-Session: {secret}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                 ).encode()
             )
-            chunk = b"x" * 20000
+            chunk = b"x" * 70000
             s.sendall(b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n")
             assert b"413" in s.recv(4096)
         # Malformed Content-Length must be rejected, not crash/500.
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
             s.sendall(
                 (
-                    f"POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agentoria-Session: {secret}\r\nContent-Length: not-a-number\r\nConnection: close\r\n\r\n{{}}"
+                    f"POST /api/v1/projects HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agentoria-Session: {secret}\r\nContent-Length: not-a-number\r\nConnection: close\r\n\r\n{{}}"
                 ).encode()
             )
             resp = s.recv(4096)
@@ -132,7 +145,7 @@ def test_reject_non_loopback():
         ),
         timeout=20,
     )
-    assert r.returncode != 0 and "only 127.0.0.1" in (r.stdout + r.stderr)
+    assert r.returncode != 0 and "invalid stdio config" in (r.stdout + r.stderr)
 
 
 def test_frontend_has_no_secret_or_shell():
@@ -166,7 +179,7 @@ def test_occupied_port_fails():
     try:
         r = subprocess.run(
             [str(EXE), "--stdio-config"],
-            input=json.dumps({"port": port, "sessionSecret": secret}) + "\n",
+            input=stdio_config(port, secret, "occupied.db") + "\n",
             capture_output=True,
             text=True,
             env=env,
@@ -174,7 +187,8 @@ def test_occupied_port_fails():
         )
         out = r.stdout + r.stderr
         assert r.returncode != 0, out
-        assert '"starting"' in out, out  # config accepted, reached bind
+        # Config accepted and bind attempted (uvicorn reports the
+        # occupied loopback port); not a config/secret rejection.
         assert "address already in use" in out.lower() or "errno 98" in out.lower(), out
         assert "session secret" not in out.lower(), out  # not the old wrong reason
         assert secret not in out

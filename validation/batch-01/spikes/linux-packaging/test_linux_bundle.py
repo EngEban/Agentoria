@@ -63,6 +63,17 @@ def test_bundle_extract_start_filesystem_presence_across_restart(tmp_path):
     port = s.getsockname()[1]
     s.close()
     secret = secrets.token_urlsafe(32)
+    owner_secret = secrets.token_urlsafe(32)
+    # Real backend contract (app/backend_main.py): exact key set with
+    # distinct session/owner secrets and an explicit DB path (H1).
+    config = json.dumps(
+        {
+            "port": port,
+            "sessionSecret": secret,
+            "ownerSecret": owner_secret,
+            "dbPath": str(base / "data/agentoria.db"),
+        }
+    )
     data = base / "data/state.txt"
     data.write_text("persist-me")
     p = subprocess.Popen(
@@ -80,13 +91,14 @@ def test_bundle_extract_start_filesystem_presence_across_restart(tmp_path):
         start_new_session=True,
     )
     try:
-        p.stdin.write(json.dumps({"port": port, "sessionSecret": secret}) + "\n")
+        p.stdin.write(config + "\n")
         p.stdin.flush()
         ok = False
         for _ in range(100):
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
-                    ok = json.loads(r.read())["status"] == "ok"
+                    body = json.loads(r.read())
+                    ok = body["status"] == "ok" and body.get("service") == "agentoria-control-plane"
                 if ok:
                     break
             except Exception:
@@ -122,7 +134,7 @@ def test_bundle_extract_start_filesystem_presence_across_restart(tmp_path):
         start_new_session=True,
     )
     try:
-        p2.stdin.write(json.dumps({"port": port, "sessionSecret": secret}) + "\n")
+        p2.stdin.write(config + "\n")
         p2.stdin.flush()
         ok = False
         for _ in range(100):
@@ -130,7 +142,8 @@ def test_bundle_extract_start_filesystem_presence_across_restart(tmp_path):
                 break
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
-                    ok = json.loads(r.read())["status"] == "ok"
+                    body = json.loads(r.read())
+                    ok = body["status"] == "ok" and body.get("service") == "agentoria-control-plane"
                 if ok:
                     break
             except Exception:

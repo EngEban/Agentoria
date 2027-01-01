@@ -8,6 +8,82 @@
 //! Linux boundary is implemented and proven.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Correct Windows command-line quoting (CommandLineToArgvW rules).
+/// The previous quote() dropped empty arguments, did not quote tabs,
+/// and did not double backslashes before a quote / at the end, so an
+/// argument like `a b\` or `x\"y` changed meaning (argument splitting
+/// / injection into the workload command line).
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                // 2n+1 backslashes: n literal pairs + escaping this quote.
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    // Trailing backslashes would escape the closing quote: double them.
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Per-workload AppContainer profile name. A single shared profile
+/// (the old `Agentoria.Workload`) meant every workload shared one SID:
+/// ACL grants for one workspace were grants to ALL workloads, past and
+/// future, and were never revoked. Each launch now gets a unique
+/// profile/SID, its ACL grants are revoked and the profile deleted
+/// when the handle drops. Name stays within AppContainer limits
+/// (<=64 chars, alphanumerics and dots).
+pub fn workload_profile_name(pid: u32, counter: u64, nanos: u128) -> String {
+    format!("Agentoria.Workload.{pid:x}.{counter:x}.{nanos:x}")
+}
+
+/// Least-privilege workspace ACL mask (H7). The old grant used
+/// FILE_ALL_ACCESS (0x001f_01ff), which includes WRITE_DAC and
+/// WRITE_OWNER: the workload could rewrite the workspace DACL itself
+/// (e.g. grant its SID access that survives profile cleanup, or deny
+/// the owner). A workload only needs to read/write/execute/delete
+/// inside its workspace:
+/// FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE |
+/// DELETE | FILE_DELETE_CHILD. WRITE_DAC (0x0004_0000) and
+/// WRITE_OWNER (0x0008_0000) are deliberately absent.
+pub const WORKSPACE_ACCESS_MASK: u32 = 0x0012_0089 | 0x0012_0116 | 0x0012_00a0 | 0x0001_0000 | 0x40;
+
+/// Ancestor grant: traverse only (FILE_TRAVERSE | SYNCHRONIZE) --
+/// reach the workspace without listing or reading ancestor contents.
+pub const ANCESTOR_TRAVERSE_MASK: u32 = 0x0010_0000 | 0x20;
+
+/// Ancestors that receive a traverse grant, nearest first. The drive
+/// root (``C:\`` / ``/``) is excluded when the workspace is below it
+/// (H7): granting even traverse on the root touches every workload's
+/// path, and the root DACL already permits traversal in the default
+/// Windows layout. A workspace that IS a direct child of the root
+/// therefore gets no ancestor grant at all.
+pub fn ancestors_to_grant(workspace: &Path) -> Vec<std::path::PathBuf> {
+    workspace
+        .ancestors()
+        .skip(1)
+        .filter(|ancestor| ancestor.parent().is_some())
+        .map(|ancestor| ancestor.to_path_buf())
+        .collect()
+}
 
 #[derive(Debug)]
 pub struct IsolationError(pub String);
@@ -30,10 +106,17 @@ pub struct WorkloadSpec {
 
 pub struct WorkloadHandle {
     pub pid: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    deadline: Instant,
+    timeout_ms: u32,
     #[cfg(windows)]
     process: windows_impl::OwnedHandle,
     #[cfg(windows)]
     job: windows_impl::OwnedHandle,
+    #[cfg(windows)]
+    profile_name: String,
+    #[cfg(windows)]
+    granted: Vec<(PathBuf, u32)>,
 }
 
 impl WorkloadHandle {
@@ -41,20 +124,73 @@ impl WorkloadHandle {
         #[cfg(windows)]
         windows_impl::terminate_job(&self.job);
     }
-    pub fn wait_timeout(&self, _ms: u32) -> Result<Option<u32>, IsolationError> {
+    /// Wait at most `ms` (0 = until the workload deadline), but never
+    /// past the spec timeout: `timeout_ms` is enforced, not advisory.
+    /// On deadline expiry the job is terminated and an error returned;
+    /// a workload cannot run unbounded because a caller waited forever
+    /// (the old wait_timeout(0) waited INFINITE).
+    pub fn wait_timeout(&self, ms: u32) -> Result<Option<u32>, IsolationError> {
         #[cfg(windows)]
         {
-            windows_impl::wait(&self.process, _ms)
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.terminate();
+                let _ = windows_impl::wait(&self.process, 5000);
+                return Err(IsolationError(format!(
+                    "workload timed out after {} ms; terminated",
+                    self.timeout_ms
+                )));
+            }
+            let effective = if ms == 0 {
+                remaining
+            } else {
+                std::time::Duration::from_millis(u64::from(ms)).min(remaining)
+            };
+            let result = windows_impl::wait(
+                &self.process,
+                u32::try_from(effective.as_millis()).unwrap_or(u32::MAX),
+            )?;
+            if result.is_none() && Instant::now() >= self.deadline {
+                self.terminate();
+                let _ = windows_impl::wait(&self.process, 5000);
+                return Err(IsolationError(format!(
+                    "workload timed out after {} ms; terminated",
+                    self.timeout_ms
+                )));
+            }
+            Ok(result)
         }
         #[cfg(not(windows))]
         {
+            let _ = ms;
             Err(IsolationError("unsupported platform".into()))
         }
+    }
+
+    pub fn wait(&self) -> Result<Option<u32>, IsolationError> {
+        self.wait_timeout(self.timeout_ms)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WorkloadHandle {
+    fn drop(&mut self) {
+        // Terminate the tree, reap bounded, then revoke this workload's
+        // ACL grants and delete its unique AppContainer profile so no
+        // grant outlives the workload that needed it.
+        self.terminate();
+        let _ = windows_impl::wait(&self.process, 5000);
+        windows_impl::cleanup_profile(&self.profile_name, &self.granted);
     }
 }
 
 /// Launch untrusted workload under OS isolation or refuse.
 pub fn launch_isolated(spec: &WorkloadSpec) -> Result<WorkloadHandle, IsolationError> {
+    if spec.timeout_ms == 0 || spec.timeout_ms > 3_600_000 {
+        return Err(IsolationError(
+            "timeout_ms must be in 1..=3600000 (no unbounded workload)".into(),
+        ));
+    }
     #[cfg(windows)]
     {
         windows_impl::launch(spec)
@@ -138,22 +274,27 @@ pub fn env_block(entries: &[String]) -> Vec<u16> {
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{env_block, env_entries, IsolationError, WorkloadHandle, WorkloadSpec};
+    use super::{
+        ancestors_to_grant, env_block, env_entries, quote_windows_arg, workload_profile_name,
+        IsolationError, WorkloadHandle, WorkloadSpec, ANCESTOR_TRAVERSE_MASK,
+        WORKSPACE_ACCESS_MASK,
+    };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
     use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-        SE_FILE_OBJECT,
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+        EXPLICIT_ACCESS_W, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::Isolation::{
-        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
-        GetAppContainerFolderPath,
+        CreateAppContainerProfile, DeleteAppContainerProfile,
+        DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
     };
     use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES};
-    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -170,7 +311,6 @@ mod windows_impl {
     };
 
     const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x00020009;
-    const INFINITE: u32 = 0xFFFF_FFFF;
 
     pub struct OwnedHandle(pub HANDLE);
     impl Drop for OwnedHandle {
@@ -196,7 +336,7 @@ mod windows_impl {
     }
 
     pub fn wait(process: &OwnedHandle, ms: u32) -> Result<Option<u32>, IsolationError> {
-        let r = unsafe { WaitForSingleObject(process.0, if ms == 0 { INFINITE } else { ms }) };
+        let r = unsafe { WaitForSingleObject(process.0, ms) }; // ms==0 is a poll, never INFINITE
         if r == WAIT_OBJECT_0 {
             let mut code = 0u32;
             if unsafe { GetExitCodeProcess(process.0, &mut code) } == 0 {
@@ -208,13 +348,65 @@ mod windows_impl {
         }
     }
 
+    /// Revoke every ACL grant made for a workload profile and delete
+    /// the profile. Best-effort but always attempted (Drop / failure
+    /// paths); a leftover unique profile grants access to nobody else
+    /// because its SID is never reused for another workload.
+    pub fn cleanup_profile(profile_name: &str, granted: &[(PathBuf, u32)]) {
+        unsafe {
+            let name = wide(OsStr::new(profile_name));
+            let mut sid: PSID = ptr::null_mut();
+            if DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) >= 0
+                && !sid.is_null()
+            {
+                for (path, inheritance) in granted {
+                    let _ = revoke_acl(path, sid, *inheritance);
+                }
+                FreeSid(sid);
+            }
+            let _ = DeleteAppContainerProfile(name.as_ptr());
+        }
+    }
+
+    struct ProfileGuard {
+        name: String,
+        granted: Vec<(PathBuf, u32)>,
+        armed: bool,
+    }
+    impl Drop for ProfileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                cleanup_profile(&self.name, &self.granted);
+            }
+        }
+    }
+
     pub fn launch(spec: &WorkloadSpec) -> Result<WorkloadHandle, IsolationError> {
         if !spec.workspace.is_dir() {
             return Err(IsolationError("workspace is not a directory".into()));
         }
+        // Reparse-point check (H7): if the workspace or any ancestor
+        // is a junction/symlink, the ACL grant would land on (or be
+        // traversed through) the link target outside the intended
+        // workspace, silently widening the boundary. Refuse before
+        // creating a profile or touching any DACL.
+        reject_reparse_points(&spec.workspace)?;
         unsafe {
-            // AppContainer profile (idempotent-ish: derive SID if exists).
-            let name = wide(OsStr::new("Agentoria.Workload"));
+            // Per-workload AppContainer profile: unique name/SID per
+            // launch (never the old shared profile, whose ACL grants
+            // accumulated across workloads). Creation failure is
+            // fail-closed; we never derive/reuse an existing profile.
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let profile_name = workload_profile_name(
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst),
+                nanos,
+            );
+            let name = wide(OsStr::new(&profile_name));
             let display = wide(OsStr::new("Agentoria Workload"));
             let desc = wide(OsStr::new("Isolated untrusted agent workload"));
             let mut sid: PSID = ptr::null_mut();
@@ -227,23 +419,30 @@ mod windows_impl {
                 &mut sid,
             );
             if hr < 0 || sid.is_null() {
-                // Profile may already exist: derive its SID.
-                let hr2 = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
-                if hr2 < 0 || sid.is_null() {
-                    return Err(IsolationError(format!(
-                        "AppContainer profile unavailable (hr={hr:#x}/{hr2:#x})"
-                    )));
-                }
+                return Err(IsolationError(format!(
+                    "AppContainer profile creation failed (hr={hr:#x}); refusing reuse"
+                )));
             }
             let sid_guard = SidGuard(sid);
+            // Any failure below revokes grants + deletes the profile.
+            let mut profile_guard = ProfileGuard {
+                name: profile_name.clone(),
+                granted: Vec::new(),
+                armed: true,
+            };
 
             // Grant workspace access, plus traverse-only on ancestors:
             // AppContainer cannot reach a workspace under a private profile
             // temp dir otherwise (CreateProcess fails access-denied).
             // Traverse does not permit listing/reading ancestor contents.
+            // Grants are recorded so they can be revoked on drop/failure.
             grant_workspace(&spec.workspace, sid)?;
-            for anc in spec.workspace.ancestors().skip(1) {
-                grant_acl(anc, sid, 0x0010_0020, 0)?; // SYNCHRONIZE|FILE_TRAVERSE
+            profile_guard.granted.push((spec.workspace.clone(), 3));
+            // Traverse-only on ancestors below the drive root (H7):
+            // no grant on the root itself, no list/read anywhere.
+            for anc in ancestors_to_grant(&spec.workspace) {
+                grant_acl(&anc, sid, ANCESTOR_TRAVERSE_MASK, 0)?;
+                profile_guard.granted.push((anc, 0));
             }
 
             // Job Object with limits, kill-on-close.
@@ -298,29 +497,22 @@ mod windows_impl {
             }
 
             // Environment allowlist only (no inherited credentials/tokens),
-            // but it MUST carry the AppContainer profile variables
-            // (LOCALAPPDATA/TEMP/TMP under <profile>\AC): an explicit
-            // lpEnvironment replaces the profile environment Windows
-            // would synthesize, and omitting them fails CreateProcessW
-            // with ERROR_ENVVAR_NOT_FOUND (203). See env_entries.
+            // including documented AppContainer profile variables; omitting
+            // them fails CreateProcessW with ERROR_ENVVAR_NOT_FOUND (203).
             let profile_ac = appcontainer_ac_folder(sid)?;
-            let _ = std::fs::create_dir_all(profile_ac.join("Temp"));
+            std::fs::create_dir_all(profile_ac.join("Temp"))
+                .map_err(|e| IsolationError(format!("create profile Temp: {e}")))?;
             let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-            let entries = env_entries(
+            let env = env_block(&env_entries(
                 &sysroot,
                 &profile_ac.to_string_lossy(),
                 &spec.workspace.to_string_lossy(),
-            );
-            let env_keys: Vec<&str> = entries
-                .iter()
-                .map(|e| e.split('=').next().unwrap_or(""))
-                .collect();
-            let env = env_block(&entries);
+            ));
             let exe = wide(spec.executable.as_os_str());
-            let mut cmdline = quote(&spec.executable.to_string_lossy());
+            let mut cmdline = quote_windows_arg(&spec.executable.to_string_lossy());
             for a in &spec.args {
                 cmdline.push(' ');
-                cmdline.push_str(&quote(a));
+                cmdline.push_str(&quote_windows_arg(a));
             }
             let mut cmdline_w = wide(OsStr::new(&cmdline));
             let cwd = wide(spec.workspace.as_os_str());
@@ -345,17 +537,9 @@ mod windows_impl {
                 &mut pi,
             );
             if ok == 0 {
-                let flags = CREATE_SUSPENDED
-                    | CREATE_NO_WINDOW
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | EXTENDED_STARTUPINFO_PRESENT;
                 return Err(IsolationError(format!(
-                    "CreateProcessW(AppContainer) failed: {} (flags={flags:#x}, env keys: {}, profile_ac={}, exe={}, cwd={})",
-                    std::io::Error::last_os_error(),
-                    env_keys.join(","),
-                    profile_ac.display(),
-                    spec.executable.display(),
-                    spec.workspace.display()
+                    "CreateProcessW(AppContainer) failed: {} (env: profile allowlist)",
+                    std::io::Error::last_os_error()
                 )));
             }
             let process = OwnedHandle(pi.hProcess);
@@ -371,10 +555,16 @@ mod windows_impl {
             }
             drop(attr_guard);
             drop(sid_guard);
+            profile_guard.armed = false;
             Ok(WorkloadHandle {
                 pid: pi.dwProcessId,
+                deadline: Instant::now()
+                    + std::time::Duration::from_millis(u64::from(spec.timeout_ms)),
+                timeout_ms: spec.timeout_ms,
                 process,
                 job,
+                profile_name,
+                granted: profile_guard.granted.clone(),
             })
         }
     }
@@ -392,11 +582,41 @@ mod windows_impl {
         }
     }
 
+    fn reject_reparse_points(workspace: &std::path::Path) -> Result<(), IsolationError> {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        const REPARSE: u32 = 0x400;
+        for path in std::iter::once(workspace).chain(workspace.ancestors().skip(1)) {
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|e| IsolationError(format!("cannot stat {}: {e}", path.display())))?;
+            if metadata.file_type().is_symlink() || metadata.file_attributes() & REPARSE != 0 {
+                return Err(IsolationError(format!(
+                    "workspace path contains a reparse point: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn grant_workspace(
         workspace: &std::path::Path,
         sid: PSID,
     ) -> Result<(), IsolationError> {
-        grant_acl(workspace, sid, FILE_ALL_ACCESS, 3)
+        // Least privilege (H7): never FILE_ALL_ACCESS -- see
+        // WORKSPACE_ACCESS_MASK. Inheritance 3 = OBJECT_INHERIT |
+        // CONTAINER_INHERIT so files/subdirs the workload creates
+        // are covered by the same bounded mask.
+        grant_acl(workspace, sid, WORKSPACE_ACCESS_MASK, 3)
+    }
+
+    unsafe fn revoke_acl(
+        path: &std::path::Path,
+        sid: PSID,
+        inheritance: u32,
+    ) -> Result<(), IsolationError> {
+        // REVOKE_ACCESS (4): remove this trustee's entries.
+        set_acl_mode(path, sid, 0, inheritance, 4)
     }
 
     unsafe fn grant_acl(
@@ -405,13 +625,23 @@ mod windows_impl {
         permissions: u32,
         inheritance: u32,
     ) -> Result<(), IsolationError> {
+        set_acl_mode(path, sid, permissions, inheritance, 1) // GRANT_ACCESS
+    }
+
+    unsafe fn set_acl_mode(
+        path: &std::path::Path,
+        sid: PSID,
+        permissions: u32,
+        inheritance: u32,
+        mode: i32,
+    ) -> Result<(), IsolationError> {
         use windows_sys::Win32::Security::Authorization::{
-            GRANT_ACCESS, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+            TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         };
         use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
         let mut ea: EXPLICIT_ACCESS_W = std::mem::zeroed();
         ea.grfAccessPermissions = permissions;
-        ea.grfAccessMode = GRANT_ACCESS;
+        ea.grfAccessMode = mode;
         ea.grfInheritance = inheritance;
         ea.Trustee = TRUSTEE_W {
             pMultipleTrustee: ptr::null_mut(),
@@ -505,14 +735,6 @@ mod windows_impl {
             Ok(folder.join("AC"))
         }
     }
-
-    fn quote(s: &str) -> String {
-        if s.contains(' ') || s.contains('"') {
-            format!("\"{}\"", s.replace('"', "\\\""))
-        } else {
-            s.to_string()
-        }
-    }
 }
 
 #[cfg(test)]
@@ -559,6 +781,81 @@ mod tests {
         assert!(!entries
             .iter()
             .any(|e| e.contains("SECRET") || e.contains("TOKEN")));
+    }
+
+    #[test]
+    fn windows_arg_quoting_is_commandlinetoargvw_correct() {
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        assert_eq!(quote_windows_arg(r"C:\path\file"), r"C:\path\file");
+        assert_eq!(quote_windows_arg("a b"), "\"a b\"");
+        assert_eq!(quote_windows_arg("a\tb"), "\"a\tb\"");
+        assert_eq!(quote_windows_arg("a\"b"), "\"a\\\"b\"");
+        // Trailing backslash must not escape the closing quote.
+        assert_eq!(quote_windows_arg("a b\\"), "\"a b\\\\\"");
+        assert_eq!(quote_windows_arg("a b\\\"c"), "\"a b\\\\\\\"c\"");
+    }
+
+    #[test]
+    fn workload_profile_names_are_unique_and_bounded() {
+        let a = workload_profile_name(1234, 0, 999);
+        let b = workload_profile_name(1234, 1, 999);
+        assert_ne!(a, b);
+        assert!(a.len() <= 64);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'));
+    }
+
+    #[test]
+    fn workspace_acl_mask_is_least_privilege() {
+        // H7: no WRITE_DAC / WRITE_OWNER, not FILE_ALL_ACCESS, but
+        // read/write/execute/delete inside the workspace still work.
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
+        const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+        assert_eq!(WORKSPACE_ACCESS_MASK & WRITE_DAC, 0);
+        assert_eq!(WORKSPACE_ACCESS_MASK & WRITE_OWNER, 0);
+        assert_ne!(WORKSPACE_ACCESS_MASK, FILE_ALL_ACCESS);
+        assert_eq!(WORKSPACE_ACCESS_MASK & 0x1, 0x1); // FILE_READ_DATA
+        assert_eq!(WORKSPACE_ACCESS_MASK & 0x2, 0x2); // FILE_WRITE_DATA
+        assert_eq!(WORKSPACE_ACCESS_MASK & 0x20, 0x20); // FILE_EXECUTE
+        assert_eq!(WORKSPACE_ACCESS_MASK & 0x0001_0000, 0x0001_0000); // DELETE
+                                                                      // Ancestors: traverse only, no read/list/write bits.
+        assert_eq!(ANCESTOR_TRAVERSE_MASK, 0x0010_0020);
+    }
+
+    #[test]
+    fn ancestor_grants_skip_drive_root() {
+        // H7: the root itself never receives a grant.
+        #[cfg(windows)]
+        {
+            let granted = ancestors_to_grant(Path::new(r"C:\a\b\ws"));
+            assert_eq!(
+                granted,
+                vec![PathBuf::from(r"C:\a\b"), PathBuf::from(r"C:\a")]
+            );
+            assert!(ancestors_to_grant(Path::new(r"C:\ws")).is_empty());
+        }
+        #[cfg(not(windows))]
+        {
+            let granted = ancestors_to_grant(Path::new("/a/b/ws"));
+            assert_eq!(granted, vec![PathBuf::from("/a/b"), PathBuf::from("/a")]);
+            assert!(ancestors_to_grant(Path::new("/ws")).is_empty());
+        }
+    }
+
+    #[test]
+    fn zero_or_unbounded_timeout_is_refused() {
+        for timeout_ms in [0, 3_600_001] {
+            let spec = WorkloadSpec {
+                executable: PathBuf::from("probe"),
+                args: vec![],
+                workspace: std::env::temp_dir(),
+                memory_limit_bytes: 64 * 1024 * 1024,
+                max_processes: 1,
+                timeout_ms,
+            };
+            assert!(launch_isolated(&spec).is_err());
+        }
     }
 
     #[test]

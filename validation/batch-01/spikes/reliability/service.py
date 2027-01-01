@@ -98,10 +98,15 @@ def _valid_key(key, required=False):
 
 
 def _valid_now(now):
-    if isinstance(now, (int, float)) and not isinstance(now, bool) and now - time.time() > 300:
-        raise ValueError("now outside allowed clock skew")
+    """Caller-supplied `now` must be near the wall clock in BOTH
+    directions. Rejecting only the future (the old check) let a stale
+    worker pass a past `now` and resurrect its expired lease for
+    register/save/renew; a far-future `now` could expire others'
+    leases/holds. `now` is a clock-skew tolerance, not time travel."""
     if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
         raise ValueError("now must be finite")
+    if abs(now - time.time()) > 300:
+        raise ValueError("now outside allowed clock skew")
 
 
 # Lease/TTL ceilings (01R.7 L1): an unbounded positive TTL (e.g. 10^9 s)
@@ -775,15 +780,59 @@ class Store:
             ):
                 raise StaleWorker("stale, expired, or non-owning worker")
             existing = conn.execute(
-                text("SELECT payload_hash FROM tool_results WHERE job_id=:j AND tool_key=:k"),
+                text(
+                    "SELECT payload_hash, status, resolved_status, resolved_output "
+                    "FROM tool_results WHERE job_id=:j AND tool_key=:k"
+                ),
                 {"j": jid, "k": tool_key},
             ).first()
             if existing is not None:
-                if existing[0] != payload_hash:
-                    raise IdempotencyConflict(
-                        f"tool key {tool_key!r} for job {jid} reused with different request/result"
+                if existing[0] == payload_hash:
+                    return "replayed"
+                # begin_tool_operation recorded intent as 'unknown' with
+                # payload hash([request_hash, 'unknown', '']). Completing
+                # that same operation (same request_hash, now a final
+                # status) must succeed -- the old code conflicted every
+                # completion, so intent-first recording made the normal
+                # path unusable. Completion is stored as the resolution
+                # (original row preserved, M6), verified against the
+                # intent hash so a different request cannot complete it.
+                intent_hash = hashlib.sha256(
+                    json.dumps([request_hash, "unknown", ""]).encode()
+                ).hexdigest()
+                if (
+                    existing[1] == "unknown"
+                    and existing[0] == intent_hash
+                    and status in ("succeeded", "failed")
+                ):
+                    if existing[2] is not None:
+                        if (existing[2], existing[3] or "") == (status, output):
+                            return "replayed"
+                        raise IdempotencyConflict(
+                            f"tool key {tool_key!r} for job {jid} already completed differently"
+                        )
+                    r = conn.execute(
+                        text(
+                            "UPDATE tool_results SET resolved_status=:s, resolved_output=:o, "
+                            "resolution_evidence=:e, resolved_at=:t "
+                            "WHERE job_id=:j AND tool_key=:k AND status='unknown' "
+                            "AND resolved_status IS NULL"
+                        ),
+                        {
+                            "s": status,
+                            "o": output,
+                            "e": "worker completion of begin_tool_operation intent",
+                            "t": now,
+                            "j": jid,
+                            "k": tool_key,
+                        },
                     )
-                return "replayed"
+                    if r.rowcount != 1:
+                        raise IdempotencyConflict("tool operation completed concurrently")
+                    return "recorded"
+                raise IdempotencyConflict(
+                    f"tool key {tool_key!r} for job {jid} reused with different request/result"
+                )
             conn.execute(
                 text(
                     "INSERT INTO tool_results (id, job_id, tool_key, payload_hash, status, output) "

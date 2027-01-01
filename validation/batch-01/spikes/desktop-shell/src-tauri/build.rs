@@ -26,11 +26,13 @@ fn main() {
     }
     generate_icons_if_missing(&manifest_dir.join("icons"));
 
-    tauri_build::try_build(
-        tauri_build::Attributes::new().app_manifest(
-            tauri_build::AppManifest::new().commands(&["app_info", "backend_status"]),
-        ),
-    )
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "app_info",
+            "backend_status",
+            "control_plane_request",
+        ]),
+    ))
     .expect("failed to build Tauri app manifest");
 }
 

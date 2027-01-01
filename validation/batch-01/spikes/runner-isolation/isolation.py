@@ -213,8 +213,59 @@ BACKUP_SUFFIXES = (
 )
 
 
+# Unicode confusable skeleton: Cyrillic/Greek lookalikes that render
+# like Latin letters (ѕecret, раssword, tоken) must not slip past the
+# credential-phrase check just because _compact drops non-[a-z0-9].
+# Combining marks and zero-width/format characters are stripped too
+# (se\u0301cret, sec\u200bret), and accented Latin folds to its base.
+_CONFUSABLES = {
+    "а": "a",
+    "е": "e",
+    "о": "o",
+    "р": "p",
+    "с": "c",
+    "у": "y",
+    "х": "x",
+    "к": "k",
+    "м": "m",
+    "н": "h",
+    "т": "t",
+    "в": "b",
+    "ѕ": "s",
+    "і": "i",
+    "ј": "j",
+    "һ": "h",
+    "ԁ": "d",
+    "ɡ": "g",
+    "ο": "o",
+    "α": "a",
+    "ε": "e",
+    "ι": "i",
+    "κ": "k",
+    "ν": "v",
+    "ρ": "p",
+    "τ": "t",
+    "υ": "u",
+    "χ": "x",
+    "ω": "w",
+    "ß": "ss",
+    "ı": "i",
+    "ł": "l",
+    "ø": "o",
+    "đ": "d",
+}
+
+
+def _skeleton(name: str) -> str:
+    name = _ud.normalize("NFKC", name).casefold()
+    name = "".join(_CONFUSABLES.get(c, c) for c in name)
+    # NFKD then drop combining marks (accents) and format/zero-width chars.
+    name = _ud.normalize("NFKD", name)
+    return "".join(c for c in name if not _ud.combining(c) and _ud.category(c) != "Cf")
+
+
 def _normalize_component(name: str) -> str:
-    name = _ud.normalize("NFKC", name).casefold().strip()
+    name = _skeleton(name).strip()
     return name.rstrip(". ")  # Windows trailing dot/space equivalence
 
 
@@ -273,8 +324,45 @@ def _core_name_is_excluded(name: str, from_strip: bool = False) -> bool:
     # keyboard.py, monkey.json, or code files like token.py/key.py --
     # when reached by stripping an extension, a bare stem with no data
     # extension of its own does not count).
-    data_ext = ext in ("json", "yaml", "yml", "txt", "toml", "ini", "dat", "sql", "")
+    data_ext = ext in (
+        "json",
+        "yaml",
+        "yml",
+        "txt",
+        "toml",
+        "ini",
+        "dat",
+        "sql",
+        "md",
+        "csv",
+        "log",
+        "",
+    )
     if data_ext and not (from_strip and not dot):
+        # Compound credential-bearing data names (H9): the bare-stem
+        # list below only caught exact stems (bearer.txt, session.json,
+        # totp.txt), so my-bearer.txt / session-data.json /
+        # recovery-codes.txt / admin-pwd.txt seeded. Match whole
+        # separator-delimited segments of the stem, plus the compacted
+        # phrases that survive separator removal (bearertoken,
+        # recoverycodes, pwdfile). Data extensions only: same-named
+        # code files (session.py, recovery.py, pwd.py) still seed.
+        segments = [s for s in _re.split(r"[^a-z0-9]+", base) if s]
+        if any(s in ("bearer", "session", "sessions", "totp", "recovery", "pwd") for s in segments):
+            return True
+        compact_base = _compact(base)
+        if any(
+            p in compact_base
+            for p in (
+                "bearertoken",
+                "sessiondata",
+                "totp",
+                "recoverycode",
+                "recoverycodes",
+                "pwdfile",
+            )
+        ):
+            return True
         if base in (
             "token",
             "tokens",
@@ -356,15 +444,46 @@ _PRIVATE_KEY_RE = _re.compile(
     rb"|PuTTY-User-Key-File-"
     rb"|AGE-SECRET-KEY-[A-Z0-9]{20,}"
     rb"|\bgh[pousr]_[A-Za-z0-9]{30,}\b"
+    rb"|\bgithub_pat_[A-Za-z0-9_]{30,}\b"
+    rb"|\bglpat-[A-Za-z0-9_-]{20,}\b"
     rb"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{30,}\b"
+    rb"|\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b"
+    rb"|\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"
+    rb"|\bAIza[0-9A-Za-z_-]{35}\b"
+    rb"|\bxox[baprs]-[A-Za-z0-9-]{20,}\b"
+    rb"|\bnpm_[A-Za-z0-9]{36}\b"
+    rb"|\bpypi-AgEI[A-Za-z0-9_-]{30,}\b"
+    rb"|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"
     rb"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
     _re.IGNORECASE,
 )
 
 
 def _contains_private_key_material(data: bytes) -> bool:
-    """Content layer: private-key material is refused under any name."""
-    return bool(_PRIVATE_KEY_RE.search(data))
+    """Content layer: private-key / known-token material is refused
+    under any name. Also scans UTF-16LE/BE decodings (a token saved by
+    a Windows editor as UTF-16 contains a NUL between every byte and
+    evaded the byte regex) and a Unicode-normalized view (zero-width
+    chars / unicode dashes inside a PEM header or token prefix)."""
+    if _PRIVATE_KEY_RE.search(data):
+        return True
+    candidates = []
+    if b"\x00" in data:
+        for encoding in ("utf-16-le", "utf-16-be"):
+            try:
+                candidates.append(data.decode(encoding))
+            except UnicodeDecodeError:
+                pass
+    try:
+        candidates.append(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        candidates.append(data.decode("utf-8", "ignore"))
+    for text in candidates:
+        normalized = _skeleton(text)
+        normalized = _re.sub(r"[\u2010-\u2015\u2212]", "-", normalized)
+        if _PRIVATE_KEY_RE.search(normalized.encode("utf-8", "ignore")):
+            return True
+    return False
 
 
 # --- Explicit secret-ingestion policy (01R.10 Checkpoint O) ---
@@ -401,7 +520,7 @@ INGESTION_POLICY = (
     (
         "credential-name",
         "deny",
-        "secret/password/apikey/*token/serviceaccount phrases; token/key/auth/session/cookie data files",
+        "secret/password/apikey/*token/serviceaccount phrases; token/key/auth/session/cookie/bearer/totp/recovery/pwd data files (bare and compound names)",
     ),
     (
         "known-credential-file",

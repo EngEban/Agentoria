@@ -83,8 +83,14 @@ def _valid_lease(lease_s):
 
 
 def _valid_now(now):
+    """`now` must be near the wall clock in both directions: a past
+    `now` would validate/publish for an already-expired lease (stale
+    owner resurrection), a far-future `now` could expire a live owner.
+    It is a skew tolerance, not caller-controlled time travel."""
     if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
         raise FencingError("now must be a finite number")
+    if abs(now - time.time()) > 300:
+        raise FencingError("now outside allowed clock skew")
 
 
 def _valid_name(value, what):

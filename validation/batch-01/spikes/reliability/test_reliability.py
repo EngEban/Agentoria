@@ -1,10 +1,12 @@
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
+# now= offsets are relative to time.time(): _valid_now rejects past/future time travel
 from service import (
     BudgetExceeded,
     IdempotencyConflict,
@@ -18,35 +20,49 @@ from service import (
 def test_claim_lease_fencing_stale_rejected(tmp_path):
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     jid = st.create_job()
-    a = st.claim(jid, "w1", lease_s=10, now=1000)
+    a = st.claim(jid, "w1", lease_s=10, now=time.time())
     assert a
-    assert st.claim(jid, "w2", now=1001) is None
-    st.renew(jid, a[0], a[1], lease_s=10, now=1005)
-    b = st.claim(jid, "w2", lease_s=10, now=1020)
+    assert st.claim(jid, "w2", now=time.time() + 1) is None
+    st.renew(jid, a[0], a[1], lease_s=10, now=time.time() + 5)
+    b = st.claim(jid, "w2", lease_s=10, now=time.time() + 20)
     assert b and b[1] == a[1] + 1
     with pytest.raises(StaleWorker):
         st.register_result(jid, a[0], a[1], "stale", "artifact://old")
-    st.register_result(jid, b[0], b[1], "done", "artifact://new", now=1025)
+    st.register_result(jid, b[0], b[1], "done", "artifact://new", now=time.time() + 25)
 
 
 def test_crash_recovery_and_tool_persistence(tmp_path):
     url = f"sqlite:///{tmp_path}/db.sqlite"
     st = Store(url)
     jid = st.create_job()
-    a = st.claim(jid, "w1", lease_s=5, now=1000)
+    a = st.claim(jid, "w1", lease_s=5, now=time.time())
     st.save_tool_result(
-        jid, "tool-1", "succeeded", "output", request_hash="h1", aid=a[0], token=a[1], now=1001
+        jid,
+        "tool-1",
+        "succeeded",
+        "output",
+        request_hash="h1",
+        aid=a[0],
+        token=a[1],
+        now=time.time() + 1,
     )
     st.save_tool_result(
-        jid, "unknown-op", "unknown", "", request_hash="h2", aid=a[0], token=a[1], now=1001
+        jid,
+        "unknown-op",
+        "unknown",
+        "",
+        request_hash="h2",
+        aid=a[0],
+        token=a[1],
+        now=time.time() + 1,
     )
     # Simulate restart with a new Store over same DB; expired lease recovers, tool result not re-run.
     st2 = Store(url)
-    assert st2.recover_expired(now=1010) == [jid]
+    assert st2.recover_expired(now=time.time() + 10) == [jid]
     assert st2.tool_result(jid, "tool-1") == ("succeeded", "output")
     assert st2.tool_result(jid, "unknown-op")[0] == "unknown"
-    b = st2.claim(jid, "w2", now=1011)
-    st2.register_result(jid, b[0], b[1], "recovered", now=1012)
+    b = st2.claim(jid, "w2", now=time.time() + 11)
+    st2.register_result(jid, b[0], b[1], "recovered", now=time.time() + 12)
 
 
 def test_ledger_reconcile_budget(tmp_path):
@@ -103,17 +119,17 @@ def test_alembic_upgrade(tmp_path):
 def test_expired_worker_rejected_before_recovery(tmp_path):
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     jid = st.create_job()
-    a = st.claim(jid, "w1", lease_s=5, now=1000)
+    a = st.claim(jid, "w1", lease_s=5, now=time.time())
     # Lease expired at 1005; recovery has NOT run, yet renewal/result must fail.
     with pytest.raises(StaleWorker):
-        st.renew(jid, a[0], a[1], lease_s=5, now=1006)
+        st.renew(jid, a[0], a[1], lease_s=5, now=time.time() + 6)
     with pytest.raises(StaleWorker):
-        st.register_result(jid, a[0], a[1], "late", now=1006)
-    assert st.recover_expired(now=1006) == [jid]
-    b = st.claim(jid, "w2", lease_s=5, now=1007)
+        st.register_result(jid, a[0], a[1], "late", now=time.time() + 6)
+    assert st.recover_expired(now=time.time() + 6) == [jid]
+    b = st.claim(jid, "w2", lease_s=5, now=time.time() + 7)
     with pytest.raises(StaleWorker):
-        st.register_result(jid, a[0], a[1], "late", now=1008)
-    st.register_result(jid, b[0], b[1], "done", now=1008)
+        st.register_result(jid, a[0], a[1], "late", now=time.time() + 8)
+    st.register_result(jid, b[0], b[1], "done", now=time.time() + 8)
 
 
 def test_concurrent_budget_reservations(tmp_path):
@@ -227,15 +243,15 @@ def test_concurrent_tool_result_recording(tmp_path):
 
 def test_resource_lease_expiry_reclaim_and_ownership():
     rm = ResourceManager(max_concurrent=1, min_available_mb=1)
-    tok = rm.acquire("w1", ttl_s=5, now=1000, available_mb=4096)
+    tok = rm.acquire("w1", ttl_s=5, now=time.time(), available_mb=4096)
     assert tok
-    assert rm.acquire("w2", now=1001, available_mb=4096) is None
-    assert rm.heartbeat(tok, ttl_s=5, now=1004)
-    assert rm.acquire("w2", now=1008, available_mb=4096) is None  # heartbeat extended
-    tok2 = rm.acquire("w2", now=1010, available_mb=4096)
+    assert rm.acquire("w2", now=time.time() + 1, available_mb=4096) is None
+    assert rm.heartbeat(tok, ttl_s=5, now=time.time() + 4)
+    assert rm.acquire("w2", now=time.time() + 8, available_mb=4096) is None  # heartbeat extended
+    tok2 = rm.acquire("w2", now=time.time() + 10, available_mb=4096)
     assert tok2  # expired lease reclaimed
-    assert not rm.heartbeat(tok, now=1011)  # stale owner cannot revive
-    assert rm.acquire("w3", now=1011, available_mb=4096) is None  # capacity held by w2
+    assert not rm.heartbeat(tok, now=time.time() + 11)  # stale owner cannot revive
+    assert rm.acquire("w3", now=time.time() + 11, available_mb=4096) is None  # capacity held by w2
     assert rm.release(tok2)
     with rm.lease("w3", available_mb=4096):
         assert rm.active == 1
@@ -336,11 +352,11 @@ def test_resource_lease_validation():
     rm = ResourceManager(max_concurrent=1)
     with pytest.raises(ValueError):
         rm.acquire("w", ttl_s=-1)
-    tok = rm.acquire("w1", ttl_s=60, now=1000, available_mb=99999)
+    tok = rm.acquire("w1", ttl_s=60, now=time.time(), available_mb=99999)
     assert tok
-    assert rm.acquire("w2", ttl_s=60, now=1000, available_mb=99999) is None
-    assert not rm.heartbeat(tok, ttl_s=60, now=1001, owner="someone-else")
-    assert rm.heartbeat(tok, ttl_s=60, now=1001, owner="w1")
+    assert rm.acquire("w2", ttl_s=60, now=time.time(), available_mb=99999) is None
+    assert not rm.heartbeat(tok, ttl_s=60, now=time.time() + 1, owner="someone-else")
+    assert rm.heartbeat(tok, ttl_s=60, now=time.time() + 1, owner="w1")
 
 
 def test_rid_none_and_key_validation(tmp_path):
@@ -375,11 +391,11 @@ def test_non_sqlite_blocked_and_claim_now_validation(tmp_path):
         Store("postgresql://localhost/db")
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     jid = st.create_job()
-    a = st.claim(jid, "w1", lease_s=100, now=1000)
+    a = st.claim(jid, "w1", lease_s=100, now=time.time())
     assert a
     with pytest.raises(ValueError):
         st.claim(jid, "w2", now=float("nan"))
-    assert st.claim(jid, "w2", now=1001) is None  # live lease not stolen
+    assert st.claim(jid, "w2", now=time.time() + 1) is None  # live lease not stolen
 
 
 # --- Batch 01R.3 CP2: persistent trusted budget ---
@@ -462,21 +478,42 @@ def test_tool_result_requires_attempt_identity(tmp_path):
 def test_stale_worker_cannot_record_after_reclaim(tmp_path):
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     jid = st.create_job()
-    a = st.claim(jid, "w1", lease_s=5, now=1000)
-    b = st.claim(jid, "w2", lease_s=5, now=1010)  # reclaim after expiry
+    a = st.claim(jid, "w1", lease_s=5, now=time.time())
+    b = st.claim(jid, "w2", lease_s=5, now=time.time() + 10)  # reclaim after expiry
     assert (
         st.save_tool_result(
-            jid, "t", "succeeded", "new", request_hash="h", aid=b[0], token=b[1], now=1011
+            jid,
+            "t",
+            "succeeded",
+            "new",
+            request_hash="h",
+            aid=b[0],
+            token=b[1],
+            now=time.time() + 11,
         )
         == "recorded"
     )
     with pytest.raises(StaleWorker):
         st.save_tool_result(
-            jid, "t2", "succeeded", "stale", request_hash="h2", aid=a[0], token=a[1], now=1011
+            jid,
+            "t2",
+            "succeeded",
+            "stale",
+            request_hash="h2",
+            aid=a[0],
+            token=a[1],
+            now=time.time() + 11,
         )
     with pytest.raises(StaleWorker):  # even identical replay by stale worker is refused
         st.save_tool_result(
-            jid, "t", "succeeded", "new", request_hash="h", aid=a[0], token=a[1], now=1011
+            jid,
+            "t",
+            "succeeded",
+            "new",
+            request_hash="h",
+            aid=a[0],
+            token=a[1],
+            now=time.time() + 11,
         )
     assert st.tool_result(jid, "t") == ("succeeded", "new")
     assert st.tool_result(jid, "t2") is None
@@ -487,27 +524,34 @@ def test_concurrent_reclaim_vs_delayed_stale_write(tmp_path):
 
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     jid = st.create_job()
-    a = st.claim(jid, "w1", lease_s=5, now=1000)
+    a = st.claim(jid, "w1", lease_s=5, now=time.time())
     outcomes = []
 
     def stale():
         try:
             outcomes.append(
                 st.save_tool_result(
-                    jid, "t", "succeeded", "stale", request_hash="h", aid=a[0], token=a[1], now=2000
+                    jid,
+                    "t",
+                    "succeeded",
+                    "stale",
+                    request_hash="h",
+                    aid=a[0],
+                    token=a[1],
+                    now=time.time() + 20,
                 )
             )
         except StaleWorker:
             outcomes.append("stale-rejected")
 
     def reclaim():
-        b = st.claim(jid, "w2", lease_s=100, now=2000)
+        b = st.claim(jid, "w2", lease_s=100, now=time.time() + 20)
         outcomes.append(("reclaimed", b is not None))
 
     ts = [threading.Thread(target=stale), threading.Thread(target=reclaim)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    # Lease already expired at now=2000, so the stale write can never record.
+    # Lease already expired at now=time.time()+20, so the stale write can never record.
     assert "stale-rejected" in outcomes and st.tool_result(jid, "t") is None
 
 
@@ -1082,25 +1126,25 @@ def test_m6_unknown_result_resolution(tmp_path):
 def test_m6_reservation_ttl_expiry_frees_headroom_once(tmp_path):
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     st.configure_budget(100)
-    rid = st.reserve(100, ttl_s=10, now=1000)
+    rid = st.reserve(100, ttl_s=10, now=time.time())
     with pytest.raises(BudgetExceeded):
-        st.reserve(1, now=1005)
-    assert st.expire_reservations(now=1009) == []
-    assert st.expire_reservations(now=1010) == [rid]
-    assert st.expire_reservations(now=1011) == []  # exactly once
+        st.reserve(1, now=time.time() + 5)
+    assert st.expire_reservations(now=time.time() + 9) == []
+    assert st.expire_reservations(now=time.time() + 10) == [rid]
+    assert st.expire_reservations(now=time.time() + 11) == []  # exactly once
     assert st.committed_cents() == 0
     with pytest.raises(LedgerError):
         st.settle_reservation(rid, 50)  # after sweep: refused
-    rid2 = st.reserve(100, now=1012)  # headroom freed
+    rid2 = st.reserve(100, now=time.time() + 12)  # headroom freed
     # Settle before sweep linearizes even past the deadline.
     rid3 = None
     st.release_reservation(rid2)
-    rid3 = st.reserve(60, ttl_s=5, now=2000)
+    rid3 = st.reserve(60, ttl_s=5, now=time.time() + 20)
     st.settle_reservation(rid3, 60)
-    assert st.expire_reservations(now=3000) == [] and st.committed_cents() == 60
+    assert st.expire_reservations(now=time.time() + 100) == [] and st.committed_cents() == 60
     # Opportunistic sweep inside reserve.
-    st.reserve(40, ttl_s=5, now=4000)
-    st.reserve(40, now=4010)  # sweeps rid4, then fits
+    st.reserve(40, ttl_s=5, now=time.time() + 110)
+    st.reserve(40, now=time.time() + 120)  # sweeps rid4, then fits
     assert st.committed_cents() == 100
     with pytest.raises(ValueError):
         st.reserve(1, ttl_s=10**9)
@@ -1111,10 +1155,10 @@ def test_l1_lease_ceilings(tmp_path):
     jid = st.create_job()
     with pytest.raises(ValueError):
         st.claim(jid, "w1", lease_s=10**9)
-    a = st.claim(jid, "w1", lease_s=3600, now=1000)
+    a = st.claim(jid, "w1", lease_s=3600, now=time.time())
     assert a
     with pytest.raises(ValueError):
-        st.renew(jid, a[0], a[1], lease_s=3601, now=1001)
+        st.renew(jid, a[0], a[1], lease_s=3601, now=time.time() + 1)
     rm = ResourceManager(max_concurrent=1)
     with pytest.raises(ValueError):
         rm.acquire("w", ttl_s=10**9, available_mb=99999)
@@ -1330,14 +1374,14 @@ def test_m5_store_schema_verification_no_silent_mutation(tmp_path):
 def test_n2_expire_key_namespace_cannot_block_ttl(tmp_path):
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     st.configure_budget(10000)
-    rid = st.reserve(500, ttl_s=10, now=1000)
-    rid2 = st.reserve(100, now=1000)
+    rid = st.reserve(500, ttl_s=10, now=time.time())
+    rid2 = st.reserve(100, now=time.time())
     st.settle_reservation(rid2, 100)
     # User keys in the sweeper namespace are refused outright now.
     with pytest.raises(LedgerError):
         st.adjust_reservation(rid2, 1, idempotency_key=f"expire:{rid}")
     with pytest.raises(LedgerError):
-        st.reserve(50, now=1000, idempotency_key=f"expire:{rid}")
+        st.reserve(50, now=time.time(), idempotency_key=f"expire:{rid}")
     # A pre-N2 row that already claimed the key must not block expiry.
     from sqlalchemy import text
 
@@ -1349,8 +1393,8 @@ def test_n2_expire_key_namespace_cannot_block_ttl(tmp_path):
             ),
             {"r": rid2, "k": f"expire:{rid}"},
         )
-    assert st.expire_reservations(now=2000) == [rid]
-    assert st.expire_reservations(now=2000) == []  # exactly once
+    assert st.expire_reservations(now=time.time() + 20) == [rid]
+    assert st.expire_reservations(now=time.time() + 20) == []  # exactly once
     assert st.committed_cents() == 101
 
 
@@ -1390,7 +1434,7 @@ def test_n6_clock_token_and_null_lease_recovery(tmp_path):
 
     st = Store(f"sqlite:///{tmp_path}/db.sqlite")
     jid = st.create_job()
-    aid, tok = st.claim(jid, "w", lease_s=30, now=1000)
+    aid, tok = st.claim(jid, "w", lease_s=30, now=time.time())
     with pytest.raises(ValueError):
         st.renew(jid, aid, tok, now="x")
     with pytest.raises(ValueError):
@@ -1400,17 +1444,17 @@ def test_n6_clock_token_and_null_lease_recovery(tmp_path):
     with pytest.raises(ValueError):
         st.recover_expired(now=math.nan)
     with pytest.raises(StaleWorker):
-        st.renew(jid, aid, True, now=1001)
+        st.renew(jid, aid, True, now=time.time() + 1)
     with pytest.raises(StaleWorker):
-        st.renew(jid, aid, 1.0, now=1001)
-    st.renew(jid, aid, tok, now=1001)  # legitimate renew still works
+        st.renew(jid, aid, 1.0, now=time.time() + 1)
+    st.renew(jid, aid, tok, now=time.time() + 1)  # legitimate renew still works
     # Running job with NULL lease expiry is recoverable and claimable.
     from sqlalchemy import text
 
     with st.engine.begin() as c:
         c.execute(text("UPDATE jobs SET lease_expires=NULL WHERE id=:j"), {"j": jid})
-    assert st.recover_expired(now=2000) == [jid]
-    assert st.claim(jid, "w2", now=2001) is not None
+    assert st.recover_expired(now=time.time() + 20) == [jid]
+    assert st.claim(jid, "w2", now=time.time() + 21) is not None
     # ResourceManager memory parameters validated.
     with pytest.raises(ValueError):
         ResourceManager(min_available_mb=-5)
@@ -1502,7 +1546,7 @@ def test_n4_foreign_keys_enforced(tmp_path):
                 )
             )
     jid = st.create_job()
-    assert st.claim(jid, "w", now=1000)  # legit path intact
+    assert st.claim(jid, "w", now=time.time())  # legit path intact
 
 
 # --- Batch 01R.9 Checkpoint D audit: D1/D4 ---
@@ -1708,3 +1752,45 @@ def test_o_schema_fingerprint_provenances_and_readonly(tmp_path):
     with pytest.raises(SchemaError):
         Store(f"sqlite:///{db}")
     assert digest(db) == before
+
+
+def test_begin_tool_operation_then_complete_same_request(tmp_path):
+    st = Store(f"sqlite:///{tmp_path}/db.sqlite")
+    jid = st.create_job()
+    aid, tok = st.claim(jid, "w", lease_s=60)
+    assert st.begin_tool_operation(jid, "op", "h1", aid, tok) == "recorded"
+    assert st.begin_tool_operation(jid, "op", "h1", aid, tok) == "replayed"
+    # Completing the intent with the same request_hash must record, not conflict.
+    assert (
+        st.save_tool_result(jid, "op", "succeeded", "done", request_hash="h1", aid=aid, token=tok)
+        == "recorded"
+    )
+    assert st.tool_result(jid, "op") == ("succeeded", "done")
+    # Replay of the same completion is idempotent; a different one conflicts.
+    assert (
+        st.save_tool_result(jid, "op", "succeeded", "done", request_hash="h1", aid=aid, token=tok)
+        == "replayed"
+    )
+    with pytest.raises(IdempotencyConflict):
+        st.save_tool_result(jid, "op", "failed", "no", request_hash="h1", aid=aid, token=tok)
+    # A different request cannot complete another intent.
+    st.begin_tool_operation(jid, "op2", "h2", aid, tok)
+    with pytest.raises(IdempotencyConflict):
+        st.save_tool_result(
+            jid, "op2", "succeeded", "done", request_hash="other", aid=aid, token=tok
+        )
+
+
+def test_past_clock_cannot_resurrect_expired_lease(tmp_path):
+    st = Store(f"sqlite:///{tmp_path}/db.sqlite")
+    jid = st.create_job()
+    aid, tok = st.claim(jid, "w", lease_s=60)
+    past = time.time() - 10000
+    with pytest.raises(ValueError):
+        st.renew(jid, aid, tok, now=past)
+    with pytest.raises(ValueError):
+        st.save_tool_result(
+            jid, "op", "succeeded", "x", request_hash="h", aid=aid, token=tok, now=past
+        )
+    with pytest.raises(ValueError):
+        st.claim(jid, "w2", now=time.time() + 10000)

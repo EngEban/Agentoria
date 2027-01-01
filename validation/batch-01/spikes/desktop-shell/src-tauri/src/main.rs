@@ -39,8 +39,18 @@ const MONITOR_POLL: Duration = Duration::from_millis(200);
 const HEALTH_RECHECK: Duration = Duration::from_secs(5);
 const HEALTH_FAILURE_LIMIT: u32 = 3;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+const REAP_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CHILD_LINE_BYTES: usize = 8192;
 const MAX_HTTP_RESPONSE_BYTES: u64 = 8192;
+const MAX_PROXY_RESPONSE_BYTES: u64 = 1_048_576;
+const MAX_PROXY_REQUEST_BYTES: usize = 65_536;
+/// Total wall-clock deadlines for loopback HTTP (H3). Per-read socket
+/// timeouts alone are reset by every dripped byte, so a slow-drip
+/// backend could hold a health check / proxy call open indefinitely;
+/// every connect/write/read below is bounded by one shared deadline.
+const HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
+const PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Status exposed to the WebView (never contains secret or port)
@@ -406,11 +416,71 @@ fn drain_stream<R: Read + Send + 'static>(
 // Loopback HTTP checks (health + authenticated status)
 // ---------------------------------------------------------------------------
 
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "loopback HTTP total deadline exceeded",
+        ))
+    } else {
+        Ok(left)
+    }
+}
+
+fn connect_deadline(addr: &SocketAddr, deadline: Instant, cap: Duration) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(addr, cap.min(remaining(deadline)?))
+}
+
+fn write_all_deadline(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "loopback HTTP write closed",
+                ))
+            }
+            Ok(n) => written += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Read until EOF, at most `cap` bytes, but never past `deadline`:
+/// the socket timeout is re-armed to the *remaining* total budget
+/// before every read, so dripped bytes cannot extend the call (H3).
+fn read_to_end_deadline(
+    stream: &mut TcpStream,
+    cap: u64,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if out.len() as u64 >= cap {
+            break;
+        }
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let want = ((cap - out.len() as u64).min(chunk.len() as u64)) as usize;
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
+}
+
 fn http_get_json(port: u16, path: &str, secret: Option<&Secret>) -> io::Result<serde_json::Value> {
+    let deadline = Instant::now() + HTTP_TOTAL_TIMEOUT;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut stream = connect_deadline(&addr, deadline, Duration::from_secs(2))?;
     // The session header goes only to the loopback backend that owns the
     // secret; it is never logged.
     let mut request =
@@ -419,11 +489,8 @@ fn http_get_json(port: u16, path: &str, secret: Option<&Secret>) -> io::Result<s
         request.push_str(&format!("X-Agentoria-Session: {}\r\n", secret.as_str()));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes())?;
-    let mut response = Vec::new();
-    stream
-        .take(MAX_HTTP_RESPONSE_BYTES)
-        .read_to_end(&mut response)?;
+    write_all_deadline(&mut stream, request.as_bytes(), deadline)?;
+    let response = read_to_end_deadline(&mut stream, MAX_HTTP_RESPONSE_BYTES, deadline)?;
     let text = String::from_utf8_lossy(&response);
     let (head, body) = text
         .split_once("\r\n\r\n")
@@ -450,7 +517,10 @@ fn backend_is_ready(port: u16, secret: &Secret) -> bool {
     let health_ok = http_get_json(port, "/health", None)
         .map(|value| {
             value.get("status").and_then(|v| v.as_str()) == Some("ok")
-                && value.get("service").and_then(|v| v.as_str()) == Some("agentoria-backend")
+                && matches!(
+                    value.get("service").and_then(|v| v.as_str()),
+                    Some("agentoria-backend") | Some("agentoria-control-plane")
+                )
         })
         .unwrap_or(false);
     if !health_ok {
@@ -492,21 +562,44 @@ enum Outcome {
     },
 }
 
+/// Live backend connection for the native proxy. Held only in native
+/// memory while the backend is verified ready; never sent to WebView.
+#[derive(Clone)]
+struct BackendConn {
+    port: u16,
+    secret: Arc<str>,
+    owner_secret: Arc<str>,
+}
+
 struct Supervisor {
     status: Mutex<StatusView>,
     shutdown: AtomicBool,
     resource_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    conn: Mutex<Option<BackendConn>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Supervisor {
-    fn new(resource_dir: Option<PathBuf>) -> Arc<Self> {
+    fn new(resource_dir: Option<PathBuf>, data_dir: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             status: Mutex::new(StatusView::new("starting", 0, "sidecars not started yet")),
             shutdown: AtomicBool::new(false),
             resource_dir,
+            data_dir,
+            conn: Mutex::new(None),
             thread: Mutex::new(None),
         })
+    }
+
+    fn conn(&self) -> Option<BackendConn> {
+        self.conn.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn set_conn(&self, conn: Option<BackendConn>) {
+        if let Ok(mut guard) = self.conn.lock() {
+            *guard = conn;
+        }
     }
 
     fn status(&self) -> StatusView {
@@ -630,6 +723,15 @@ impl Supervisor {
                 }
             }
         };
+        let owner_secret = match Secret::generate() {
+            Ok(secret) => secret,
+            Err(_) => {
+                return Outcome::Failed {
+                    detail: "could not generate owner secret",
+                    ready_for: Duration::ZERO,
+                }
+            }
+        };
         let port = match pick_ephemeral_port() {
             Ok(port) => port,
             Err(_) => {
@@ -650,6 +752,28 @@ impl Supervisor {
                 }
             }
         };
+
+        // Fail closed on the data directory: never fall back to a
+        // predictable shared temp DB (another local process could
+        // pre-create/symlink it, and data would silently vanish or be
+        // shared across installs). No app data dir => no backend.
+        let db_path = match self.data_dir.as_ref() {
+            Some(dir) => dir.join("agentoria.db"),
+            None => {
+                return Outcome::Failed {
+                    detail: "app data directory unavailable; refusing temp DB fallback",
+                    ready_for: Duration::ZERO,
+                };
+            }
+        };
+        if let Some(parent) = db_path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return Outcome::Failed {
+                    detail: "could not create app data directory",
+                    ready_for: Duration::ZERO,
+                };
+            }
+        }
 
         // --- backend ---
         let mut backend_cmd = Command::new(&backend_path);
@@ -697,6 +821,8 @@ impl Supervisor {
         let config_line = serde_json::json!({
             "port": port,
             "sessionSecret": secret.as_str(),
+            "ownerSecret": owner_secret.as_str(),
+            "dbPath": db_path.to_string_lossy(),
         })
         .to_string();
         let config_sent = backend
@@ -800,6 +926,11 @@ impl Supervisor {
             };
         }
 
+        self.set_conn(Some(BackendConn {
+            port,
+            secret: Arc::from(secret.as_str()),
+            owner_secret: Arc::from(owner_secret.as_str()),
+        }));
         self.set_status(
             "ready",
             restarts,
@@ -926,6 +1057,9 @@ impl Supervisor {
 
     /// Graceful-then-forced tree cleanup. Always reaps both children.
     fn cleanup(&self, running: &mut Running) {
+        // Proxy must stop forwarding before the backend goes away; a
+        // restarted attempt publishes a fresh conn with fresh secrets.
+        self.set_conn(None);
         if let Some(mut stdin) = running.runner_stdin.take() {
             let _ = stdin.write_all(b"shutdown\n");
             let _ = stdin.flush();
@@ -962,8 +1096,46 @@ fn runner_exited(running: &mut Running) -> bool {
     }
 }
 
+/// Bounded reap: a child that ignores SIGKILL/job termination (or a
+/// wedged wait) must not hang shutdown forever. Poll `try_wait` until
+/// the deadline, kill once more, poll briefly, then give up loudly
+/// (the OS reaps on host exit; the job kill-on-close is the backstop).
 fn reap(child: &mut Child) {
-    let _ = child.wait();
+    reap_bounded(child, REAP_TIMEOUT, REAP_KILL_TIMEOUT);
+}
+
+fn reap_bounded(child: &mut Child, timeout: Duration, kill_timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return true, // already reaped / no longer waitable
+        }
+    }
+    let _ = child.kill();
+    let deadline = Instant::now() + kill_timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "[agentoria:supervisor] reap timed out for pid {}; not blocking shutdown",
+                        child.id()
+                    );
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return true,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,6 +1218,302 @@ fn kill_tree(running: &mut Running) {
 }
 
 // ---------------------------------------------------------------------------
+// Native Control Plane proxy (Batch 02)
+//
+// The WebView may only invoke this command with a method + path + JSON
+// body. The native host validates the request shape, attaches the
+// session secret (and the owner secret only for approval decisions
+// after native owner confirmation outside the WebView), and forwards to the
+// loopback backend. Secrets and the backend port never reach WebView
+// JavaScript, and arbitrary URLs/hosts cannot be expressed.
+// ---------------------------------------------------------------------------
+
+fn validate_cp_request(method: &str, path: &str) -> Result<(), String> {
+    if !matches!(method, "GET" | "POST" | "PATCH") {
+        return Err("method not allowed".to_string());
+    }
+    // Allowlist, not denylist (H5): the old checks rejected literal
+    // ".." / "//" / "\" but let percent-encoded traversal and CRLF
+    // through (%2e%2e%2f, ..%2f, %5c, %0d%0a, double-encoded %252e),
+    // which the backend's URL decoding could reinterpret after this
+    // validation. Legitimate Control Plane paths are plain ASCII
+    // segments (ids, roles, verbs) plus simple query pairs, so '%'
+    // and every other non-allowlisted byte is rejected outright --
+    // there is no encoding layer left to disagree with the backend.
+    if path.len() > 512 || !path.is_ascii() {
+        return Err("path not allowed".to_string());
+    }
+    let (path_only, query) = match path.split_once('?') {
+        Some((path_only, query)) => (path_only, Some(query)),
+        None => (path, None),
+    };
+    let segment_ok = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    };
+    let mut segments = path_only.split('/');
+    // Leading empty segment (the initial '/'), then exactly api/v1/<...>.
+    if segments.next() != Some("")
+        || segments.next() != Some("api")
+        || segments.next() != Some("v1")
+    {
+        return Err("path not allowed".to_string());
+    }
+    let rest: Vec<&str> = segments.collect();
+    if rest.is_empty() || !rest.iter().all(|segment| segment_ok(segment)) {
+        return Err("path not allowed".to_string());
+    }
+    if let Some(query) = query {
+        // Simple key[=value] pairs only; no '%', '+', ';', '#', or a
+        // second '?' smuggled into a value.
+        let pair_ok = |pair: &str| {
+            let (key, value) = match pair.split_once('=') {
+                Some((key, value)) => (key, Some(value)),
+                None => (pair, None),
+            };
+            segment_ok(key)
+                && value.is_none_or(|value| {
+                    !value.is_empty()
+                        && value.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+                        })
+                })
+        };
+        if query.is_empty() || !query.split('&').all(pair_ok) {
+            return Err("path not allowed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn approval_decision<'a>(method: &str, path: &'a str) -> Option<(&'a str, &'a str)> {
+    if method != "POST" {
+        return None;
+    }
+    let path_only = path.split('?').next().unwrap_or("");
+    let parts: Vec<&str> = path_only.split('/').collect();
+    if parts.len() == 6
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "approvals"
+        && !parts[4].is_empty()
+        && parts[4].len() <= 128
+        && parts[4]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && matches!(parts[5], "approve" | "reject")
+    {
+        Some((parts[4], parts[5]))
+    } else {
+        None
+    }
+}
+
+fn is_approval_decision(method: &str, path: &str) -> bool {
+    approval_decision(method, path).is_some()
+}
+
+/// The owner secret may be attached ONLY after an explicit owner
+/// action outside the WebView. A click handler in JavaScript is not
+/// proof of the human owner: any script running in the WebView could
+/// invoke the proxy. So approval decisions require a native OS
+/// confirmation dialog (default: No) that WebView code cannot answer.
+/// Platforms without a native dialog implementation fail closed:
+/// the decision is refused rather than auto-approved.
+fn should_attach_owner_secret(method: &str, path: &str, owner_confirmed: bool) -> bool {
+    owner_confirmed && is_approval_decision(method, path)
+}
+
+#[cfg(windows)]
+fn confirm_owner_action(approval_id: &str, decision: &str) -> bool {
+    // MessageBoxW via direct user32 link: no extra plugin/capability
+    // is granted to the WebView for this; only native code can show it.
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONWARNING: u32 = 0x0000_0030;
+    const MB_DEFBUTTON2: u32 = 0x0000_0100; // default = No
+    const MB_TOPMOST: u32 = 0x0004_0000;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const IDYES: i32 = 6;
+    let text: Vec<u16> = format!(
+        "Agentoria owner confirmation\n\n{decision} approval {approval_id}?\n\nOnly confirm if you personally requested this decision."
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    let caption: Vec<u16> = "Agentoria — owner confirmation"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    result == IDYES
+}
+
+#[cfg(not(windows))]
+fn confirm_owner_action(_approval_id: &str, _decision: &str) -> bool {
+    // Fail closed until a native dialog is implemented/proven on this
+    // platform. Approval decisions are refused, never auto-approved.
+    false
+}
+
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&rest[..line_end]).ok()?.trim();
+        let size = usize::from_str_radix(size_str.split(';').next()?, 16).ok()?;
+        rest = &rest[line_end.checked_add(2)?..];
+        if size == 0 {
+            return Some(out);
+        }
+        // Checked math (H4): a chunk size near usize::MAX made
+        // `size + 2` overflow -- panic in debug, wrap to a small
+        // value in release and slice out of bounds. The decoded
+        // total is also capped at the proxy response limit.
+        let chunk_end = size.checked_add(2)?;
+        if rest.len() < chunk_end
+            || out.len().checked_add(size)? > MAX_PROXY_RESPONSE_BYTES as usize
+        {
+            return None;
+        }
+        if &rest[size..chunk_end] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[chunk_end..];
+    }
+}
+
+fn cp_forward(
+    conn: &BackendConn,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    owner_confirmed: bool,
+) -> Result<serde_json::Value, String> {
+    validate_cp_request(method, path)?;
+    let payload = match body {
+        Some(value) if !value.is_null() => {
+            serde_json::to_vec(value).map_err(|_| "request body is not serializable".to_string())?
+        }
+        _ => Vec::new(),
+    };
+    if payload.len() > MAX_PROXY_REQUEST_BYTES {
+        return Err("request body too large".to_string());
+    }
+    // One total deadline for connect + write + read (H3): per-read
+    // timeouts alone let a slow-drip response hold the proxy call
+    // (and the WebView invoke behind it) open indefinitely.
+    let deadline = Instant::now() + PROXY_TOTAL_TIMEOUT;
+    let addr = SocketAddr::from(([127, 0, 0, 1], conn.port));
+    let mut stream = connect_deadline(&addr, deadline, Duration::from_secs(2))
+        .map_err(|_| "control plane unavailable".to_string())?;
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Agentoria-Session: {}\r\n",
+        conn.port, conn.secret
+    );
+    if should_attach_owner_secret(method, path, owner_confirmed) {
+        request.push_str(&format!("X-Agentoria-Owner: {}\r\n", conn.owner_secret));
+    }
+    if !payload.is_empty() {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    request.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
+    write_all_deadline(&mut stream, request.as_bytes(), deadline)
+        .and_then(|_| write_all_deadline(&mut stream, &payload, deadline))
+        .map_err(|_| "control plane unavailable".to_string())?;
+    let response = read_to_end_deadline(&mut stream, MAX_PROXY_RESPONSE_BYTES + 1, deadline)
+        .map_err(|_| "control plane unavailable".to_string())?;
+    if response.len() as u64 > MAX_PROXY_RESPONSE_BYTES {
+        return Err("control plane response too large".to_string());
+    }
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed control plane response".to_string())?;
+    let head = String::from_utf8_lossy(&response[..split]).to_string();
+    let raw_body = &response[split + 4..];
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| "malformed control plane response".to_string())?;
+    let body_bytes = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(raw_body).ok_or_else(|| "malformed control plane response".to_string())?
+    } else {
+        raw_body.to_vec()
+    };
+    let value: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|_| "control plane returned non-JSON body".to_string())?;
+    if status >= 400 {
+        let detail = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request failed");
+        let detail: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        return Err(format!("control plane {status}: {detail}"));
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+fn control_plane_request(
+    supervisor: tauri::State<'_, Arc<Supervisor>>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let conn = supervisor
+        .conn()
+        .ok_or_else(|| "control plane unavailable".to_string())?;
+    // Explicit owner action gate: approval decisions need native
+    // confirmation outside the WebView before the owner secret is
+    // attached. Declined/unavailable confirmation refuses the request.
+    let owner_confirmed = match approval_decision(&method, &path) {
+        Some((approval_id, decision)) => {
+            if confirm_owner_action(approval_id, decision) {
+                true
+            } else {
+                return Err(
+                    "owner confirmation declined or unavailable; approval decision not sent"
+                        .to_string(),
+                );
+            }
+        }
+        None => false,
+    };
+    cp_forward(&conn, &method, &path, body.as_ref(), owner_confirmed)
+}
+
+// ---------------------------------------------------------------------------
 // Tauri commands and entry point
 // ---------------------------------------------------------------------------
 
@@ -1069,12 +1537,17 @@ fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
-            let supervisor = Supervisor::new(resource_dir);
+            let data_dir = app.path().app_data_dir().ok();
+            let supervisor = Supervisor::new(resource_dir, data_dir);
             app.manage(Arc::clone(&supervisor));
             supervisor.start();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![app_info, backend_status])
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            backend_status,
+            control_plane_request
+        ])
         .build(tauri::generate_context!())
         .expect("error while building Agentoria validation host");
 
@@ -1132,5 +1605,156 @@ mod tests {
         } else {
             assert_eq!(name, "agentoria-backend");
         }
+    }
+    #[test]
+    fn cp_request_validation_is_strict() {
+        assert!(validate_cp_request("GET", "/api/v1/projects").is_ok());
+        assert!(validate_cp_request("POST", "/api/v1/approvals?status=pending").is_ok());
+        assert!(validate_cp_request("DELETE", "/api/v1/projects").is_err());
+        assert!(validate_cp_request("GET", "/api/status").is_err());
+        assert!(validate_cp_request("GET", "/api/v1/../health").is_err());
+        assert!(validate_cp_request("GET", "//evil.example/api/v1/projects").is_err());
+        assert!(validate_cp_request("GET", "/api/v1/projects\\@evil").is_err());
+        assert!(validate_cp_request("GET", "/api/v1/projects x").is_err());
+        // H5: encoded traversal / CRLF must not slip past validation
+        // to be reinterpreted by backend URL decoding.
+        for path in [
+            "/api/v1/%2e%2e/health",
+            "/api/v1/%2e%2e%2fhealth",
+            "/api/v1/..%2fhealth",
+            "/api/v1/projects%2f..%2fhealth",
+            "/api/v1/%252e%252e/health",
+            "/api/v1/projects%5c@evil",
+            "/api/v1/projects%0d%0aX-Injected: 1",
+            "/api/v1/projects\r\nX-Injected: 1",
+            "/api/v1/projects?status=pending%0d%0aX-Injected: 1",
+            "/api/v1/projects?status=%2e%2e",
+            "/api/v1/./projects",
+            "/api/v1/projects;admin",
+            "/api/v1/projects@evil",
+            "/api/v1/projects:8080",
+            "/api/v1/projects#fragment",
+            "/api/v1/projects?",
+            "/api/v1/projects?limit=1?offset=2",
+            "/api/v1/",
+            "/api/v1",
+        ] {
+            assert!(validate_cp_request("GET", path).is_err(), "{path}");
+        }
+        assert!(validate_cp_request("GET", "/api/v1/executions?limit=100&offset=0").is_ok());
+        assert!(validate_cp_request("POST", "/api/v1/agents/backend_developer/disable").is_ok());
+    }
+
+    #[test]
+    fn owner_secret_only_for_approval_decisions() {
+        assert!(is_approval_decision(
+            "POST",
+            "/api/v1/approvals/abc/approve"
+        ));
+        assert!(is_approval_decision("POST", "/api/v1/approvals/abc/reject"));
+        assert!(!is_approval_decision(
+            "POST",
+            "/api/v1/approvals/abc/cancel"
+        ));
+        assert!(!is_approval_decision(
+            "GET",
+            "/api/v1/approvals/abc/approve"
+        ));
+        assert!(!is_approval_decision("POST", "/api/v1/projects"));
+        assert!(!is_approval_decision("POST", "/api/v1/approvals//approve"));
+    }
+
+    #[test]
+    fn owner_secret_requires_explicit_native_confirmation() {
+        // WebView invocation alone (owner_confirmed=false) must never
+        // attach the owner secret, even on an approval-decision path.
+        assert!(!should_attach_owner_secret(
+            "POST",
+            "/api/v1/approvals/abc/approve",
+            false
+        ));
+        assert!(should_attach_owner_secret(
+            "POST",
+            "/api/v1/approvals/abc/approve",
+            true
+        ));
+        assert!(!should_attach_owner_secret(
+            "POST",
+            "/api/v1/projects",
+            true
+        ));
+        assert_eq!(
+            approval_decision("POST", "/api/v1/approvals/abc-123/reject"),
+            Some(("abc-123", "reject"))
+        );
+        // IDs that could smuggle dialog/header content are not decisions.
+        assert_eq!(
+            approval_decision("POST", "/api/v1/approvals/a%0Ab/approve"),
+            None
+        );
+    }
+
+    #[test]
+    fn reap_bounded_reaps_exited_child() {
+        #[cfg(unix)]
+        let mut child = Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        assert!(reap_bounded(
+            &mut child,
+            Duration::from_secs(5),
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn chunked_decoding_round_trip_and_rejects_truncation() {
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap(),
+            b"Wikipedia"
+        );
+        assert!(decode_chunked(b"4\r\nWi").is_none());
+        assert!(decode_chunked(b"zz\r\nWiki\r\n").is_none());
+    }
+
+    #[test]
+    fn chunked_decoding_rejects_overflowing_chunk_size() {
+        // H4: usize::MAX / MAX-1 chunk sizes overflowed `size + 2`.
+        assert!(decode_chunked(b"ffffffffffffffff\r\nWiki\r\n0\r\n\r\n").is_none());
+        assert!(decode_chunked(b"fffffffffffffffe\r\nWiki\r\n0\r\n\r\n").is_none());
+        assert!(decode_chunked(b"7fffffffffffffff\r\nWiki\r\n").is_none());
+    }
+
+    #[test]
+    fn http_read_total_deadline_bounds_slow_drip() {
+        // H3: bytes arriving faster than any per-read timeout must
+        // still hit the shared total deadline.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for _ in 0..50 {
+                if socket.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = connect_deadline(&addr, deadline, Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        let result = read_to_end_deadline(&mut stream, MAX_HTTP_RESPONSE_BYTES, deadline);
+        assert!(result.is_err(), "slow drip must exceed the total deadline");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "deadline must bound the read, took {:?}",
+            started.elapsed()
+        );
+        drop(stream);
+        let _ = server.join();
     }
 }

@@ -423,13 +423,20 @@ class Gateway:
         req = dataclasses.replace(req, tools=_deep_freeze(req.tools))
         if fallback is not None and fallback == provider:
             raise ProviderError("fallback must differ from provider", kind="invalid_request")
-        for _name in [provider] + ([fallback] if fallback else []):
-            _ad = self._adapter(_name)
-            if req.classification not in _ad.allowed_classifications:
-                raise ProviderError(
-                    f"classification {req.classification!r} not allowed for {_name}",
-                    kind="classification_denied",
-                )
+        # Classification is enforced for the provider actually used.
+        # The fallback is checked only if/when it is invoked (below):
+        # pre-checking it let an unused fallback's narrower policy (or
+        # an unknown fallback name) deny a request the primary could
+        # lawfully serve, while the data must still never be sent to a
+        # fallback that does not allow its classification.
+        if fallback is not None:
+            self._adapter(fallback)  # name/type must exist; classification checked on use
+        _ad = self._adapter(provider)
+        if req.classification not in _ad.allowed_classifications:
+            raise ProviderError(
+                f"classification {req.classification!r} not allowed for {provider}",
+                kind="classification_denied",
+            )
         started = time.monotonic()
         try:
             resp = self._validate(
@@ -459,6 +466,11 @@ class Gateway:
                     "request deadline exhausted before fallback", retryable=True, kind="timeout"
                 ) from e
             fb = self._adapter(fallback)
+            if req.classification not in fb.allowed_classifications:
+                raise ProviderError(
+                    f"classification {req.classification!r} not allowed for {fallback}",
+                    kind="classification_denied",
+                ) from e
             fb_req = dataclasses.replace(req, timeout_s=remaining)
             resp = self._validate(fb, fb.generate(fb_req), fb_req)
             if time.monotonic() - started > req.timeout_s + max(0.25, req.timeout_s * 0.5):

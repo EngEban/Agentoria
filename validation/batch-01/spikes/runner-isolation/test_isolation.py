@@ -960,3 +960,36 @@ def test_isolation_fails_closed_without_posix_fd(tmp_path, monkeypatch):
     with pytest.raises(IsolationError):
         r = Runner(tmp_path / "attempts", orig)
         r.create_attempt("run")
+
+
+def test_h9_compound_secret_filenames_denied_code_names_allowed():
+    """H9: bearer/session/totp/recovery/pwd must deny compound data
+    filenames, not only exact bare stems; code files keep seeding."""
+    import isolation as iso
+
+    denied = [
+        "bearer.txt",
+        "my-bearer.txt",
+        "bearer-token.json",
+        "bearertoken.txt",
+        "session.json",
+        "my-session.json",
+        "session-data.txt",
+        "sessiondata.json",
+        "totp.json",
+        "my-totp.txt",
+        "totp-secret.yaml",
+        "recovery.txt",
+        "recovery-codes.txt",
+        "recovery_codes.json",
+        "recoverycodes.md",
+        "account-recovery.txt",
+        "pwd.txt",
+        "admin-pwd.json",
+        "pwdfile",
+        "my_pwd.csv",
+    ]
+    for name in denied:
+        assert iso.ingestion_decision(name)["decision"] == "deny", name
+    for name in ["session.py", "bearer.py", "recovery.py", "pwd.py", "totp.py", "notes.txt"]:
+        assert iso.ingestion_decision(name)["decision"] == "allow", name

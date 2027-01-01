@@ -378,3 +378,17 @@ def test_o_request_response_deep_frozen():
         resp.text = "y"
     assert json.loads(json.dumps(resp.structured)) == {"answer": ["ok"]}
     assert json.loads(json.dumps(resp.cost))["kind"] == "unavailable"
+
+
+def test_fallback_classification_checked_only_when_invoked():
+    g = default_gateway()
+    # gemini allows "internal", grok (fallback) does not. A successful
+    # primary must not be denied by the unused fallback's policy...
+    r = g.generate("gemini", Request("x", classification="internal"), fallback="grok")
+    assert r.provider == "gemini"
+    # ...but if the primary fails retryably, the data must never be
+    # sent to the fallback that does not allow the classification.
+    g.adapters["gemini"].fail = True
+    with pytest.raises(ProviderError) as e:
+        g.generate("gemini", Request("x", classification="internal"), fallback="grok")
+    assert e.value.kind == "classification_denied"

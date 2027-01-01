@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
+import { ControlPlane } from './control-plane';
 
 type Info = {
   name: string;
@@ -26,7 +27,7 @@ const fallbackStatus: BackendStatus = {
 // Bounded polling: the Rust host reports "ready" only after the backend
 // sidecar passes its health + authenticated-status checks. The session
 // secret and backend port never reach the WebView.
-const MAX_POLLS = 100000; // status must stay live; ready is not terminal
+const MAX_CONSECUTIVE_ERRORS = 20; // then stop and show unavailable, do not poll forever
 const POLL_MS = 500;
 
 function App() {
@@ -42,20 +43,27 @@ function App() {
       .catch(() => {
         if (!cancelled) setInfo(fallback);
       });
-    let polls = 0;
+    let consecutiveErrors = 0;
     const poll = () => {
-      polls += 1;
       invoke<BackendStatus>('backend_status')
         .then((value) => {
           if (cancelled) return;
+          consecutiveErrors = 0;
           setStatus(value);
-          const terminal = value.state === 'stopped';
-          if (!terminal && polls < MAX_POLLS) {
-            timer = window.setTimeout(poll, POLL_MS);
-          }
+          // 'failed' (restart limit) and 'stopped' are terminal:
+          // polling them forever only wastes cycles and can mask a
+          // later manual restart state.
+          const terminal = value.state === 'stopped' || value.state === 'failed';
+          if (!terminal) timer = window.setTimeout(poll, POLL_MS);
         })
         .catch(() => {
-          if (!cancelled && polls < MAX_POLLS) timer = window.setTimeout(poll, POLL_MS);
+          if (cancelled) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+            setStatus(fallbackStatus);
+            return;
+          }
+          timer = window.setTimeout(poll, POLL_MS);
         });
     };
     poll();
@@ -82,10 +90,13 @@ function App() {
         <dt>Sidecar restarts</dt>
         <dd>{status.restarts}</dd>
       </dl>
+      <ControlPlane />
     </main>
   );
 }
-createRoot(document.getElementById('root')!).render(
+const rootElement = document.getElementById('root');
+if (!rootElement) throw new Error('root element missing');
+createRoot(rootElement).render(
   <React.StrictMode>
     <App />
   </React.StrictMode>,

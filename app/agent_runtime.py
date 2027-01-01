@@ -1,0 +1,3005 @@
+"""Agentoria Agent Runtime & Model Gateway (Batch 04).
+
+Agents are bounded, auditable run loops over a policy-enforcing model
+gateway and a closed tool registry. Deterministic planes stay authoritative:
+agent output never completes a task, side-effecting tools need a run-bound
+single-use approval, credentials are env-var references only, private data
+never routes to external providers, and no live paid call happens without
+explicit provider, classification, and budget configuration.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import http.client
+import ipaddress
+import json
+import math
+import os
+import re
+import socket
+import ssl
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from urllib.parse import unquote, urlparse
+
+from fastapi import Depends, HTTPException, Query
+from pydantic import Field, field_validator
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from app.control_plane import Audit, Base, Project, Strict, Task, audit, now, uid
+from app.execution import sanitize
+
+ROLES = {
+    "ceo": {"tools": ["task_read"], "prompt": "Plan and delegate; never execute directly."},
+    "product_manager": {"tools": ["task_read"], "prompt": "Define scope and acceptance."},
+    "technical_architect": {"tools": ["task_read"], "prompt": "Design within constraints."},
+    "engineering_manager": {"tools": ["task_read"], "prompt": "Sequence and unblock work."},
+    "backend_developer": {
+        "tools": ["task_read", "echo", "artifact_write"],
+        "prompt": "Implement backend changes.",
+    },
+    "frontend_developer": {
+        "tools": ["task_read", "echo", "artifact_write"],
+        "prompt": "Implement frontend changes.",
+    },
+    "qa_engineer": {"tools": ["task_read", "echo"], "prompt": "Verify with evidence."},
+    "independent_reviewer": {
+        "tools": ["task_read"],
+        "prompt": "Review read-only; structured findings; never approve own work.",
+    },
+}
+TOOL_PERMISSIONS = {"task_read": "read", "echo": "read", "artifact_write": "approval"}
+MAX_STEPS = 20
+MAX_BUDGET_UNITS = 100000.0
+MAX_COST_PER_1K = 1000000.0
+MAX_OUTPUT_TOKENS = 1024
+MAX_USAGE_TOKENS = 1000000
+MAX_RESPONSE_BYTES = 262144
+MAX_PROMPT_CHARS = 12000
+TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
+CLASSIFICATION_ORDER = {"public": 0, "internal": 1, "private": 2}
+API_KEY_ENV_RE = re.compile(r"^AGENTORIA_PROVIDER_[A-Z0-9_]{2,80}$")
+EPSILON = 1e-9
+# Global cap on simultaneously executing agent runs (in-process semaphore
+# plus a database count, so other processes / crashed rows also count).
+MAX_CONCURRENT_AGENT_RUNS = 4
+# A queued/running run is only recoverable once it has shown no activity
+# for this long. A single provider dispatch is capped at 120s and every
+# attempt records a step before dispatch, so a live run is never this quiet.
+STALE_RUN_SECONDS = 600
+
+
+class AgentProfile(Base):
+    __tablename__ = "agent_profiles"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    role: Mapped[str] = mapped_column(String(50), unique=True, index=True)
+    system_prompt: Mapped[str] = mapped_column(String(2000))
+    allowed_tools: Mapped[list] = mapped_column(JSON, default=list)
+    max_steps: Mapped[int] = mapped_column(Integer, default=8)
+    budget_units: Mapped[float] = mapped_column(Float, default=100.0)
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ProviderConfig(Base):
+    __tablename__ = "model_providers"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    kind: Mapped[str] = mapped_column(String(30))  # mock | ollama | openai_compatible
+    model: Mapped[str] = mapped_column(String(100))
+    base_url: Mapped[str] = mapped_column(String(300), default="")
+    api_key_env: Mapped[str] = mapped_column(String(100), default="")  # name only
+    external: Mapped[int] = mapped_column(Integer, default=0)
+    cost_per_1k: Mapped[float | None] = mapped_column(Float, nullable=True)
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AgentRun(Base):
+    __tablename__ = "agent_runs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
+    task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    classification: Mapped[str] = mapped_column(String(20), default="private")
+    provider_name: Mapped[str] = mapped_column(String(100), default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    input_text: Mapped[str] = mapped_column(String(4000), default="")
+    output_text: Mapped[str] = mapped_column(String(8000), default="")
+    steps_used: Mapped[int] = mapped_column(Integer, default=0)
+    cost_reserved: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_actual: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error_class: Mapped[str] = mapped_column(String(50), default="")
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=now)
+    ended_at: Mapped[object | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgentStep(Base):
+    __tablename__ = "agent_steps"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    run_id: Mapped[str] = mapped_column(ForeignKey("agent_runs.id"), index=True)
+    step_number: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(20))  # model | tool | system
+    name: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(20), default="completed")
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ProviderError(Exception):
+    """A provider/policy failure with a stable, non-sensitive error class.
+
+    ``dispatched`` means a request may have reached the provider, so a budget
+    reservation must not simply be released as though nothing could be billed.
+    """
+
+    def __init__(self, error_class: str, retryable: bool = False, dispatched: bool = False):
+        super().__init__(error_class)
+        self.error_class = error_class
+        self.retryable = retryable
+        self.dispatched = dispatched
+
+
+class _RunCancelled(Exception):
+    pass
+
+
+# ---- Redaction -------------------------------------------------------------
+
+# A sensitive label may be a bare word (``key=``), a separated compound
+# (``aws_secret_access_key``, ``ssh-key``, ``api key``), or a concatenated
+# camel-case compound (``AccountKey``, ``SharedAccessKey``, ``SSHKey``).
+# Segment prefixes/suffixes around a sensitive core are part of the label,
+# so ``aws_secret_access_key`` and ``my_token_value`` cannot slip past a
+# word-boundary check that only knows the bare core.
+_SEP = r"[ ._-]?"
+_SENSITIVE_CORE = (
+    rf"api{_SEP}key|access{_SEP}key|account{_SEP}key|ssh{_SEP}key|"
+    rf"private{_SEP}key|public{_SEP}key|encryption{_SEP}key|signing{_SEP}key|"
+    rf"master{_SEP}key|session{_SEP}key|auth{_SEP}key|client{_SEP}secret|"
+    rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:key|signature)|"
+    rf"secret(?:{_SEP}key)?|token|password|passwd|pwd|passphrase|"
+    rf"authorization|cookie|session(?:{_SEP}id)?|credentials?|auth|key|"
+    rf"ssn|social{_SEP}security(?:{_SEP}number)?|"
+    rf"(?:credit{_SEP})?card(?:{_SEP}number)?|cvv|cvc|iban|"
+    rf"phone(?:{_SEP}number)?|mobile(?:{_SEP}number)?|"
+    # Common non-English password labels (unicode-label bypass).
+    r"mot de passe|passwort|contraseña|contrasena|senha|пароль|كلمة السر"
+)
+_SENSITIVE_KEY = (
+    rf"(?:[A-Za-z0-9]+[_-])*(?:{_SENSITIVE_CORE})(?:[_-][A-Za-z0-9]+)*"
+    # Concatenated compounds with no separator at all.
+    r"|(?:aws|azure|gcp|account|ssh|api|access|private|public|client|"
+    r"encryption|signing|master|session|auth|sharedaccess)key"
+    r"|(?:aws|client|app|api)secret"
+    r"|(?:access|refresh|auth|session)token"
+)
+
+# Cyrillic/Greek look-alikes that NFKC does not fold to Latin.
+_CONFUSABLES = str.maketrans(
+    {
+        "\u0430": "a",
+        "\u0435": "e",
+        "\u043e": "o",
+        "\u0440": "p",
+        "\u0441": "c",
+        "\u0445": "x",
+        "\u0443": "y",
+        "\u0456": "i",
+        "\u0458": "j",
+        "\u0455": "s",
+        "\u04bb": "h",
+        "\u043a": "k",
+        "\u043c": "m",
+        "\u043d": "h",
+        "\u0442": "t",
+        "\u0432": "b",
+        "\u0410": "A",
+        "\u0415": "E",
+        "\u041e": "O",
+        "\u0420": "P",
+        "\u0421": "C",
+        "\u0425": "X",
+        "\u0406": "I",
+        "\u0405": "S",
+        "\u0391": "A",
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u039a": "K",
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03a1": "P",
+        "\u03a4": "T",
+        "\u03a7": "X",
+        "\u03bf": "o",
+        "\u03b1": "a",
+        "\u03b5": "e",
+        "\u03b9": "i",
+        "\u03ba": "k",
+        "\u03c1": "p",
+        "\u03c4": "t",
+        "\u03c7": "x",
+    }
+)
+
+
+def _normalize_for_redaction(value: str) -> str:
+    """Fold encoded/unicode spellings so labels and delimiters are visible.
+
+    Percent-encoding (``api%5fkey%3d``), HTML entities (``api&#95;key&#61;``),
+    ``\\uXXXX``/``\\xXX`` escapes, fullwidth forms, zero-width/format
+    characters inside a label, unicode dashes/colons, and homoglyph labels
+    all normalize to the plain spelling the redaction patterns understand.
+    Decoding is repeated a bounded number of times for double encoding.
+    """
+    normalized = value
+    for _ in range(3):
+        previous = normalized
+        normalized = unicodedata.normalize("NFKC", normalized)
+        normalized = normalized.translate(_CONFUSABLES)
+        # Drop zero-width / format characters that can split a label.
+        normalized = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+        normalized = re.sub(r"[\u2010-\u2015\u2212]", "-", normalized)
+        normalized = re.sub(r"[\uff1a\u02f8\ua789]", ":", normalized)
+        normalized = html.unescape(normalized)
+        normalized = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)),
+            normalized,
+        )
+        normalized = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)),
+            normalized,
+        )
+        normalized = unquote(normalized)
+        if normalized == previous:
+            break
+    return normalized
+
+
+def _redact_plain(value: str) -> str:
+    value = re.sub(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        "[redacted-private-key]",
+        value,
+        flags=re.I | re.S,
+    )
+    # URL userinfo and sensitive query parameters.
+    value = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1[redacted]@", value)
+    value = re.sub(
+        rf"(?i)([?&](?:{_SENSITIVE_KEY}|signature|sig)=)[^&\s#]+",
+        r"\1[redacted]",
+        value,
+    )
+    # Authorization schemes (incl. ``Authorization: Token <value>``) and
+    # cookie headers. Schemes run before assignments so the credential
+    # itself, not just the scheme word, is removed.
+    value = re.sub(
+        r"(?i)\b(Bearer|Basic|Token|ApiKey|API-Key)\s+[A-Za-z0-9._~+/=-]+",
+        r"\1 [redacted]",
+        value,
+    )
+    value = re.sub(r"(?im)^(\s*(?:cookie|set-cookie)\s*:).*$", r"\1 [redacted]", value)
+    # Quoted JSON / assignments first, then unquoted assignments.
+    value = re.sub(
+        rf"""(?i)(["']?(?:{_SENSITIVE_KEY})["']?\s*[:=]\s*")([^"]*)(")""",
+        r"\1[redacted]\3",
+        value,
+    )
+    value = re.sub(
+        rf"(?i)(['\"]?(?:{_SENSITIVE_KEY})['\"]?\s*[:=]\s*')([^']*)(')",
+        r"\1[redacted]\3",
+        value,
+    )
+    value = re.sub(
+        rf"(?i)\b({_SENSITIVE_KEY})\b(\s*[:=]\s*)[^\s,;}}\]]+",
+        r"\1\2[redacted]",
+        value,
+    )
+    # ``label is <value>`` phrasing for the strongest credential labels.
+    value = re.sub(
+        rf"(?i)\b({_SENSITIVE_KEY})\b(\s+is\s+)[^\s,;}}\]]+",
+        r"\1\2[redacted]",
+        value,
+    )
+    # Personal identifiers with an explicit label but no delimiter.
+    value = re.sub(
+        r"(?i)\b(ssn|social[ -]security(?: number)?|phone(?: number)?|"
+        r"credit card(?: number)?|card number)\b\s*[:#]?\s*"
+        r"\+?[\d(][\d\s().-]{5,}\d",
+        r"\1 [redacted]",
+        value,
+    )
+    # Payment card numbers: grouped (incl. Amex 4-6-5) or contiguous.
+    value = re.sub(
+        r"\b(?:\d{4}[ -]\d{4}[ -]\d{4}(?:[ -]\d{1,4})?|"
+        r"\d{4}[ -]\d{6}[ -]\d{5}|\d{13,19})\b",
+        "[redacted-card]",
+        value,
+    )
+    # US SSN shape.
+    value = re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "[redacted-ssn]", value)
+    # Phone numbers: NANP shapes and international ``+`` shapes. Dates
+    # (2027-01-01) and version strings do not match either shape.
+    value = re.sub(
+        r"(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b",
+        "[redacted-phone]",
+        value,
+    )
+
+    def _intl_phone(match: re.Match) -> str:
+        digits = re.sub(r"\D", "", match.group(0))
+        return "[redacted-phone]" if 10 <= len(digits) <= 15 else match.group(0)
+
+    value = re.sub(r"\+\d[\d\s().-]{8,}\d", _intl_phone, value)
+    # Well-known credential shapes.
+    value = re.sub(
+        r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|"
+        r"github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|"
+        r"xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|AIza[A-Za-z0-9_-]{12,}|"
+        r"hf_[A-Za-z0-9]{8,}|pypi-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})\b",
+        "[redacted]",
+        value,
+    )
+    # JWTs.
+    value = re.sub(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        "[redacted]",
+        value,
+    )
+    # Email addresses are personal data and do not belong in prompts/logs.
+    value = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[redacted-email]", value)
+    return sanitize(value)
+
+
+def redact(text: object) -> str:
+    """Redact credentials and common personal identifiers from any text sink.
+
+    Benign text is returned byte-for-byte (only control characters are
+    sanitized). If an encoded/unicode spelling hides a credential, the
+    normalized-and-redacted form is returned instead, so the secret cannot
+    reach a prompt, log, or external provider in decodable form.
+    """
+    value = "" if text is None else str(text)
+    normalized = _normalize_for_redaction(value)
+    redacted = _redact_plain(normalized)
+    if redacted != sanitize(normalized):
+        return redacted
+    return sanitize(value)
+
+
+def redact_value(value: object, _depth: int = 0) -> object:
+    if _depth > 6:
+        return "[redacted]"
+    if isinstance(value, str):
+        return redact(value)[:2000]
+    if isinstance(value, dict):
+        out: dict[str, object] = {}
+        for key, item in list(value.items())[:100]:
+            safe_key = redact(str(key))[:100]
+            # Anchored: a compound sensitive label redacts its value, but a
+            # benign key merely containing a core substring (reserve_tokens,
+            # monkey) does not.
+            if re.fullmatch(_SENSITIVE_KEY, str(key).strip(), re.I):
+                out[safe_key] = "[redacted]"
+            else:
+                out[safe_key] = redact_value(item, _depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_value(item, _depth + 1) for item in list(value)[:100]]
+    if isinstance(value, (int, float, bool)) or value is None:
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+    return redact(str(value))[:2000]
+
+
+def _audit(db: Session, event: str, entity_type: str, entity_id: str, actor: str, detail=None):
+    safe = redact_value(detail or {})
+    audit(db, event, entity_type, entity_id, actor, safe if isinstance(safe, dict) else {})
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _canonical_hash(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _contains_sensitive(text: object) -> bool:
+    value = "" if text is None else str(text)
+    if redact(value) != sanitize(value):
+        return True
+    # Keyword floor on the normalized spelling, so an encoded or unicode
+    # label still classifies private even without a recognizable value.
+    normalized = _normalize_for_redaction(value)
+    return bool(
+        re.search(
+            r"(?i)\b(confidential|private|secret|password|passwd|passphrase|"
+            r"credentials?|api[ ._-]?key|access[ ._-]?key|accountkey|ssh[ ._-]?key|"
+            r"aws[ ._-]?secret|token|ssn|social[ -]security|credit[ -]card|"
+            r"card[ -]number|phone[ -]number)\b",
+            normalized,
+        )
+    )
+
+
+# ---- Provider URL / SSRF validation ---------------------------------------
+
+
+@dataclass(frozen=True)
+class ValidatedURL:
+    scheme: str
+    hostname: str
+    port: int
+    path: str
+    external: bool
+    loopback: bool
+    addresses: tuple[str, ...] = ()
+
+
+def _ip_kind(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    # Encoded/transition forms are never accepted as a provider destination.
+    if isinstance(ip, ipaddress.IPv6Address) and (
+        ip.ipv4_mapped is not None or ip.sixtofour is not None or ip.teredo is not None
+    ):
+        return "blocked"
+    if ip.is_loopback:
+        return "loopback"
+    if (
+        ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return "blocked"
+    return "global"
+
+
+def _resolve_host(hostname: str, port: int) -> tuple[str, ...]:
+    infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP, type=socket.SOCK_STREAM)
+    addresses: list[str] = []
+    for info in infos:
+        address = str(info[4][0])
+        if address not in addresses:
+            addresses.append(address)
+    return tuple(addresses)
+
+
+def _validate_provider_url(
+    base_url: str, *, resolve: bool = False, for_call: bool = False
+) -> ValidatedURL:
+    """Validate a provider base URL.
+
+    Syntactic/IP-literal checks always run. Hostnames are resolved and every
+    answer must be globally routable (or loopback for the exact name
+    ``localhost``). At call time resolution is mandatory and the transport
+    pins the validated address, closing DNS-rebinding between check and use.
+    Registration may store a currently-unresolvable public hostname, but it
+    can never be called until call-time validation succeeds.
+    """
+    raw = (base_url or "").strip()
+    if (
+        not raw
+        or len(raw) > 300
+        or raw != base_url.strip()
+        or any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw)
+        or "\\" in raw
+        or "#" in raw
+        or "?" in raw
+    ):
+        raise ValueError("base_url_not_allowed")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError("base_url_not_allowed")
+    if parsed.username or parsed.password or "@" in parsed.netloc or "%" in parsed.netloc:
+        raise ValueError("base_url_not_allowed")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise ValueError("base_url_not_allowed") from None
+    if not 1 <= port <= 65535:
+        raise ValueError("base_url_not_allowed")
+
+    path = parsed.path or ""
+    decoded_path = unquote(path)
+    if (
+        "//" in path
+        or ";" in path
+        or "\\" in decoded_path
+        or any(ord(ch) <= 32 or ord(ch) == 127 for ch in decoded_path)
+        or any(segment in (".", "..") for segment in decoded_path.split("/"))
+    ):
+        raise ValueError("base_url_not_allowed")
+    path = path.rstrip("/")
+
+    hostname = parsed.hostname.rstrip(".").lower()
+    if not hostname or parsed.hostname.endswith(".") or "_" in hostname or len(hostname) > 253:
+        raise ValueError("base_url_not_allowed")
+
+    loopback = False
+    addresses: tuple[str, ...] = ()
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        kind = _ip_kind(ip)
+        if kind == "blocked":
+            raise ValueError("base_url_not_allowed")
+        loopback = kind == "loopback"
+        addresses = (str(ip),)
+        hostname_ascii = str(ip)
+    else:
+        labels = hostname.split(".")
+        # Reject every non-canonical numeric IPv4 spelling: 2130706433,
+        # 0x7f000001, 0177.0.0.1, 127.1, 127.000.0.1, and friends.
+        if all(re.fullmatch(r"0x[0-9a-f]+|[0-9]+", label) for label in labels):
+            raise ValueError("base_url_not_allowed")
+        if hostname == "localhost":
+            loopback = True
+            addresses = ("127.0.0.1", "::1")
+            hostname_ascii = hostname
+        elif hostname.endswith(".localhost"):
+            raise ValueError("base_url_not_allowed")
+        else:
+            if len(labels) < 2:
+                raise ValueError("base_url_not_allowed")
+            for label in labels:
+                if (
+                    not label
+                    or len(label) > 63
+                    or label.startswith("-")
+                    or label.endswith("-")
+                    or not re.fullmatch(r"[a-z0-9-]+", label, re.I)
+                    and not any(ord(ch) > 127 for ch in label)
+                ):
+                    raise ValueError("base_url_not_allowed")
+            try:
+                hostname_ascii = hostname.encode("idna").decode("ascii").lower()
+            except (UnicodeError, ValueError):
+                raise ValueError("base_url_not_allowed") from None
+            if resolve:
+                try:
+                    resolved = _resolve_host(hostname_ascii, port)
+                except (OSError, UnicodeError):
+                    if for_call:
+                        raise ProviderError("provider_dns_failed", retryable=True) from None
+                    resolved = ()
+                if resolved:
+                    kinds = []
+                    for address in resolved:
+                        try:
+                            kinds.append(_ip_kind(ipaddress.ip_address(address)))
+                        except ValueError:
+                            kinds.append("blocked")
+                    if any(kind != "global" for kind in kinds):
+                        if for_call:
+                            raise ProviderError("provider_ssrf_blocked") from None
+                        raise ValueError("base_url_not_allowed")
+                    addresses = resolved
+                elif for_call:
+                    raise ProviderError("provider_dns_failed", retryable=True)
+
+    if parsed.scheme == "http" and not loopback:
+        raise ValueError("base_url_not_allowed")
+    return ValidatedURL(
+        scheme=parsed.scheme,
+        hostname=hostname_ascii,
+        port=port,
+        path=path,
+        external=not loopback,
+        loopback=loopback,
+        addresses=addresses,
+    )
+
+
+def _validate_provider_kind(
+    kind: str, validated: ValidatedURL, api_key_env: str, external_flag: bool
+) -> None:
+    """Enforce kind/locality and credential-transport rules.
+
+    Locality is a property of the kind, not a label the registrant picks:
+    ``ollama`` is a local runtime and must stay on loopback with no
+    credential; a bearer key is never sent in cleartext, so plain HTTP is
+    only ever the keyless loopback Ollama endpoint. Raises ``ValueError``
+    with a stable error class.
+    """
+    if kind == "ollama":
+        if not validated.loopback or external_flag:
+            raise ValueError("ollama_must_be_local")
+        if api_key_env:
+            raise ValueError("ollama_must_not_have_key")
+    elif kind == "openai_compatible":
+        if validated.loopback and validated.scheme != "https":
+            # Cleartext loopback is reserved for keyless Ollama; an
+            # OpenAI-compatible endpoint (keyed or not) must use TLS.
+            raise ValueError("cleartext_bearer_not_allowed")
+        if validated.external and not api_key_env:
+            raise ValueError("provider_key_env_required")
+    else:
+        raise ValueError("provider_not_configured")
+    if api_key_env and validated.scheme != "https":
+        raise ValueError("cleartext_bearer_not_allowed")
+
+
+def _provider_origin(kind: str, validated: ValidatedURL) -> tuple[str, str, str, int]:
+    """The origin a credential is bound to: kind + scheme + host + port."""
+    return (kind, validated.scheme, validated.hostname, validated.port)
+
+
+def _validated_provider(provider: ProviderConfig) -> tuple[ValidatedURL, bool]:
+    """Validate URL + kind/locality for a stored provider row.
+
+    Re-run on every use so a tampered row (public Ollama URL, key added to
+    a loopback HTTP endpoint, external flag cleared) can never route or
+    dispatch. Raises ``ValueError`` with a stable error class.
+    """
+    validated = _validate_provider_url(provider.base_url or "")
+    _validate_provider_kind(
+        provider.kind, validated, provider.api_key_env or "", bool(provider.external)
+    )
+    return validated, bool(provider.external) or validated.external
+
+
+def _provider_external(provider: ProviderConfig) -> bool:
+    """Re-derive externality from the current URL on every use.
+
+    The stored flag can only make routing more conservative; it can never
+    turn a public URL into a local provider.
+    """
+    if provider.kind == "mock":
+        if provider.base_url or provider.api_key_env or provider.external:
+            raise ValueError("provider_not_configured")
+        return False
+    return _validated_provider(provider)[1]
+
+
+def _credential_binding_conflicts(providers: list[ProviderConfig]) -> set[str]:
+    """Env-var names bound to more than one credential origin.
+
+    A credential reference may only ever be sent to the single origin
+    (kind/scheme/host/port) it was registered for. The same env var
+    appearing on providers with different origins — however it got there —
+    makes every provider using it ineligible until the owner fixes it.
+    """
+    origins: dict[str, set[tuple[str, str, str, int]]] = {}
+    for provider in providers:
+        if not provider.api_key_env:
+            continue
+        try:
+            validated, _external = _validated_provider(provider)
+        except ValueError:
+            continue
+        origins.setdefault(provider.api_key_env, set()).add(
+            _provider_origin(provider.kind, validated)
+        )
+    return {env for env, seen in origins.items() if len(seen) > 1}
+
+
+def _provider_cost(provider: ProviderConfig, external: bool) -> float | None:
+    cost = provider.cost_per_1k
+    if cost is None:
+        # Local compute has a known zero gateway cost. An external provider
+        # with unknown pricing is never called under a budget.
+        return None if external else 0.0
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return None
+    cost = float(cost)
+    if not math.isfinite(cost) or cost < 0 or cost > MAX_COST_PER_1K:
+        return None
+    return cost
+
+
+# ---- Model gateway ----------------------------------------------------------
+
+
+def _mock_complete(provider: ProviderConfig, prompt: str) -> dict:
+    """Deterministic test provider. Clearly a mock; never a real model."""
+    if "Tool result" in prompt:
+        return {"text": "done after tool", "tool": None, "usage_tokens": 8}
+    if "TOOL:echo" in prompt:
+        return {
+            "text": "",
+            "tool": {"name": "echo", "input": {"text": "hello from agent"}},
+            "usage_tokens": 12,
+        }
+    if "TOOL:artifact_write" in prompt:
+        return {
+            "text": "",
+            "tool": {"name": "artifact_write", "input": {"name": "note.txt", "text": "agent note"}},
+            "usage_tokens": 12,
+        }
+    return {
+        "text": f"[{provider.model}] plan: {prompt[:200]}",
+        "tool": None,
+        "usage_tokens": max(1, len(prompt) // 4),
+    }
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port, address, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._address = address
+
+    def connect(self):
+        self.sock = socket.create_connection((self._address, self.port), self.timeout)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port, address, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._address = address
+
+    def connect(self):
+        raw = socket.create_connection((self._address, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+def _http_transport(
+    validated: ValidatedURL, path: str, payload: dict, headers: dict, timeout: float
+) -> tuple[int, bytes, dict]:
+    """POST to a validated, pinned IP. Redirects are returned, never followed."""
+    if not validated.addresses:
+        raise ProviderError("provider_dns_failed", retryable=True)
+    body = json.dumps(payload).encode()
+    deadline = time.monotonic() + timeout
+    last_connect_error: Exception | None = None
+    for address in validated.addresses:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if validated.scheme == "https":
+            conn = _PinnedHTTPSConnection(
+                validated.hostname,
+                validated.port,
+                address,
+                remaining,
+                ssl.create_default_context(),
+            )
+        else:
+            conn = _PinnedHTTPConnection(validated.hostname, validated.port, address, remaining)
+        try:
+            conn.connect()
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            last_connect_error = exc
+            conn.close()
+            continue
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(max(deadline - time.monotonic(), 0.001))
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+            chunks: list[bytes] = []
+            total = 0
+            while total <= MAX_RESPONSE_BYTES:
+                if conn.sock is not None:
+                    conn.sock.settimeout(max(deadline - time.monotonic(), 0.001))
+                chunk = response.read(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            data = b"".join(chunks)
+            response_headers = {k.lower(): v for k, v in response.getheaders()}
+            return int(response.status), data, response_headers
+        except (OSError, ssl.SSLError, http.client.HTTPException):
+            # The request may have been dispatched; do not silently retry it
+            # against another address and risk a duplicate paid call.
+            raise ProviderError("provider_unavailable", retryable=False, dispatched=True) from None
+        finally:
+            conn.close()
+    raise ProviderError("provider_unavailable", retryable=True) from last_connect_error
+
+
+def _valid_usage(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ProviderError("malformed_provider_response", dispatched=True)
+    if value < 0 or value > MAX_USAGE_TOKENS:
+        raise ProviderError("malformed_provider_response", dispatched=True)
+    return value
+
+
+def _http_complete(provider: ProviderConfig, prompt: str, timeout: float) -> dict:
+    try:
+        validated = _validate_provider_url(provider.base_url or "", resolve=True, for_call=True)
+        # Kind/locality is re-checked at dispatch: a tampered row cannot
+        # turn Ollama external, attach a key to cleartext loopback, or
+        # send a bearer over plain HTTP.
+        _validate_provider_kind(
+            provider.kind, validated, provider.api_key_env or "", bool(provider.external)
+        )
+    except ValueError as exc:
+        raise ProviderError(str(exc) or "provider_ssrf_blocked") from None
+    external = bool(provider.external) or validated.external
+    cost = _provider_cost(provider, external)
+    if cost is None:
+        raise ProviderError("unknown_provider_cost")
+
+    key = ""
+    if provider.api_key_env:
+        if not API_KEY_ENV_RE.fullmatch(provider.api_key_env):
+            raise ProviderError("provider_not_configured")
+        key = os.environ.get(provider.api_key_env, "")
+        if key and (key.strip() != key or any(ord(ch) <= 32 or ord(ch) == 127 for ch in key)):
+            raise ProviderError("provider_not_configured")
+    if provider.kind == "openai_compatible" and external and not key:
+        raise ProviderError("provider_not_configured")
+    if not provider.model or any(ord(ch) <= 31 or ord(ch) == 127 for ch in provider.model):
+        raise ProviderError("provider_not_configured")
+
+    endpoint = "/api/generate" if provider.kind == "ollama" else "/chat/completions"
+    path = f"{validated.path}{endpoint}"
+    if provider.kind == "ollama":
+        payload = {
+            "model": provider.model,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"num_predict": MAX_OUTPUT_TOKENS, "temperature": 0},
+        }
+    else:
+        payload = {
+            "model": provider.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": MAX_OUTPUT_TOKENS,
+            "temperature": 0,
+        }
+    host_header = validated.hostname
+    if ":" in host_header and not host_header.startswith("["):
+        host_header = f"[{host_header}]"
+    default_port = 443 if validated.scheme == "https" else 80
+    if validated.port != default_port:
+        host_header = f"{host_header}:{validated.port}"
+    headers = {
+        "Host": host_header,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+        "Connection": "close",
+        "User-Agent": "Agentoria/1",
+        **({"Authorization": f"Bearer {key}"} if key else {}),
+    }
+    status, raw, response_headers = _http_transport(validated, path, payload, headers, timeout)
+    if 300 <= status < 400:
+        # Never follow a provider redirect, and never forward Authorization
+        # to a Location chosen by the first endpoint.
+        raise ProviderError("provider_redirect_refused", dispatched=True)
+    if status == 429 or status >= 500:
+        raise ProviderError(f"provider_http_{status}", retryable=True, dispatched=True)
+    if status < 200 or status >= 300:
+        raise ProviderError(f"provider_http_{status}", dispatched=True)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ProviderError("malformed_provider_response", dispatched=True)
+    encoding = response_headers.get("content-encoding", "identity").lower()
+    if encoding not in ("", "identity"):
+        raise ProviderError("malformed_provider_response", dispatched=True)
+    content_type = response_headers.get("content-type", "").lower()
+    if "text/html" in content_type:
+        raise ProviderError("malformed_provider_response", dispatched=True)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise ProviderError("malformed_provider_response", dispatched=True) from None
+    if not isinstance(data, dict) or "error" in data:
+        raise ProviderError("malformed_provider_response", dispatched=True)
+
+    if provider.kind == "ollama":
+        text = data.get("response")
+        if not isinstance(text, str):
+            raise ProviderError("malformed_provider_response", dispatched=True)
+        eval_count = _valid_usage(data.get("eval_count"))
+        prompt_count = _valid_usage(data.get("prompt_eval_count"))
+        # Both input and output counts are required to know usage. A
+        # missing/zero input count is unknown usage, never a zero cost.
+        usage = None
+        if eval_count is not None and prompt_count:
+            usage = _valid_usage(eval_count + prompt_count)
+        result = {"text": text[:8000], "tool": None, "usage_tokens": usage}
+    else:
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError("malformed_provider_response", dispatched=True)
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ProviderError("malformed_provider_response", dispatched=True)
+        content = message.get("content")
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "text":
+                    raise ProviderError("malformed_provider_response", dispatched=True)
+                if not isinstance(part.get("text"), str):
+                    raise ProviderError("malformed_provider_response", dispatched=True)
+                parts.append(part["text"])
+            content = "".join(parts)
+        if not isinstance(content, str):
+            raise ProviderError("malformed_provider_response", dispatched=True)
+        usage_obj = data.get("usage")
+        if usage_obj is not None and not isinstance(usage_obj, dict):
+            raise ProviderError("malformed_provider_response", dispatched=True)
+        usage_obj = usage_obj or {}
+        # Input and output counts must both be reported (either naming
+        # convention). A bare/zero total, or a missing/zero input count,
+        # is unknown usage — the prompt was non-empty, so its cost cannot
+        # honestly be recorded as zero.
+        input_tokens = _valid_usage(usage_obj.get("prompt_tokens", usage_obj.get("input_tokens")))
+        output_tokens = _valid_usage(
+            usage_obj.get("completion_tokens", usage_obj.get("output_tokens"))
+        )
+        total_tokens = _valid_usage(usage_obj.get("total_tokens"))
+        usage = None
+        if input_tokens and output_tokens is not None:
+            usage = _valid_usage(input_tokens + output_tokens)
+            if total_tokens is not None and total_tokens != usage:
+                raise ProviderError("malformed_provider_response", dispatched=True)
+        result = {"text": content[:8000], "tool": None, "usage_tokens": usage}
+
+    if (cost > 0 or external) and not result["usage_tokens"]:
+        raise ProviderError("usage_unknown", dispatched=True)
+    return result
+
+
+def _validate_result(result: object) -> dict:
+    if not isinstance(result, dict):
+        raise ProviderError("malformed_provider_response", dispatched=True)
+    text = result.get("text")
+    tool = result.get("tool")
+    if not isinstance(text, str) or len(text) > 8000:
+        raise ProviderError("malformed_provider_response", dispatched=True)
+    if tool is not None:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            raise ProviderError("malformed_provider_response", dispatched=True)
+        if not isinstance(tool.get("input", {}), dict):
+            raise ProviderError("malformed_provider_response", dispatched=True)
+    return {
+        "text": text,
+        "tool": tool,
+        "usage_tokens": _valid_usage(result.get("usage_tokens")),
+    }
+
+
+def call_provider(provider: ProviderConfig, prompt: str, timeout: float = 30.0) -> dict:
+    timeout = min(max(float(timeout), 0.1), 120.0)
+    if provider.kind == "mock":
+        if provider.base_url or provider.api_key_env or provider.external:
+            raise ProviderError("provider_not_configured")
+        result = _mock_complete(provider, prompt)
+    elif provider.kind in ("ollama", "openai_compatible"):
+        result = _http_complete(provider, prompt, timeout)
+    else:
+        raise ProviderError("provider_not_configured")
+    result = _validate_result(result)
+    try:
+        external = _provider_external(provider)
+    except ValueError:
+        raise ProviderError("provider_not_configured", dispatched=provider.kind != "mock") from None
+    cost = _provider_cost(provider, external)
+    if cost is None:
+        raise ProviderError("unknown_provider_cost", dispatched=provider.kind != "mock")
+    # Zero/missing usage on a paid or external call is unknown cost, not
+    # a free call. Only a genuinely local zero-cost provider may settle
+    # at a known zero.
+    if (cost > 0 or external) and not result["usage_tokens"]:
+        raise ProviderError("usage_unknown", dispatched=True)
+    return result
+
+
+def select_providers(
+    db: Session, classification: str, provider_name: str | None = None
+) -> list[ProviderConfig]:
+    """Eligible providers in deterministic cost order.
+
+    An explicit provider is used alone (no silent fallback). By default the
+    mock is excluded whenever an eligible real provider exists, so it cannot
+    shadow configured providers; it remains the local fallback when it is the
+    only eligible provider and can always be selected explicitly.
+    """
+    rows = db.scalars(select(ProviderConfig).where(ProviderConfig.enabled == 1)).all()
+    # A credential bound to two origins is eligible for neither.
+    binding_conflicts = _credential_binding_conflicts(list(rows))
+    if provider_name:
+        rows = [row for row in rows if row.name == provider_name]
+        if not rows:
+            raise ProviderError("provider_not_available")
+    eligible: list[tuple[float, object, ProviderConfig]] = []
+    saw_unknown_cost = False
+    saw_classification_block = False
+    saw_invalid = False
+    for provider in rows:
+        if provider.api_key_env and provider.api_key_env in binding_conflicts:
+            saw_invalid = True
+            continue
+        try:
+            external = _provider_external(provider)
+        except ValueError:
+            saw_invalid = True
+            continue
+        if classification == "private" and external:
+            saw_classification_block = True
+            continue
+        cost = _provider_cost(provider, external)
+        if cost is None:
+            saw_unknown_cost = True
+            continue
+        eligible.append((cost, provider.created_at, provider))
+    if not eligible:
+        if provider_name and saw_classification_block:
+            raise ProviderError("classification_blocked")
+        if saw_unknown_cost:
+            raise ProviderError("unknown_provider_cost")
+        if provider_name and saw_invalid:
+            raise ProviderError("provider_not_configured")
+        raise ProviderError("no_provider_for_classification")
+    eligible.sort(key=lambda item: (item[0], item[1]))
+    providers = [item[2] for item in eligible]
+    if not provider_name and any(p.kind != "mock" for p in providers):
+        providers = [p for p in providers if p.kind != "mock"]
+    return providers
+
+
+def gateway_complete(
+    db: Session,
+    classification: str,
+    prompt: str,
+    timeout: float = 30.0,
+    provider_name: str | None = None,
+    before_call=None,
+    after_call=None,
+) -> tuple[ProviderConfig, dict, object]:
+    """Route by privacy then cost; retry retryable once; fall back in order.
+
+    ``before_call`` reserves budget and records the attempt before dispatch;
+    ``after_call`` settles/records every attempt, including failures.
+    """
+    providers = select_providers(db, classification, provider_name)
+    last: ProviderError | None = None
+    for provider in providers:
+        for attempt in (1, 2):
+            reservation = before_call(provider, attempt) if before_call else None
+            try:
+                result = call_provider(provider, prompt, timeout)
+            except ProviderError as exc:
+                if after_call:
+                    after_call(provider, reservation, None, exc)
+                last = exc
+                if exc.retryable and attempt == 1:
+                    continue
+                # Only availability failures may fall back. A dispatched,
+                # malformed, redirect, SSRF, auth, or usage failure is
+                # terminal: silently sending the prompt to another provider
+                # would be an unexpected second dispatch.
+                if exc.dispatched and not exc.retryable:
+                    raise
+                if (
+                    exc.error_class
+                    not in (
+                        "provider_not_available",
+                        "provider_dns_failed",
+                        "provider_unavailable",
+                    )
+                    and not exc.retryable
+                ):
+                    raise
+                break
+            settlement = after_call(provider, reservation, result, None) if after_call else None
+            return provider, result, settlement
+    raise last or ProviderError("gateway_failed")
+
+
+# ---- Context ----------------------------------------------------------------
+
+
+def build_context(db: Session, task_id: str | None, input_text: str) -> str:
+    parts = [f"Request: {redact(input_text)[:2000]}"]
+    if task_id:
+        task = db.get(Task, task_id)
+        if task:
+            project = db.get(Project, task.project_id)
+            parts.append(
+                f"Task: {redact(task.title)[:300]} status={redact(task.status)[:50]} "
+                f"priority={redact(task.priority)[:50]} "
+                f"project={redact(project.name)[:200] if project else '?'}"
+            )
+            parts.append(f"Description: {redact(task.description)[:1000]}")
+    return "\n".join(parts)[:4000]
+
+
+def build_prompt(system_prompt: str, context: str, history: list[str]) -> str:
+    """Preserve the system prompt, original context, and latest history."""
+    head = f"System: {redact(system_prompt)[:1000]}\nContext:\n{context}"
+    if not history:
+        return head[:MAX_PROMPT_CHARS]
+    history_text = "\n".join(redact(item)[:2000] for item in history)
+    prompt = f"{head}\nHistory:\n{history_text}\nContinue the task."
+    if len(prompt) <= MAX_PROMPT_CHARS:
+        return prompt
+    suffix = "\nContinue the task."
+    available = (
+        MAX_PROMPT_CHARS
+        - len(head)
+        - len("\nHistory:\n[earlier history truncated]\n")
+        - len(suffix)
+    )
+    tail = history_text[-max(available, 0) :] if available > 0 else ""
+    return f"{head}\nHistory:\n[earlier history truncated]\n{tail}{suffix}"[:MAX_PROMPT_CHARS]
+
+
+def run_out(r: AgentRun, pending_approval_id: str | None = None) -> dict:
+    return {
+        "id": r.id,
+        "agent_id": r.agent_id,
+        "task_id": r.task_id,
+        "status": r.status,
+        "classification": r.classification,
+        "provider": redact(r.provider_name)[:100],
+        "model": redact(r.model)[:100],
+        "output_text": redact(r.output_text)[:8000],
+        "steps_used": r.steps_used,
+        "cost_reserved": r.cost_reserved,
+        "cost_actual": r.cost_actual,
+        "error_class": r.error_class,
+        "pending_approval_id": pending_approval_id,
+        "created_at": r.created_at.isoformat(),
+    }
+
+
+# ---- Request schemas ---------------------------------------------------------
+
+
+def _strip_required(value: object) -> object:
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError("blank")
+    return value
+
+
+def _strip_optional(value: object) -> object:
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError("blank")
+    return value
+
+
+class AgentIn(Strict):
+    role: str = Field(pattern="^(" + "|".join(ROLES) + ")$")
+    max_steps: int = Field(default=8, ge=1, le=MAX_STEPS)
+    budget_units: float = Field(default=100.0, gt=0, le=MAX_BUDGET_UNITS)
+
+    @field_validator("budget_units")
+    @classmethod
+    def _finite_budget(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("budget_not_finite")
+        return value
+
+
+class ProviderIn(Strict):
+    name: str = Field(min_length=1, max_length=100)
+    kind: str = Field(pattern="^(mock|ollama|openai_compatible)$")
+    model: str = Field(min_length=1, max_length=100)
+    base_url: str = Field(default="", max_length=300)
+    api_key_env: str = Field(default="", pattern=r"^$|^AGENTORIA_PROVIDER_[A-Z0-9_]{2,80}$")
+    external: bool = False
+    cost_per_1k: float | None = Field(default=None, ge=0, le=MAX_COST_PER_1K)
+
+    @field_validator("name", "model", "base_url", mode="before")
+    @classmethod
+    def _strip_fields(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("name", "model")
+    @classmethod
+    def _nonblank(cls, value: str) -> str:
+        if not value or any(ord(ch) <= 31 or ord(ch) == 127 for ch in value):
+            raise ValueError("blank_or_control")
+        return value
+
+    @field_validator("cost_per_1k")
+    @classmethod
+    def _finite_cost(cls, value: float | None) -> float | None:
+        if value is not None and not math.isfinite(value):
+            raise ValueError("cost_not_finite")
+        return value
+
+
+class RunIn(Strict):
+    role: str = Field(pattern="^(" + "|".join(ROLES) + ")$")
+    task_id: str | None = Field(default=None, max_length=100)
+    input_text: str = Field(min_length=1, max_length=4000)
+    classification: str | None = Field(default=None, pattern="^(public|internal|private)$")
+    provider_name: str | None = Field(default=None, max_length=100)
+    approval_id: str | None = Field(default=None, max_length=100)
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+    @field_validator("input_text", mode="before")
+    @classmethod
+    def _input_nonblank(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("blank")
+        return value
+
+    @field_validator("task_id", "provider_name", "approval_id", "idempotency_key", mode="before")
+    @classmethod
+    def _optional_nonblank(cls, value: object) -> object:
+        return _strip_optional(value)
+
+
+class ResumeIn(Strict):
+    approval_id: str = Field(min_length=1, max_length=100)
+
+    @field_validator("approval_id", mode="before")
+    @classmethod
+    def _approval_nonblank(cls, value: object) -> object:
+        return _strip_required(value)
+
+
+class ApprovalDecisionIn(Strict):
+    reason: str = Field(default="", max_length=1000)
+
+
+# ---- Effective governance ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EffectiveAgent:
+    id: str
+    role: str
+    system_prompt: str
+    allowed_tools: tuple[str, ...]
+    max_steps: int
+    budget_units: float
+    enabled: bool
+
+
+def effective_agent(agent: AgentProfile) -> EffectiveAgent:
+    """Re-enforce canonical role tools/prompt and global caps at runtime.
+
+    Stored profile rows are configuration, not authority: a tampered row
+    cannot grant the reviewer a write tool or raise step/budget caps.
+    """
+    cfg = ROLES[agent.role]
+    stored_tools = agent.allowed_tools if isinstance(agent.allowed_tools, list) else []
+    allowed = tuple(tool for tool in cfg["tools"] if tool in stored_tools)
+    try:
+        max_steps = int(agent.max_steps)
+    except (TypeError, ValueError):
+        max_steps = 1
+    max_steps = min(max(max_steps, 1), MAX_STEPS)
+    try:
+        budget = float(agent.budget_units)
+    except (TypeError, ValueError):
+        budget = 0.0
+    if not math.isfinite(budget) or budget <= 0:
+        budget = 0.0
+    budget = min(budget, MAX_BUDGET_UNITS)
+    return EffectiveAgent(
+        id=agent.id,
+        role=agent.role,
+        system_prompt=cfg["prompt"],
+        allowed_tools=allowed,
+        max_steps=max_steps,
+        budget_units=budget,
+        enabled=bool(agent.enabled) and budget > 0,
+    )
+
+
+def seed_defaults(db: Session) -> None:
+    for role, cfg in ROLES.items():
+        agent = db.scalar(select(AgentProfile).where(AgentProfile.role == role))
+        if not agent:
+            db.add(AgentProfile(role=role, system_prompt=cfg["prompt"], allowed_tools=cfg["tools"]))
+        else:
+            # Repair authority-bearing drift; preserve owner enable/disable
+            # and in-cap numeric configuration.
+            agent.system_prompt = cfg["prompt"]
+            stored = agent.allowed_tools if isinstance(agent.allowed_tools, list) else []
+            # Only non-canonical tools are repaired away. A deliberately
+            # emptied tool list is owner configuration and stays empty
+            # across restarts; seeding must not re-grant tools.
+            agent.allowed_tools = [tool for tool in cfg["tools"] if tool in stored]
+            agent.max_steps = min(max(int(agent.max_steps or 1), 1), MAX_STEPS)
+            if not math.isfinite(float(agent.budget_units or 0)) or agent.budget_units <= 0:
+                agent.budget_units = 100.0
+            agent.budget_units = min(float(agent.budget_units), MAX_BUDGET_UNITS)
+    mock = db.scalar(select(ProviderConfig).where(ProviderConfig.name == "mock-local"))
+    if not mock:
+        db.add(
+            ProviderConfig(
+                name="mock-local", kind="mock", model="mock-1", external=0, cost_per_1k=0.0
+            )
+        )
+    else:
+        # Preserve a deliberate owner disable across restarts.
+        mock.kind = "mock"
+        mock.model = "mock-1"
+        mock.base_url = ""
+        mock.api_key_env = ""
+        mock.external = 0
+        mock.cost_per_1k = 0.0
+    db.commit()
+
+
+def _normalize_tool_input(name: str, tool_input: object) -> dict:
+    if not isinstance(tool_input, dict):
+        raise ProviderError("tool_input_invalid", dispatched=True)
+    if name == "echo":
+        if set(tool_input) != {"text"} or not isinstance(tool_input["text"], str):
+            raise ProviderError("tool_input_invalid", dispatched=True)
+        return {"text": redact(tool_input["text"])[:500]}
+    if name == "task_read":
+        if tool_input:
+            raise ProviderError("tool_input_invalid", dispatched=True)
+        return {}
+    if name == "artifact_write":
+        if set(tool_input) != {"name", "text"}:
+            raise ProviderError("tool_input_invalid", dispatched=True)
+        filename = tool_input["name"]
+        text = tool_input["text"]
+        if (
+            not isinstance(filename, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", filename)
+            or ".." in filename
+            or not isinstance(text, str)
+            or len(text) > 4000
+        ):
+            raise ProviderError("tool_input_invalid", dispatched=True)
+        return {"name": filename, "text": redact(text)[:4000]}
+    raise ProviderError("tool_not_allowed", dispatched=True)
+
+
+def _approval_action(tool: str, input_hash: str) -> str:
+    return f"agent.tool.{tool}.{input_hash}"
+
+
+def _redact_detail_preserving_input(detail: dict) -> dict:
+    """Redact a step detail without truncating its bound tool input.
+
+    ``redact_value`` caps strings at 2000 chars; an artifact_write input
+    may legitimately be 4000. Truncating the stored approval input made
+    its hash unverifiable on decide/resume and bricked the run. The input
+    was already normalized/redacted before hashing, so it is preserved
+    whole (re-redacted, capped at the tool's own 4000-char limit) and the
+    stored hash revalidates against exactly what the owner approved.
+    """
+    safe = redact_value(detail)
+    if not isinstance(safe, dict):
+        return {}
+    tool_input = detail.get("input")
+    if isinstance(tool_input, dict):
+        preserved: dict[str, object] = {}
+        for key, item in tool_input.items():
+            if isinstance(item, str):
+                preserved[str(key)[:100]] = redact(item)[:4000]
+            else:
+                preserved[str(key)[:100]] = redact_value(item)
+        safe["input"] = preserved
+    return safe
+
+
+def register_agents(app, factory, auth, get_db) -> None:
+    with factory() as db:
+        seed_defaults(db)
+
+    def _cas_run(
+        db: Session,
+        run_id: str,
+        statuses: tuple[str, ...],
+        values: dict,
+        expected_version: int | None = None,
+    ) -> bool:
+        conditions = [AgentRun.id == run_id, AgentRun.status.in_(statuses)]
+        if expected_version is not None:
+            conditions.append(AgentRun.version == expected_version)
+        result = db.execute(
+            update(AgentRun)
+            .execution_options(synchronize_session=False)
+            .where(*conditions)
+            .values(**values, version=AgentRun.version + 1)
+        )
+        return result.rowcount == 1
+
+    def _refresh(db: Session, run_id: str) -> AgentRun:
+        db.expire_all()
+        run = db.get(AgentRun, run_id)
+        if run is None:
+            raise ProviderError("run_not_found")
+        return run
+
+    def _next_step_number(db: Session, run_id: str) -> int:
+        current = db.scalar(
+            select(func.max(AgentStep.step_number)).where(AgentStep.run_id == run_id)
+        )
+        return int(current or 0) + 1
+
+    def _pending_approval_id(db: Session, run_id: str) -> str | None:
+        step = db.scalar(
+            select(AgentStep)
+            .where(
+                AgentStep.run_id == run_id,
+                AgentStep.kind == "tool",
+                AgentStep.status.in_(("awaiting_approval", "approved_approval")),
+            )
+            .order_by(AgentStep.step_number.desc())
+        )
+        if step and isinstance(step.detail, dict):
+            value = step.detail.get("approval_id")
+            return value if isinstance(value, str) else None
+        return None
+
+    # Global execution cap: a semaphore for this process plus a database
+    # count of queued/running runs (other processes, crashed rows).
+    _execution_slots = threading.BoundedSemaphore(MAX_CONCURRENT_AGENT_RUNS)
+
+    def _acquire_execution_slot(db: Session, exclude_run_id: str | None = None) -> None:
+        query = (
+            select(func.count())
+            .select_from(AgentRun)
+            .where(AgentRun.status.in_(("queued", "running")))
+        )
+        if exclude_run_id:
+            query = query.where(AgentRun.id != exclude_run_id)
+        if int(db.scalar(query) or 0) >= MAX_CONCURRENT_AGENT_RUNS:
+            raise HTTPException(429, "agent_run_concurrency_limit")
+        if not _execution_slots.acquire(blocking=False):
+            raise HTTPException(429, "agent_run_concurrency_limit")
+
+    def _run_creator(db: Session, run_id: str) -> str | None:
+        created = db.scalar(
+            select(Audit)
+            .where(
+                Audit.event_type == "AgentRunCreated",
+                Audit.entity_type == "agent_run",
+                Audit.entity_id == run_id,
+            )
+            .order_by(Audit.seq.asc())
+        )
+        return created.actor if created else None
+
+    def _require_run_access(db: Session, run: AgentRun, actor: str) -> None:
+        """The service may only touch its own runs; the owner may touch all.
+
+        A run with no creation audit has no proven service ownership and
+        is owner-only.
+        """
+        if actor != "owner" and _run_creator(db, run.id) != actor:
+            raise HTTPException(403, "owner_required")
+
+    def _providers_may_spend_external(
+        db: Session, classification: str, provider_name: str | None
+    ) -> bool:
+        """True if routing could dispatch to an external provider.
+
+        Includes fallback providers, not just the first choice. When no
+        provider is currently eligible nothing can be dispatched, so this
+        is False and the run fails through the normal gateway path.
+        """
+        try:
+            providers = select_providers(db, classification, provider_name)
+        except ProviderError:
+            return False
+        for provider in providers:
+            try:
+                if _provider_external(provider):
+                    return True
+            except ValueError:
+                return True
+        return False
+
+    def _require_external_spend_owner(
+        db: Session, actor: str, classification: str, provider_name: str | None
+    ) -> None:
+        if actor != "owner" and _providers_may_spend_external(db, classification, provider_name):
+            raise HTTPException(403, "owner_required_for_external_provider")
+
+    def _run_may_spend_external(db: Session, run: AgentRun) -> bool:
+        if run.provider_name:
+            provider = db.scalar(
+                select(ProviderConfig).where(ProviderConfig.name == run.provider_name)
+            )
+            if provider is not None:
+                try:
+                    return _provider_external(provider)
+                except ValueError:
+                    return True
+            return True
+        if (run.cost_reserved or 0) > 0 or (run.cost_actual or 0) > 0:
+            return True
+        # Not yet routed: anything not pinned private could go external.
+        return run.classification != "private"
+
+    # -- Agents / providers governance -------------------------------------
+
+    @app.get("/api/v1/agents", dependencies=[Depends(auth)])
+    def list_agents(db: Session = Depends(get_db)):
+        rows = db.scalars(select(AgentProfile).order_by(AgentProfile.role)).all()
+        items = []
+        for row in rows:
+            if row.role not in ROLES:
+                continue
+            agent = effective_agent(row)
+            items.append(
+                {
+                    "id": agent.id,
+                    "role": agent.role,
+                    "allowed_tools": list(agent.allowed_tools),
+                    "max_steps": agent.max_steps,
+                    "budget_units": agent.budget_units,
+                    "enabled": agent.enabled,
+                }
+            )
+        return {"items": items}
+
+    @app.post("/api/v1/agents", status_code=201)
+    def upsert_agent(body: AgentIn, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        if actor != "owner":
+            raise HTTPException(403, "owner_required")
+        cfg = ROLES[body.role]
+        agent = db.scalar(select(AgentProfile).where(AgentProfile.role == body.role))
+        try:
+            if agent:
+                stored_tools = agent.allowed_tools if isinstance(agent.allowed_tools, list) else []
+                result = db.execute(
+                    update(AgentProfile)
+                    .execution_options(synchronize_session=False)
+                    .where(AgentProfile.id == agent.id)
+                    .values(
+                        system_prompt=cfg["prompt"],
+                        # Preserve the owner's tool selection (incl. empty);
+                        # only non-canonical tools are dropped.
+                        allowed_tools=[tool for tool in cfg["tools"] if tool in stored_tools],
+                        max_steps=body.max_steps,
+                        budget_units=body.budget_units,
+                        # Updating configuration must not silently re-enable
+                        # an agent the owner disabled; enable is explicit.
+                    )
+                )
+                if result.rowcount != 1:
+                    db.rollback()
+                    raise HTTPException(409, "agent_state_conflict")
+                agent_id = agent.id
+            else:
+                agent = AgentProfile(
+                    role=body.role,
+                    system_prompt=cfg["prompt"],
+                    allowed_tools=cfg["tools"],
+                    max_steps=body.max_steps,
+                    budget_units=body.budget_units,
+                    enabled=1,
+                )
+                db.add(agent)
+                db.flush()
+                agent_id = agent.id
+            _audit(
+                db,
+                "AgentProfileUpdated",
+                "agent_profile",
+                agent_id,
+                actor,
+                {"role": body.role, "max_steps": body.max_steps, "budget_units": body.budget_units},
+            )
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "agent_exists") from None
+        db.expire_all()
+        effective = effective_agent(db.get(AgentProfile, agent_id))
+        return {
+            "id": effective.id,
+            "role": effective.role,
+            "allowed_tools": list(effective.allowed_tools),
+            "max_steps": effective.max_steps,
+            "budget_units": effective.budget_units,
+            "enabled": effective.enabled,
+        }
+
+    @app.post("/api/v1/agents/{role}/disable")
+    def disable_agent(role: str, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        return _set_agent_enabled(role, False, actor, db)
+
+    @app.post("/api/v1/agents/{role}/enable")
+    def enable_agent(role: str, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        return _set_agent_enabled(role, True, actor, db)
+
+    def _set_agent_enabled(role: str, enabled: bool, actor: str, db: Session):
+        if actor != "owner":
+            raise HTTPException(403, "owner_required")
+        if role not in ROLES:
+            raise HTTPException(404, "agent_not_found")
+        agent = db.scalar(select(AgentProfile).where(AgentProfile.role == role))
+        if not agent:
+            raise HTTPException(404, "agent_not_found")
+        result = db.execute(
+            update(AgentProfile)
+            .execution_options(synchronize_session=False)
+            .where(AgentProfile.id == agent.id, AgentProfile.enabled != int(enabled))
+            .values(enabled=int(enabled))
+        )
+        if result.rowcount:
+            _audit(
+                db,
+                "AgentProfileEnabled" if enabled else "AgentProfileDisabled",
+                "agent_profile",
+                agent.id,
+                actor,
+                {"role": role},
+            )
+        db.commit()
+        db.expire_all()
+        effective = effective_agent(db.get(AgentProfile, agent.id))
+        return {"id": effective.id, "role": role, "enabled": effective.enabled}
+
+    @app.get("/api/v1/providers", dependencies=[Depends(auth)])
+    def list_providers(db: Session = Depends(get_db)):
+        rows = db.scalars(select(ProviderConfig).order_by(ProviderConfig.created_at)).all()
+        items = []
+        for provider in rows:
+            try:
+                external = _provider_external(provider)
+            except ValueError:
+                external = True
+            items.append(
+                {
+                    "id": provider.id,
+                    "name": redact(provider.name)[:100],
+                    "kind": provider.kind,
+                    "model": redact(provider.model)[:100],
+                    "base_url": redact(provider.base_url)[:300],
+                    "external": external,
+                    "cost_per_1k": _provider_cost(provider, external),
+                    "enabled": bool(provider.enabled),
+                    "key_configured": bool(
+                        provider.api_key_env
+                        and API_KEY_ENV_RE.fullmatch(provider.api_key_env)
+                        and os.environ.get(provider.api_key_env)
+                    ),
+                }
+            )
+        return {"items": items}
+
+    @app.post("/api/v1/providers", status_code=201)
+    def create_provider(
+        body: ProviderIn, actor: str = Depends(auth), db: Session = Depends(get_db)
+    ):
+        if actor != "owner":
+            raise HTTPException(403, "owner_required")
+        if db.scalar(select(ProviderConfig).where(ProviderConfig.name == body.name)):
+            raise HTTPException(409, "provider_exists")
+        if body.kind == "mock":
+            if (
+                body.base_url
+                or body.api_key_env
+                or body.external
+                or body.cost_per_1k not in (None, 0, 0.0)
+            ):
+                raise HTTPException(422, "mock_provider_must_be_local")
+            external = False
+            cost = 0.0
+            base_url = ""
+        else:
+            try:
+                validated = _validate_provider_url(body.base_url, resolve=True)
+            except ValueError:
+                raise HTTPException(422, "base_url_not_allowed") from None
+            try:
+                # Ollama stays loopback/keyless; no cleartext bearer, ever.
+                _validate_provider_kind(body.kind, validated, body.api_key_env, body.external)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            external = bool(body.external or validated.external)
+            if external and body.cost_per_1k is None:
+                raise HTTPException(422, "provider_cost_required")
+            if external and body.kind == "openai_compatible" and not body.api_key_env:
+                raise HTTPException(422, "provider_key_env_required")
+            if body.api_key_env:
+                # Credential host binding: an env-var reference already
+                # registered for one origin cannot be re-pointed at
+                # another kind/scheme/host/port.
+                origin = _provider_origin(body.kind, validated)
+                for other in db.scalars(
+                    select(ProviderConfig).where(ProviderConfig.api_key_env == body.api_key_env)
+                ).all():
+                    try:
+                        other_validated, _ = _validated_provider(other)
+                    except ValueError:
+                        raise HTTPException(422, "credential_host_binding_mismatch") from None
+                    if _provider_origin(other.kind, other_validated) != origin:
+                        raise HTTPException(422, "credential_host_binding_mismatch")
+            cost = body.cost_per_1k if body.cost_per_1k is not None else 0.0
+            base_url = body.base_url.rstrip("/")
+        provider = ProviderConfig(
+            name=body.name,
+            kind=body.kind,
+            model=body.model,
+            base_url=base_url,
+            api_key_env=body.api_key_env,
+            external=int(external),
+            cost_per_1k=cost,
+            enabled=1,
+        )
+        try:
+            db.add(provider)
+            db.flush()
+            _audit(
+                db,
+                "ProviderRegistered",
+                "provider",
+                provider.id,
+                actor,
+                {
+                    "name": provider.name,
+                    "kind": provider.kind,
+                    "external": external,
+                    "cost_per_1k": cost,
+                },
+            )
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "provider_exists") from None
+        return {
+            "id": provider.id,
+            "name": provider.name,
+            "kind": provider.kind,
+            "external": external,
+            "enabled": True,
+        }
+
+    @app.post("/api/v1/providers/{pid}/disable")
+    def disable_provider(pid: str, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        return _set_provider_enabled(pid, False, actor, db)
+
+    @app.post("/api/v1/providers/{pid}/enable")
+    def enable_provider(pid: str, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        return _set_provider_enabled(pid, True, actor, db)
+
+    def _set_provider_enabled(pid: str, enabled: bool, actor: str, db: Session):
+        if actor != "owner":
+            raise HTTPException(403, "owner_required")
+        provider = db.get(ProviderConfig, pid)
+        if not provider:
+            raise HTTPException(404, "provider_not_found")
+        if enabled and provider.api_key_env:
+            # Enabling must not create a credential bound to two origins.
+            others = db.scalars(
+                select(ProviderConfig).where(ProviderConfig.enabled == 1, ProviderConfig.id != pid)
+            ).all()
+            if provider.api_key_env in _credential_binding_conflicts([provider, *others]):
+                raise HTTPException(409, "credential_host_binding_mismatch")
+        result = db.execute(
+            update(ProviderConfig)
+            .execution_options(synchronize_session=False)
+            .where(ProviderConfig.id == pid, ProviderConfig.enabled != int(enabled))
+            .values(enabled=int(enabled))
+        )
+        if result.rowcount:
+            _audit(
+                db,
+                "ProviderEnabled" if enabled else "ProviderDisabled",
+                "provider",
+                pid,
+                actor,
+                {"name": provider.name, "kind": provider.kind},
+            )
+        db.commit()
+        db.expire_all()
+        provider = db.get(ProviderConfig, pid)
+        return {"id": provider.id, "name": redact(provider.name), "enabled": bool(provider.enabled)}
+
+    # -- Run creation ---------------------------------------------------------
+
+    def _effective_classification(
+        actor: str,
+        requested: str | None,
+        input_text: str,
+        task: Task | None,
+        project: Project | None,
+    ) -> str:
+        sensitive = _contains_sensitive(input_text)
+        if task:
+            sensitive = (
+                sensitive
+                or _contains_sensitive(task.title)
+                or _contains_sensitive(task.description)
+            )
+        if project:
+            sensitive = (
+                sensitive
+                or _contains_sensitive(project.name)
+                or _contains_sensitive(project.description)
+            )
+        derived = "private" if sensitive else "internal"
+        if requested is None:
+            return derived
+        if requested != "private" and actor != "owner":
+            raise HTTPException(403, "classification_owner_required")
+        # Even the owner cannot downgrade below the derived floor.
+        return max((requested, derived), key=lambda value: CLASSIFICATION_ORDER[value])
+
+    def _request_fingerprint(body: RunIn, actor: str) -> str:
+        return _canonical_hash(
+            {
+                "actor": actor,
+                "role": body.role,
+                "task_id": body.task_id,
+                "input_text": body.input_text,
+                "classification": body.classification,
+                "provider_name": body.provider_name,
+            }
+        )
+
+    def _existing_replay(db: Session, body: RunIn, actor: str) -> AgentRun | None:
+        if not body.idempotency_key:
+            return None
+        existing = db.scalar(
+            select(AgentRun).where(AgentRun.idempotency_key == body.idempotency_key)
+        )
+        if not existing:
+            return None
+        created = db.scalar(
+            select(Audit)
+            .where(
+                Audit.event_type == "AgentRunCreated",
+                Audit.entity_type == "agent_run",
+                Audit.entity_id == existing.id,
+            )
+            .order_by(Audit.created_at.desc())
+        )
+        fingerprint = _request_fingerprint(body, actor)
+        stored = created.detail.get("request_fingerprint") if created else None
+        if stored != fingerprint:
+            raise HTTPException(409, "idempotency_conflict")
+        return existing
+
+    @app.post("/api/v1/agent-runs", status_code=201)
+    def create_run(body: RunIn, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        if body.approval_id:
+            # Approvals are created for one concrete run/tool/input and are
+            # consumed through resume; a pre-supplied approval cannot bind.
+            raise HTTPException(422, "approval_must_be_run_bound")
+        if body.classification not in (None, "private") and actor != "owner":
+            raise HTTPException(403, "classification_owner_required")
+        replay = _existing_replay(db, body, actor)
+        if replay:
+            return run_out(replay, _pending_approval_id(db, replay.id))
+
+        profile = db.scalar(select(AgentProfile).where(AgentProfile.role == body.role))
+        if not profile:
+            raise HTTPException(422, "agent_unavailable")
+        agent = effective_agent(profile)
+        if not agent.enabled:
+            raise HTTPException(422, "agent_unavailable")
+        task = db.get(Task, body.task_id) if body.task_id else None
+        if body.task_id and not task:
+            raise HTTPException(404, "task_not_found")
+        project = db.get(Project, task.project_id) if task else None
+        classification = _effective_classification(
+            actor, body.classification, body.input_text, task, project
+        )
+        if body.provider_name:
+            try:
+                select_providers(db, classification, body.provider_name)
+            except ProviderError as exc:
+                raise HTTPException(422, exc.error_class) from None
+
+        # External spend is owner-only: the service may create local runs,
+        # but any routing (incl. fallback) that could dispatch externally
+        # requires the owner credential, whatever the classification.
+        _require_external_spend_owner(db, actor, classification, body.provider_name)
+        _acquire_execution_slot(db)
+        try:
+            run = AgentRun(
+                agent_id=agent.id,
+                task_id=body.task_id,
+                classification=classification,
+                provider_name=body.provider_name or "",
+                input_text=redact(body.input_text)[:4000],
+                idempotency_key=body.idempotency_key,
+                cost_reserved=0.0,
+                cost_actual=0.0,
+            )
+            try:
+                db.add(run)
+                db.flush()
+                _audit(
+                    db,
+                    "AgentRunCreated",
+                    "agent_run",
+                    run.id,
+                    actor,
+                    {
+                        "role": body.role,
+                        "classification": classification,
+                        "provider_name": body.provider_name or "default",
+                        "request_fingerprint": _request_fingerprint(body, actor),
+                    },
+                )
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                replay = _existing_replay(db, body, actor)
+                if replay:
+                    return run_out(replay, _pending_approval_id(db, replay.id))
+                raise HTTPException(409, "idempotency_conflict") from None
+
+            state = {
+                "run_id": run.id,
+                "agent": agent,
+                "actor": actor,
+                "task_id": body.task_id,
+                "input_text": run.input_text,
+                "classification": classification,
+                "provider_name": body.provider_name,
+                "context": build_context(db, body.task_id, body.input_text),
+                "history": [],
+                "actual_total": 0.0,
+                "outstanding_reserved": 0.0,
+                "version": run.version,
+                "model_steps_used": 0,
+            }
+            return _execute(db, state, start_model_step=1)
+        finally:
+            _execution_slots.release()
+
+    # -- Execution ------------------------------------------------------------
+
+    def _record_failure(db: Session, state: dict, exc: ProviderError) -> dict:
+        run = _refresh(db, state["run_id"])
+        if run.status == "cancelled":
+            return run_out(run)
+        if run.status in TERMINAL_STATUSES:
+            return run_out(run, _pending_approval_id(db, run.id))
+        changed = _cas_run(
+            db,
+            run.id,
+            ("queued", "running", "awaiting_approval"),
+            {
+                "status": "failed",
+                "error_class": exc.error_class,
+                "steps_used": state["model_steps_used"],
+                "cost_actual": None if state.get("cost_unknown") else state["actual_total"],
+                "cost_reserved": state["outstanding_reserved"],
+                "ended_at": now(),
+            },
+            expected_version=state["version"],
+        )
+        if not changed:
+            db.rollback()
+            run = _refresh(db, run.id)
+            return run_out(run, _pending_approval_id(db, run.id))
+        db.add(
+            AgentStep(
+                run_id=run.id,
+                step_number=_next_step_number(db, run.id),
+                kind="system",
+                name="run_failed",
+                status="failed",
+                detail={"error_class": exc.error_class},
+            )
+        )
+        _audit(
+            db,
+            "AgentRunFailed",
+            "agent_run",
+            run.id,
+            state["actor"],
+            {"error_class": exc.error_class},
+        )
+        db.commit()
+        return run_out(_refresh(db, run.id))
+
+    def _refresh_agent(db: Session, state: dict) -> EffectiveAgent:
+        """Re-enforce enablement, role tools, and caps during a run."""
+        current: EffectiveAgent = state["agent"]
+        profile = db.get(AgentProfile, current.id)
+        if not profile or profile.role != current.role or profile.role not in ROLES:
+            raise ProviderError("agent_unavailable")
+        agent = effective_agent(profile)
+        if not agent.enabled:
+            raise ProviderError("agent_unavailable")
+        state["agent"] = agent
+        return agent
+
+    def _execute(db: Session, state: dict, start_model_step: int) -> dict:
+        run = _refresh(db, state["run_id"])
+        state["version"] = run.version
+        if run.status == "queued":
+            if not _cas_run(
+                db, run.id, ("queued",), {"status": "running"}, expected_version=run.version
+            ):
+                db.rollback()
+                run = _refresh(db, run.id)
+                return run_out(run, _pending_approval_id(db, run.id))
+            db.commit()
+            run = _refresh(db, run.id)
+            state["version"] = run.version
+        elif run.status != "running":
+            return run_out(run, _pending_approval_id(db, run.id))
+
+        try:
+            model_step = start_model_step
+            while True:
+                run = _refresh(db, state["run_id"])
+                if run.status == "cancelled":
+                    return run_out(run)
+                if run.status != "running":
+                    return run_out(run, _pending_approval_id(db, run.id))
+                agent = _refresh_agent(db, state)
+                if model_step > agent.max_steps:
+                    break
+                state["version"] = run.version
+                state["current_model_step"] = model_step
+                prompt = build_prompt(agent.system_prompt, state["context"], state["history"])
+
+                def before_call(provider: ProviderConfig, attempt: int, prompt=prompt, agent=agent):
+                    current = _refresh(db, state["run_id"])
+                    if current.status == "cancelled":
+                        raise _RunCancelled
+                    if current.status != "running":
+                        raise ProviderError("run_state_conflict")
+                    state["version"] = current.version
+                    if not provider.enabled:
+                        raise ProviderError("provider_not_available")
+                    try:
+                        external = _provider_external(provider)
+                    except ValueError:
+                        raise ProviderError("provider_not_configured") from None
+                    # Defense in depth at dispatch: external spend is
+                    # owner-only even if routing changed after creation,
+                    # and a credential bound to two origins never sends.
+                    if external and state["actor"] != "owner":
+                        raise ProviderError("owner_required_for_external_provider")
+                    if provider.api_key_env and provider.api_key_env in (
+                        _credential_binding_conflicts(
+                            list(
+                                db.scalars(
+                                    select(ProviderConfig).where(ProviderConfig.enabled == 1)
+                                ).all()
+                            )
+                        )
+                    ):
+                        raise ProviderError("credential_host_binding_mismatch")
+                    cost = _provider_cost(provider, external)
+                    if cost is None:
+                        raise ProviderError("unknown_provider_cost")
+                    if state["classification"] == "private" and external:
+                        raise ProviderError("classification_blocked")
+                    reserve_tokens = len(prompt.encode()) + MAX_OUTPUT_TOKENS + 64
+                    reserve = (reserve_tokens / 1000.0) * cost
+                    if (
+                        state["actual_total"] + state["outstanding_reserved"] + reserve
+                        > agent.budget_units + EPSILON
+                    ):
+                        # Record the refused attempt; no provider is dispatched.
+                        if _cas_run(
+                            db,
+                            state["run_id"],
+                            ("running",),
+                            {"provider_name": provider.name, "model": provider.model},
+                            expected_version=state["version"],
+                        ):
+                            db.add(
+                                AgentStep(
+                                    run_id=state["run_id"],
+                                    step_number=_next_step_number(db, state["run_id"]),
+                                    kind="model",
+                                    name=redact(provider.name)[:100],
+                                    status="failed",
+                                    detail={
+                                        "model": redact(provider.model)[:100],
+                                        "attempt": attempt,
+                                        "external": external,
+                                        "classification": state["classification"],
+                                        "reserved": reserve,
+                                        "cost": None,
+                                        "cost_kind": "not_dispatched",
+                                        "error_class": "budget_exceeded",
+                                    },
+                                )
+                            )
+                            db.commit()
+                            state["version"] = _refresh(db, state["run_id"]).version
+                        else:
+                            db.rollback()
+                        raise ProviderError("budget_exceeded")
+                    if not _cas_run(
+                        db,
+                        state["run_id"],
+                        ("running",),
+                        {
+                            "provider_name": provider.name,
+                            "model": provider.model,
+                            "cost_reserved": state["outstanding_reserved"] + reserve,
+                        },
+                        expected_version=state["version"],
+                    ):
+                        db.rollback()
+                        current = _refresh(db, state["run_id"])
+                        if current.status == "cancelled":
+                            raise _RunCancelled
+                        raise ProviderError("run_state_conflict")
+                    step = AgentStep(
+                        run_id=state["run_id"],
+                        step_number=_next_step_number(db, state["run_id"]),
+                        kind="model",
+                        name=redact(provider.name)[:100],
+                        status="reserved",
+                        detail={
+                            "model": redact(provider.model)[:100],
+                            "attempt": attempt,
+                            "external": external,
+                            "classification": state["classification"],
+                            "reserved": reserve,
+                            "reserve_tokens": reserve_tokens,
+                            "cost": None,
+                            "cost_kind": "reserved",
+                        },
+                    )
+                    db.add(step)
+                    db.flush()
+                    step_id = step.id
+                    db.commit()
+                    state["outstanding_reserved"] += reserve
+                    state["version"] = _refresh(db, state["run_id"]).version
+                    return {
+                        "step_id": step_id,
+                        "reserve": reserve,
+                        "cost_per_1k": cost,
+                        "external": external,
+                        "attempt": attempt,
+                    }
+
+                def after_call(
+                    provider, reservation, result, error, model_step=model_step, agent=agent
+                ):
+                    if reservation is None:
+                        return None
+                    reserve = float(reservation["reserve"])
+                    cost_per_1k = float(reservation["cost_per_1k"])
+                    step = db.get(AgentStep, reservation["step_id"])
+                    detail = dict(step.detail or {}) if step else {}
+                    new_outstanding = max(state["outstanding_reserved"] - reserve, 0.0)
+                    new_actual = state["actual_total"]
+                    cost_actual: float | None = new_actual
+                    budget_exceeded = False
+                    usage_unknown = False
+                    if error is not None:
+                        detail.update(
+                            {
+                                "error_class": error.error_class,
+                                "cost": None,
+                                "cost_kind": "reserved_unsettled"
+                                if error.dispatched
+                                else "not_dispatched",
+                            }
+                        )
+                        if error.dispatched:
+                            # A dispatched attempt may be billable even when
+                            # no usage came back. Keep the reservation in the
+                            # budget envelope and mark total cost unknown.
+                            new_outstanding = state["outstanding_reserved"]
+                            state["cost_unknown"] = True
+                            cost_actual = None
+                        step_status = "failed"
+                    else:
+                        usage = result["usage_tokens"]
+                        # Zero/missing usage on a paid or external call is
+                        # unknown cost, never a settled zero. Only local
+                        # zero-cost providers may settle at known zero.
+                        usage_unknown = not usage and (
+                            cost_per_1k > 0 or bool(reservation.get("external"))
+                        )
+                        step_cost = (usage / 1000.0) * cost_per_1k if usage else 0.0
+                        if step_cost < 0 or not math.isfinite(step_cost):
+                            raise ProviderError("malformed_provider_response", dispatched=True)
+                        if usage_unknown:
+                            new_outstanding = state["outstanding_reserved"]
+                            state["cost_unknown"] = True
+                            cost_actual = None
+                            detail.update(
+                                {
+                                    "usage_tokens": usage,
+                                    "cost": None,
+                                    "cost_kind": "reserved_unsettled",
+                                    "error_class": "usage_unknown",
+                                    "text": redact(result["text"])[:1000],
+                                    "tool": redact_value(result["tool"])
+                                    if result["tool"]
+                                    else None,
+                                }
+                            )
+                            step_status = "failed"
+                        else:
+                            new_actual = state["actual_total"] + step_cost
+                            cost_actual = None if state.get("cost_unknown") else new_actual
+                            budget_exceeded = new_actual > agent.budget_units + EPSILON
+                            detail.update(
+                                {
+                                    "usage_tokens": usage,
+                                    "cost": step_cost,
+                                    "cost_kind": "actual" if usage else "known_zero",
+                                    "text": redact(result["text"])[:1000],
+                                    "tool": redact_value(result["tool"])
+                                    if result["tool"]
+                                    else None,
+                                }
+                            )
+                            if budget_exceeded:
+                                detail["error_class"] = "budget_exceeded"
+                            step_status = "failed" if budget_exceeded else "completed"
+
+                    changed = _cas_run(
+                        db,
+                        state["run_id"],
+                        ("running",),
+                        {
+                            "provider_name": provider.name,
+                            "model": provider.model,
+                            "steps_used": model_step,
+                            "cost_reserved": new_outstanding,
+                            "cost_actual": cost_actual,
+                        },
+                        expected_version=state["version"],
+                    )
+                    if not changed:
+                        db.rollback()
+                        current = _refresh(db, state["run_id"])
+                        if current.status == "cancelled":
+                            # Historical step only; never overwrite cancellation.
+                            db.execute(
+                                update(AgentStep)
+                                .execution_options(synchronize_session=False)
+                                .where(
+                                    AgentStep.id == reservation["step_id"],
+                                    AgentStep.status == "reserved",
+                                )
+                                .values(
+                                    status="cancelled",
+                                    detail={**detail, "error_class": "run_cancelled"},
+                                )
+                            )
+                            db.commit()
+                            raise _RunCancelled
+                        raise ProviderError("run_state_conflict")
+                    if step:
+                        db.execute(
+                            update(AgentStep)
+                            .execution_options(synchronize_session=False)
+                            .where(AgentStep.id == step.id, AgentStep.status == "reserved")
+                            .values(status=step_status, detail=redact_value(detail))
+                        )
+                    db.commit()
+                    state["outstanding_reserved"] = new_outstanding
+                    state["actual_total"] = new_actual
+                    state["model_steps_used"] = model_step
+                    state["version"] = _refresh(db, state["run_id"]).version
+                    if usage_unknown:
+                        raise ProviderError("usage_unknown", dispatched=True)
+                    if budget_exceeded:
+                        raise ProviderError("budget_exceeded", dispatched=True)
+                    return {"cost": detail.get("cost"), "usage_tokens": detail.get("usage_tokens")}
+
+                provider, result, _settlement = gateway_complete(
+                    db,
+                    state["classification"],
+                    prompt,
+                    provider_name=state["provider_name"],
+                    before_call=before_call,
+                    after_call=after_call,
+                )
+
+                run = _refresh(db, state["run_id"])
+                if run.status == "cancelled":
+                    return run_out(run)
+                if run.status != "running":
+                    return run_out(run, _pending_approval_id(db, run.id))
+                state["version"] = run.version
+
+                tool = result.get("tool")
+                if not tool:
+                    changed = _cas_run(
+                        db,
+                        run.id,
+                        ("running",),
+                        {
+                            "status": "succeeded",
+                            "output_text": redact(result["text"])[:8000],
+                            "provider_name": provider.name,
+                            "model": provider.model,
+                            "steps_used": model_step,
+                            "cost_actual": None
+                            if state.get("cost_unknown")
+                            else state["actual_total"],
+                            "cost_reserved": state["outstanding_reserved"],
+                            "error_class": "",
+                            "ended_at": now(),
+                        },
+                        expected_version=state["version"],
+                    )
+                    if not changed:
+                        db.rollback()
+                        run = _refresh(db, run.id)
+                        return run_out(run, _pending_approval_id(db, run.id))
+                    _audit(
+                        db,
+                        "AgentRunSucceeded",
+                        "agent_run",
+                        run.id,
+                        state["actor"],
+                        {"provider": provider.name, "model": provider.model},
+                    )
+                    db.commit()
+                    return run_out(_refresh(db, run.id))
+
+                outcome = _handle_tool(db, state, tool, model_step)
+                if outcome is not None:
+                    return outcome
+                model_step += 1
+            raise ProviderError("max_steps_exceeded")
+        except _RunCancelled:
+            return run_out(_refresh(db, state["run_id"]))
+        except ProviderError as exc:
+            return _record_failure(db, state, exc)
+
+    def _handle_tool(db: Session, state: dict, tool: dict, model_step: int) -> dict | None:
+        agent = _refresh_agent(db, state)
+        name = tool.get("name", "")
+        try:
+            if name not in TOOL_PERMISSIONS or name not in agent.allowed_tools:
+                raise ProviderError("tool_not_allowed", dispatched=True)
+            tool_input = _normalize_tool_input(name, tool.get("input", {}))
+        except ProviderError as exc:
+            _record_tool_step(
+                db, state, name or "unknown", "failed", {"error_class": exc.error_class}
+            )
+            raise
+
+        input_hash = _canonical_hash({"tool": name, "input": tool_input})
+        state["history"].append(
+            f"Assistant tool call: {name} input={json.dumps(redact_value(tool_input), sort_keys=True)}"
+        )
+        if TOOL_PERMISSIONS[name] == "approval":
+            return _await_approval(db, state, name, tool_input, input_hash, model_step)
+
+        output = _run_tool(db, name, tool_input, state["task_id"])
+        safe_output = redact(output)[:1000]
+        if not _record_tool_step(
+            db,
+            state,
+            name,
+            "completed",
+            {"input": tool_input, "input_hash": input_hash, "output": safe_output},
+        ):
+            run = _refresh(db, state["run_id"])
+            return run_out(run, _pending_approval_id(db, run.id))
+        state["history"].append(f"Tool result ({name}): {safe_output}")
+        return None
+
+    def _record_tool_step(db: Session, state: dict, name: str, status: str, detail: dict) -> bool:
+        run = _refresh(db, state["run_id"])
+        if run.status != "running":
+            return False
+        state["version"] = run.version
+        if not _cas_run(db, run.id, ("running",), {}, expected_version=state["version"]):
+            db.rollback()
+            return False
+        db.add(
+            AgentStep(
+                run_id=run.id,
+                step_number=_next_step_number(db, run.id),
+                kind="tool",
+                name=redact(name)[:100],
+                status=status,
+                detail=_redact_detail_preserving_input(detail),
+            )
+        )
+        db.commit()
+        state["version"] = _refresh(db, run.id).version
+        return True
+
+    def _await_approval(
+        db: Session,
+        state: dict,
+        name: str,
+        tool_input: dict,
+        input_hash: str,
+        model_step: int,
+    ) -> dict:
+        run = _refresh(db, state["run_id"])
+        if run.status != "running":
+            return run_out(run, _pending_approval_id(db, run.id))
+        state["version"] = run.version
+        action = _approval_action(name, input_hash)
+        # Agent tool approvals are deliberately separate from the closed
+        # Batch 02 approval actions. The awaiting tool step is the durable,
+        # CAS-transitioned approval record for exactly this run/tool/input.
+        approval_id = uid()
+        expires_at = now() + timedelta(hours=72)
+        changed = _cas_run(
+            db,
+            run.id,
+            ("running",),
+            {
+                "status": "awaiting_approval",
+                "steps_used": model_step,
+                "cost_actual": None if state.get("cost_unknown") else state["actual_total"],
+                "cost_reserved": state["outstanding_reserved"],
+            },
+            expected_version=state["version"],
+        )
+        if not changed:
+            db.rollback()
+            run = _refresh(db, run.id)
+            return run_out(run, _pending_approval_id(db, run.id))
+        db.add(
+            AgentStep(
+                id=approval_id,
+                run_id=run.id,
+                step_number=_next_step_number(db, run.id),
+                kind="tool",
+                name=name,
+                status="awaiting_approval",
+                detail=_redact_detail_preserving_input(
+                    {
+                        "approval_id": approval_id,
+                        "action": action,
+                        "target_type": "agent_run",
+                        "target_id": run.id,
+                        "tool": name,
+                        "input": tool_input,
+                        "input_hash": input_hash,
+                        "requested_by": "agent-runtime",
+                        "expires_at": expires_at.isoformat(),
+                    }
+                ),
+            )
+        )
+        _audit(
+            db,
+            "AgentRunAwaitingApproval",
+            "agent_run",
+            run.id,
+            state["actor"],
+            {"tool": name, "approval_id": approval_id, "input_hash": input_hash},
+        )
+        _audit(
+            db,
+            "AgentToolApprovalRequested",
+            "agent_tool_approval",
+            approval_id,
+            "agent-runtime",
+            {"action": action, "run_id": run.id, "tool": name, "input_hash": input_hash},
+        )
+        db.commit()
+        return run_out(_refresh(db, run.id), approval_id)
+
+    def _run_tool(db: Session, name: str, tool_input: dict, task_id: str | None) -> str:
+        if name == "echo":
+            return redact(tool_input["text"])[:500]
+        if name == "task_read":
+            task = db.get(Task, task_id) if task_id else None
+            if not task:
+                return "no_task"
+            return redact(f"{task.title}:{task.status}")[:500]
+        if name == "artifact_write":
+            # Recorded as a proposal only in Batch 04; real file writes go
+            # through Batch 03 execution workspaces, not the agent loop.
+            return f"artifact_proposed:{tool_input['name']}"
+        raise ProviderError("tool_not_allowed", dispatched=True)
+
+    def _approval_expiry(detail: dict) -> datetime | None:
+        raw = detail.get("expires_at")
+        if not isinstance(raw, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+    def _validate_approval_step(step: AgentStep, rid: str) -> dict:
+        detail = step.detail if isinstance(step.detail, dict) else {}
+        tool_name = detail.get("tool")
+        tool_input = detail.get("input")
+        input_hash = detail.get("input_hash")
+        if (
+            step.run_id != rid
+            or step.kind != "tool"
+            or detail.get("approval_id") != step.id
+            or detail.get("target_type") != "agent_run"
+            or detail.get("target_id") != rid
+            or not isinstance(tool_name, str)
+            or step.name != tool_name
+            or not isinstance(tool_input, dict)
+            or not isinstance(input_hash, str)
+            or detail.get("action") != _approval_action(tool_name, input_hash)
+        ):
+            raise HTTPException(409, "approval_binding_mismatch")
+        try:
+            normalized = _normalize_tool_input(tool_name, tool_input)
+        except ProviderError:
+            raise HTTPException(409, "approval_binding_mismatch") from None
+        if _canonical_hash({"tool": tool_name, "input": normalized}) != input_hash:
+            raise HTTPException(409, "approval_binding_mismatch")
+        return {**detail, "normalized_input": normalized}
+
+    @app.post("/api/v1/agent-runs/{rid}/approvals/{aid}/approve")
+    def approve_tool(
+        rid: str,
+        aid: str,
+        body: ApprovalDecisionIn,
+        actor: str = Depends(auth),
+        db: Session = Depends(get_db),
+    ):
+        return _decide_tool_approval(rid, aid, True, body, actor, db)
+
+    @app.post("/api/v1/agent-runs/{rid}/approvals/{aid}/reject")
+    def reject_tool(
+        rid: str,
+        aid: str,
+        body: ApprovalDecisionIn,
+        actor: str = Depends(auth),
+        db: Session = Depends(get_db),
+    ):
+        return _decide_tool_approval(rid, aid, False, body, actor, db)
+
+    def _decide_tool_approval(
+        rid: str, aid: str, approved: bool, body: ApprovalDecisionIn, actor: str, db: Session
+    ):
+        if actor != "owner":
+            raise HTTPException(403, "owner_decision_required")
+        run = db.get(AgentRun, rid)
+        if not run:
+            raise HTTPException(404, "run_not_found")
+        if run.status != "awaiting_approval":
+            raise HTTPException(409, "run_not_awaiting_approval")
+        step = db.get(AgentStep, aid)
+        if not step:
+            raise HTTPException(404, "approval_not_found")
+        detail = _validate_approval_step(step, rid)
+        if detail.get("requested_by") == actor:
+            raise HTTPException(403, "separation_of_duties")
+        expires_at = _approval_expiry(detail)
+        if expires_at is None or expires_at <= now():
+            raise HTTPException(409, "approval_expired")
+        if step.status != "awaiting_approval":
+            raise HTTPException(409, "already_decided")
+        decision = "approved" if approved else "rejected"
+        new_detail = {key: value for key, value in detail.items() if key != "normalized_input"}
+        new_detail.update(
+            {
+                "decided_by": actor,
+                "decided_at": now().isoformat(),
+                "decision_reason": redact(body.reason)[:1000],
+            }
+        )
+        changed = db.execute(
+            update(AgentStep)
+            .execution_options(synchronize_session=False)
+            .where(
+                AgentStep.id == aid,
+                AgentStep.run_id == rid,
+                AgentStep.status == "awaiting_approval",
+                AgentStep.run_id.in_(
+                    select(AgentRun.id).where(
+                        AgentRun.id == rid, AgentRun.status == "awaiting_approval"
+                    )
+                ),
+            )
+            .values(
+                status=f"{decision}_approval",
+                detail=_redact_detail_preserving_input(new_detail),
+            )
+        )
+        if changed.rowcount != 1:
+            db.rollback()
+            raise HTTPException(409, "already_decided")
+        _audit(
+            db,
+            "AgentToolApprovalGranted" if approved else "AgentToolApprovalRejected",
+            "agent_tool_approval",
+            aid,
+            actor,
+            {
+                "run_id": rid,
+                "tool": detail["tool"],
+                "input_hash": detail["input_hash"],
+                "reason": body.reason,
+            },
+        )
+        db.commit()
+        return {
+            "id": aid,
+            "run_id": rid,
+            "status": decision,
+            "action": detail["action"],
+            "tool": detail["tool"],
+            "input_hash": detail["input_hash"],
+            "expires_at": detail["expires_at"],
+        }
+
+    # -- Resume ---------------------------------------------------------------
+
+    @app.post("/api/v1/agent-runs/{rid}/resume")
+    def resume_run(
+        rid: str, body: ResumeIn, actor: str = Depends(auth), db: Session = Depends(get_db)
+    ):
+        run = db.get(AgentRun, rid)
+        if not run:
+            raise HTTPException(404, "run_not_found")
+        _require_run_access(db, run, actor)
+        if run.status != "awaiting_approval":
+            raise HTTPException(409, "run_not_awaiting_approval")
+        step = db.get(AgentStep, body.approval_id)
+        if not step:
+            raise HTTPException(409, "approval_binding_mismatch")
+        detail = _validate_approval_step(step, rid)
+        tool_name = detail["tool"]
+
+        expires_at = _approval_expiry(detail)
+        status_map = {
+            "awaiting_approval": "pending",
+            "approved_approval": "approved",
+            "rejected_approval": "rejected",
+            "consumed_approval": "consumed",
+            "cancelled_approval": "cancelled",
+        }
+        approval_status = status_map.get(step.status, "invalid")
+        expired = expires_at is None or expires_at <= now()
+        if approval_status in ("pending", "approved") and expired:
+            approval_status = "expired"
+        if approval_status == "pending":
+            raise HTTPException(409, "approval_pending")
+        if approval_status in ("rejected", "expired"):
+            # Terminal approval outcomes always terminate the run, even
+            # when its cost is unknown or the agent/provider changed
+            # meanwhile. Checking those first deadlocked the run in
+            # awaiting_approval forever. Unknown cost stays unknown and
+            # the reservation stays in the budget envelope.
+            state = {
+                "run_id": rid,
+                "actor": actor,
+                "model_steps_used": run.steps_used,
+                "actual_total": float(run.cost_actual or 0.0),
+                "outstanding_reserved": float(run.cost_reserved or 0.0),
+                "cost_unknown": run.cost_actual is None,
+                "version": run.version,
+            }
+            return _record_failure(db, state, ProviderError(f"approval_{approval_status}"))
+        if approval_status != "approved":
+            raise HTTPException(409, "approval_not_approved")
+
+        # Continuing a run that may spend externally is owner-only, even
+        # if the service created it while routing was still local.
+        if actor != "owner" and _run_may_spend_external(db, run):
+            raise HTTPException(403, "owner_required_for_external_provider")
+        _require_external_spend_owner(db, actor, run.classification, run.provider_name or None)
+        profile = db.get(AgentProfile, run.agent_id)
+        if not profile or profile.role not in ROLES:
+            raise HTTPException(409, "agent_unavailable")
+        agent = effective_agent(profile)
+        if not agent.enabled or tool_name not in agent.allowed_tools:
+            raise HTTPException(409, "tool_not_allowed")
+        if run.cost_actual is None:
+            raise HTTPException(409, "unknown_provider_cost")
+        try:
+            # Do not consume a one-time approval if the provider that must
+            # continue the run is currently unavailable.
+            select_providers(db, run.classification, run.provider_name or None)
+        except ProviderError as exc:
+            raise HTTPException(409, exc.error_class) from None
+        # Global concurrency cap, checked before the approval is consumed
+        # so a refused resume leaves the approval intact.
+        _acquire_execution_slot(db, exclude_run_id=rid)
+        try:
+            return _resume_approved(db, run, step, detail, agent, actor)
+        finally:
+            _execution_slots.release()
+
+    def _resume_approved(db, run, step, detail, agent, actor):
+        rid = run.id
+        tool_name = detail["tool"]
+        normalized_input = detail["normalized_input"]
+        input_hash = detail["input_hash"]
+        # Consume the approval step and claim the run in one transaction.
+        # Either CAS failing rolls both back, so it can never be replayed.
+        consumed_detail = {key: value for key, value in detail.items() if key != "normalized_input"}
+        consumed_detail.update({"consumed_by": actor, "consumed_at": now().isoformat()})
+        consumed = db.execute(
+            update(AgentStep)
+            .execution_options(synchronize_session=False)
+            .where(
+                AgentStep.id == step.id,
+                AgentStep.run_id == rid,
+                AgentStep.status == "approved_approval",
+            )
+            .values(
+                status="consumed_approval", detail=_redact_detail_preserving_input(consumed_detail)
+            )
+        )
+        if consumed.rowcount != 1:
+            db.rollback()
+            raise HTTPException(409, "approval_already_consumed")
+        if not _cas_run(
+            db, rid, ("awaiting_approval",), {"status": "running"}, expected_version=run.version
+        ):
+            db.rollback()
+            raise HTTPException(409, "run_state_conflict")
+        _audit(
+            db,
+            "AgentToolApprovalConsumed",
+            "agent_tool_approval",
+            step.id,
+            actor,
+            {"run_id": rid, "tool": tool_name, "input_hash": input_hash},
+        )
+        _audit(
+            db,
+            "AgentRunResumed",
+            "agent_run",
+            rid,
+            actor,
+            {"approval_id": step.id, "tool": tool_name, "input_hash": input_hash},
+        )
+        db.commit()
+
+        run = _refresh(db, rid)
+        history = _history_from_steps(db, rid)
+        history.append(
+            f"Assistant tool call: {tool_name} "
+            f"input={json.dumps(redact_value(normalized_input), sort_keys=True)}"
+        )
+        state = {
+            "run_id": rid,
+            "agent": agent,
+            "actor": actor,
+            "task_id": run.task_id,
+            "input_text": run.input_text,
+            "classification": run.classification,
+            # Continue with the provider that proposed the approved tool;
+            # if it was disabled meanwhile, fail rather than silently fall
+            # back to the mock or another provider.
+            "provider_name": run.provider_name or None,
+            "context": build_context(db, run.task_id, run.input_text),
+            "history": history,
+            "actual_total": float(run.cost_actual or 0.0),
+            "outstanding_reserved": float(run.cost_reserved or 0.0),
+            "version": run.version,
+            "model_steps_used": run.steps_used,
+        }
+        try:
+            output = _run_tool(db, tool_name, normalized_input, run.task_id)
+            safe_output = redact(output)[:1000]
+            if not _record_tool_step(
+                db,
+                state,
+                tool_name,
+                "completed",
+                {
+                    "approval_id": step.id,
+                    "input": normalized_input,
+                    "input_hash": input_hash,
+                    "output": safe_output,
+                },
+            ):
+                current = _refresh(db, rid)
+                return run_out(current, _pending_approval_id(db, rid))
+            state["history"].append(f"Tool result ({tool_name}): {safe_output}")
+        except ProviderError as exc:
+            return _record_failure(db, state, exc)
+        return _execute(db, state, start_model_step=run.steps_used + 1)
+
+    def _history_from_steps(db: Session, run_id: str) -> list[str]:
+        steps = db.scalars(
+            select(AgentStep)
+            .where(AgentStep.run_id == run_id)
+            .order_by(AgentStep.step_number, AgentStep.created_at)
+        ).all()
+        history: list[str] = []
+        for step in steps:
+            detail = step.detail if isinstance(step.detail, dict) else {}
+            if step.kind == "model" and step.status == "completed":
+                if detail.get("tool"):
+                    history.append(f"Assistant tool call: {redact_value(detail['tool'])}")
+                elif detail.get("text"):
+                    history.append(f"Assistant: {redact(detail['text'])[:1000]}")
+            elif step.kind == "tool" and step.status == "completed":
+                history.append(
+                    f"Tool result ({redact(step.name)}): {redact(detail.get('output', ''))[:1000]}"
+                )
+        return history
+
+    # -- Read / cancel / recover ---------------------------------------------
+
+    @app.get("/api/v1/agent-runs")
+    def list_runs(
+        status: str | None = None,
+        limit: int = Query(50),
+        actor: str = Depends(auth),
+        db: Session = Depends(get_db),
+    ):
+        query = select(AgentRun)
+        if status:
+            query = query.where(AgentRun.status == status)
+        rows = db.scalars(query.order_by(AgentRun.created_at.desc())).all()
+        if actor != "owner":
+            # The service lists only its own runs, never the owner's.
+            rows = [row for row in rows if _run_creator(db, row.id) == actor]
+        rows = rows[: min(max(limit, 1), 100)]
+        return {"items": [run_out(row, _pending_approval_id(db, row.id)) for row in rows]}
+
+    @app.get("/api/v1/agent-runs/{rid}")
+    def read_run(rid: str, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        run = db.get(AgentRun, rid)
+        if not run:
+            raise HTTPException(404, "run_not_found")
+        _require_run_access(db, run, actor)
+        steps = db.scalars(
+            select(AgentStep)
+            .where(AgentStep.run_id == rid)
+            .order_by(AgentStep.step_number, AgentStep.created_at)
+        ).all()
+        return {
+            **run_out(run, _pending_approval_id(db, rid)),
+            "steps": [
+                {
+                    "step_number": step.step_number,
+                    "kind": step.kind,
+                    "name": redact(step.name)[:100],
+                    "status": step.status,
+                    "detail": _redact_detail_preserving_input(
+                        step.detail if isinstance(step.detail, dict) else {}
+                    ),
+                }
+                for step in steps
+            ],
+        }
+
+    @app.post("/api/v1/agent-runs/{rid}/cancel")
+    def cancel_run(rid: str, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        run = db.get(AgentRun, rid)
+        if not run:
+            raise HTTPException(404, "run_not_found")
+        _require_run_access(db, run, actor)
+        # Cancelling a run that may spend externally is owner-only, even
+        # for a service-created run whose routing changed meanwhile.
+        if actor != "owner" and _run_may_spend_external(db, run):
+            raise HTTPException(403, "owner_required_for_external_provider")
+        if run.status in TERMINAL_STATUSES:
+            return run_out(run, _pending_approval_id(db, rid))
+        approval_id = _pending_approval_id(db, rid)
+        changed = _cas_run(
+            db,
+            rid,
+            ("queued", "running", "awaiting_approval", "interrupted"),
+            {"status": "cancelled", "ended_at": now()},
+            expected_version=run.version,
+        )
+        if not changed:
+            db.rollback()
+            run = _refresh(db, rid)
+            return run_out(run, _pending_approval_id(db, rid))
+        if approval_id:
+            db.execute(
+                update(AgentStep)
+                .execution_options(synchronize_session=False)
+                .where(
+                    AgentStep.id == approval_id,
+                    AgentStep.run_id == rid,
+                    AgentStep.status.in_(("awaiting_approval", "approved_approval")),
+                )
+                .values(status="cancelled_approval")
+            )
+        _audit(db, "AgentRunCancelled", "agent_run", rid, actor)
+        db.commit()
+        return run_out(_refresh(db, rid))
+
+    @app.post("/api/v1/agent-runs/recover")
+    def recover_runs(actor: str = Depends(auth), db: Session = Depends(get_db)):
+        """Stale queued/running runs become interrupted; never auto-resumed.
+
+        Only runs with no activity (creation or latest step) for
+        ``STALE_RUN_SECONDS`` are recovered, so a live run executing in
+        another request/process is never interrupted underneath itself.
+        Accounting is preserved honestly: an unsettled reservation means
+        the dispatched attempt may be billable, so cost becomes unknown
+        (``cost_actual=None``) and the reservation is retained, not
+        released as though nothing could have been charged.
+        """
+        if actor != "owner":
+            raise HTTPException(403, "owner_required")
+        rows = db.scalars(select(AgentRun).where(AgentRun.status.in_(("queued", "running")))).all()
+        recovered: list[str] = []
+        cutoff = now() - timedelta(seconds=STALE_RUN_SECONDS)
+        for run in rows:
+            latest_step_at = db.scalar(
+                select(func.max(AgentStep.created_at)).where(AgentStep.run_id == run.id)
+            )
+            activity = run.created_at
+            if latest_step_at is not None and (
+                activity is None or _aware(latest_step_at) > _aware(activity)
+            ):
+                activity = latest_step_at
+            if activity is None or _aware(activity) > cutoff:
+                continue
+            reserved_steps = db.scalars(
+                select(AgentStep).where(AgentStep.run_id == run.id, AgentStep.status == "reserved")
+            ).all()
+            unsettled = 0.0
+            for step in reserved_steps:
+                detail = step.detail if isinstance(step.detail, dict) else {}
+                amount = detail.get("reserved")
+                if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+                    unsettled += float(amount)
+            cost_reserved = max(float(run.cost_reserved or 0.0), unsettled)
+            cost_unknown = bool(reserved_steps) or run.cost_actual is None
+            changed = _cas_run(
+                db,
+                run.id,
+                ("queued", "running"),
+                {
+                    "status": "interrupted",
+                    "error_class": "recovered",
+                    "ended_at": now(),
+                    "cost_actual": None if cost_unknown else run.cost_actual,
+                    "cost_reserved": cost_reserved,
+                },
+                expected_version=run.version,
+            )
+            if not changed:
+                db.rollback()
+                continue
+            for step in reserved_steps:
+                detail = dict(step.detail) if isinstance(step.detail, dict) else {}
+                detail.update(
+                    {
+                        "cost": None,
+                        "cost_kind": "reserved_unsettled",
+                        "error_class": "recovered",
+                    }
+                )
+                db.execute(
+                    update(AgentStep)
+                    .execution_options(synchronize_session=False)
+                    .where(AgentStep.id == step.id, AgentStep.status == "reserved")
+                    .values(status="interrupted", detail=redact_value(detail))
+                )
+            _audit(
+                db,
+                "AgentRunRecovered",
+                "agent_run",
+                run.id,
+                actor,
+                {
+                    "stale_seconds": int((now() - _aware(activity)).total_seconds()),
+                    "cost_unknown": cost_unknown,
+                    "cost_reserved": cost_reserved,
+                },
+            )
+            recovered.append(run.id)
+        db.commit()
+        return {"recovered": recovered}

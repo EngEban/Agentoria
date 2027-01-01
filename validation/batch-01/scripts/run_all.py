@@ -9,6 +9,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GROUPS = {
     "unit": [
+        "scripts/test_run_all.py",
         "spikes/runner-isolation/test_isolation.py",
         "spikes/runner-isolation/test_cross_process_runner.py",
         "spikes/reliability/test_reliability.py",
@@ -37,7 +38,11 @@ def main():
         r = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-rs"] + [str(ROOT / p) for p in GROUPS[name]]
         )
-        worst = max(worst, r.returncode)
+        # A signal-killed pytest reports a NEGATIVE returncode (-9);
+        # max() with 0 used to turn that into success. Normalize to
+        # the shell convention 128+signal so failure can never pass.
+        rc = r.returncode if r.returncode >= 0 else 128 + abs(r.returncode)
+        worst = max(worst, rc)
     return worst
 
 

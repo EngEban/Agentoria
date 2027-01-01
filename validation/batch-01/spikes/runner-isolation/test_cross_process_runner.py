@@ -374,3 +374,61 @@ def test_secret_ingestion_policy_applied_at_seed_write_promote(tmp_path):
     with pytest.raises(IsolationError):
         r.promote(a, "stage")
     assert r.publication("stage") is None
+
+
+def test_secret_policy_unicode_confusables_and_token_shapes():
+    # Cyrillic/Greek lookalikes, combining marks, zero-width chars.
+    for path in (
+        "ѕecret.txt",  # Cyrillic ѕ
+        "раssword.json",  # Cyrillic р, а
+        "tоken.json",  # Cyrillic о
+        "se\u0301cret.txt",  # combining acute
+        "sec\u200bret.txt",  # zero-width space
+        "ａｐｉｋｅｙ.json",  # fullwidth
+        "credentials/notes.txt",
+        "сredentials/notes.txt",  # Cyrillic с in dir
+    ):
+        assert ingestion_decision(path)["decision"] == "deny", path
+    # Known token shapes by content, incl. UTF-16 and zero-width evasion.
+    tokens = [
+        b"AKIA" + b"A" * 16,
+        b"AIza" + b"B" * 35,
+        b"xoxb-" + b"1234567890-abcdefghij",
+        b"github_pat_" + b"C" * 40,
+        b"glpat-" + b"D" * 24,
+        b"sk_live_" + b"E" * 24,
+        b"npm_" + b"F" * 36,
+    ]
+    for token in tokens:
+        assert ingestion_decision("notes.txt", b"key=" + token)["decision"] == "deny", token
+        assert (
+            ingestion_decision("notes.txt", ("key=" + token.decode()).encode("utf-16-le"))[
+                "decision"
+            ]
+            == "deny"
+        ), token
+    assert (
+        ingestion_decision("notes.txt", "-----BEGIN\u200b PRIVATE KEY-----".encode())["decision"]
+        == "deny"
+    )
+    # Ordinary content still allowed.
+    assert ingestion_decision("notes.txt", b"hello world\n")["decision"] == "allow"
+
+
+def test_fencing_past_clock_rejected(tmp_path):
+    import time
+
+    from fencing import FencingError, OwnershipStore
+
+    store = OwnershipStore(tmp_path / "own.db")
+    gen = store.claim("run", "owner", "att", lease_s=60)
+    assert store.validate("run", gen, "owner", "att")
+    # A past `now` must not validate an expired lease / publish stale.
+    with pytest.raises(FencingError):
+        store.validate("run", gen, "owner", "att", now=time.time() - 10000)
+    with pytest.raises(FencingError):
+        store.publish(
+            "pub", "run", gen, "owner", "att", "staging", "a" * 64, now=time.time() - 10000
+        )
+    with pytest.raises(FencingError):
+        store.claim("run", "other", "att2", now=time.time() + 10000)
