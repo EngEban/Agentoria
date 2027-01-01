@@ -154,6 +154,7 @@ mod windows_impl {
     };
     use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES};
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -489,12 +490,9 @@ mod windows_impl {
             len += 1;
         }
         let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
-        // GetAppContainerFolderPath allocates with CoTaskMemAlloc;
-        // declared directly to avoid a Win32_System_Com feature dep.
-        #[link(name = "combase")]
-        extern "system" {
-            fn CoTaskMemFree(pv: *const std::ffi::c_void);
-        }
+        // GetAppContainerFolderPath allocates with CoTaskMemAlloc, so
+        // the buffer must be released with CoTaskMemFree (combase, via
+        // the Win32_System_Com windows-sys feature).
         CoTaskMemFree(path_ptr as *const _);
         let folder = std::path::PathBuf::from(path);
         if folder
