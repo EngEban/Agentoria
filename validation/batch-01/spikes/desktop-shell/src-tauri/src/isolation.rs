@@ -462,6 +462,147 @@ mod tests {
             Some(3),
             "opening parent process must be denied"
         );
+        // inherited handle: parent creates inheritable canary file handle.
+        // Control: ordinary child WITH handle inheritance can read via it.
+        // Isolated child (inherit=0 in launch) must NOT be able to use it.
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileW(
+                    name: *const u16,
+                    access: u32,
+                    share: u32,
+                    sa: *const SecurityAttributes,
+                    disp: u32,
+                    flags: u32,
+                    template: *mut std::ffi::c_void,
+                ) -> *mut std::ffi::c_void;
+                fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+                fn CreateProcessW(
+                    app: *const u16,
+                    cmd: *mut u16,
+                    pa: *const std::ffi::c_void,
+                    ta: *const std::ffi::c_void,
+                    inherit: i32,
+                    flags: u32,
+                    env: *const std::ffi::c_void,
+                    cwd: *const u16,
+                    si: *const StartupInfoW,
+                    pi: *mut ProcessInformation,
+                ) -> i32;
+                fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
+                fn GetExitCodeProcess(h: *mut std::ffi::c_void, code: *mut u32) -> i32;
+            }
+            #[repr(C)]
+            struct SecurityAttributes {
+                length: u32,
+                descriptor: *mut std::ffi::c_void,
+                inherit: i32,
+            }
+            #[repr(C)]
+            struct StartupInfoW {
+                cb: u32,
+                reserved: *mut u16,
+                desktop: *mut u16,
+                title: *mut u16,
+                x: u32,
+                y: u32,
+                x_size: u32,
+                y_size: u32,
+                x_count: u32,
+                y_count: u32,
+                fill: u32,
+                flags: u32,
+                show: u16,
+                reserved2: u16,
+                reserved3: *mut u8,
+                std_in: *mut std::ffi::c_void,
+                std_out: *mut std::ffi::c_void,
+                std_err: *mut std::ffi::c_void,
+            }
+            #[repr(C)]
+            struct ProcessInformation {
+                process: *mut std::ffi::c_void,
+                thread: *mut std::ffi::c_void,
+                pid: u32,
+                tid: u32,
+            }
+            let wide = |p: &Path| -> Vec<u16> {
+                use std::os::windows::ffi::OsStrExt;
+                p.as_os_str().encode_wide().chain(Some(0)).collect()
+            };
+            let sa = SecurityAttributes {
+                length: std::mem::size_of::<SecurityAttributes>() as u32,
+                descriptor: std::ptr::null_mut(),
+                inherit: 1, // bInheritHandle = TRUE
+            };
+            let canary_w = wide(&outside);
+            let handle = unsafe {
+                CreateFileW(
+                    canary_w.as_ptr(),
+                    0x8000_0000, // GENERIC_READ
+                    0x1 | 0x2,   // FILE_SHARE_READ|WRITE
+                    &sa,
+                    3, // OPEN_EXISTING
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(
+                !handle.is_null() && handle as isize != -1,
+                "parent must create inheritable canary handle: {}",
+                std::io::Error::last_os_error()
+            );
+            let hv = (handle as usize).to_string();
+            // Positive control: non-isolated child inheriting handles CAN use it.
+            let exe_w = wide(&exe);
+            let mut cmd: Vec<u16> = format!("\"{}\" handle {hv}", exe.display())
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+            si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+            let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+            let created = unsafe {
+                CreateProcessW(
+                    exe_w.as_ptr(),
+                    cmd.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // inherit handles: control path
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si,
+                    &mut pi,
+                )
+            };
+            assert_ne!(
+                created,
+                0,
+                "control child must launch: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut code = 0u32;
+            unsafe {
+                WaitForSingleObject(pi.process, 15000);
+                GetExitCodeProcess(pi.process, &mut code);
+                CloseHandle(pi.process);
+                CloseHandle(pi.thread);
+            }
+            assert_eq!(
+                code, 0,
+                "control: inherited handle must be usable when inheritance is allowed"
+            );
+            // Boundary: isolated child must not use the same handle value.
+            let denied = run_probe(&ws, &exe, &["handle", &hv]);
+            unsafe { CloseHandle(handle) };
+            assert_eq!(
+                denied,
+                Some(3),
+                "isolated child must not use unauthorized inherited handle"
+            );
+        }
         // fail-closed: nonexistent executable must error, never fall back
         let bad = WorkloadSpec {
             executable: ws.join("does-not-exist.exe"),

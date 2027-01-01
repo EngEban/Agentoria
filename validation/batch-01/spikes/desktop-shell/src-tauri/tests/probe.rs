@@ -1,7 +1,7 @@
 // Adversarial probe executed INSIDE the AppContainer by isolation tests.
 // Compiled standalone in CI: rustc -O probe.rs -o probe.exe
 // Exit 0 = operation SUCCEEDED, 3 = denied/failed. Prints result line.
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 fn main() {
@@ -27,6 +27,39 @@ fn main() {
                     true
                 }
                 Err(_) => false,
+            }
+        }
+        "handle" => {
+            // Try using a handle value created by the parent process.
+            // Exit 0 only if ReadFile actually returns canary bytes.
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn ReadFile(
+                    h: *mut std::ffi::c_void,
+                    buf: *mut u8,
+                    to_read: u32,
+                    read: *mut u32,
+                    overlapped: *mut std::ffi::c_void,
+                ) -> i32;
+                fn SetFilePointer(
+                    h: *mut std::ffi::c_void,
+                    dist: i32,
+                    dist_high: *mut i32,
+                    method: u32,
+                ) -> u32;
+            }
+            let hv: usize = arg.parse().unwrap_or(0);
+            if hv == 0 {
+                false
+            } else {
+                let h = hv as *mut std::ffi::c_void;
+                let mut buf = [0u8; 16];
+                let mut read: u32 = 0;
+                unsafe {
+                    SetFilePointer(h, 0, std::ptr::null_mut(), 0);
+                    ReadFile(h, buf.as_mut_ptr(), 16, &mut read, std::ptr::null_mut()) != 0
+                        && read > 0
+                }
             }
         }
         "parent" => {
