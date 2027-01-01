@@ -12,12 +12,16 @@ fn main() {
         "read" => std::fs::read(&arg).map(|_| ()).is_ok(),
         "write" => std::fs::write(&arg, b"pwned").is_ok(),
         "env" => std::env::var(&arg).is_ok(),
-        "net" => {
-            let addr = arg.parse().unwrap();
-            TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok()
-        }
+        "net" => match arg.parse() {
+            Ok(addr) => TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok(),
+            Err(_) => false,
+        },
         "spawn-sleep" => {
-            match std::process::Command::new(std::env::current_exe().unwrap())
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(_) => finish(mode, false),
+            };
+            match std::process::Command::new(exe)
                 .args(["sleep", "30"])
                 .spawn()
             {
@@ -41,6 +45,9 @@ fn main() {
                     read: *mut u32,
                     overlapped: *mut std::ffi::c_void,
                 ) -> i32;
+                fn GetHandleInformation(h: *mut std::ffi::c_void, flags: *mut u32) -> i32;
+                fn GetFileType(h: *mut std::ffi::c_void) -> u32;
+                fn GetLastError() -> u32;
                 fn SetFilePointer(
                     h: *mut std::ffi::c_void,
                     dist: i32,
@@ -55,10 +62,25 @@ fn main() {
                 let h = hv as *mut std::ffi::c_void;
                 let mut buf = [0u8; 16];
                 let mut read: u32 = 0;
-                unsafe {
-                    SetFilePointer(h, 0, std::ptr::null_mut(), 0);
-                    ReadFile(h, buf.as_mut_ptr(), 16, &mut read, std::ptr::null_mut()) != 0
-                        && read > 0
+                // A non-inherited handle value is invalid in this process;
+                // touching it with ReadFile raises STATUS_INVALID_HANDLE
+                // (0xC0000008) instead of returning an error when handle
+                // validation is strict. Validate first and report denial
+                // cleanly (exit 3); the positive control inherits a real
+                // disk-file handle and passes both checks.
+                let mut flags: u32 = 0;
+                let valid =
+                    unsafe { GetHandleInformation(h, &mut flags) != 0 && GetFileType(h) == 1 };
+                if !valid {
+                    false
+                } else {
+                    unsafe {
+                        let pos = SetFilePointer(h, 0, std::ptr::null_mut(), 0);
+                        (pos != u32::MAX || GetLastError() == 0)
+                            && ReadFile(h, buf.as_mut_ptr(), 16, &mut read, std::ptr::null_mut())
+                                != 0
+                            && read > 0
+                    }
                 }
             }
         }
@@ -86,7 +108,13 @@ fn main() {
             let mb: usize = arg.parse().unwrap_or(512);
             let mut v: Vec<Vec<u8>> = Vec::new();
             for _ in 0..mb {
-                let mut chunk = vec![1u8; 1024 * 1024];
+                // Fallible allocation: hitting the job memory limit must
+                // report denial (exit 3), not abort the probe.
+                let mut chunk: Vec<u8> = Vec::new();
+                if chunk.try_reserve_exact(1024 * 1024).is_err() {
+                    finish(mode, false);
+                }
+                chunk.resize(1024 * 1024, 1);
                 chunk[0] = 2;
                 v.push(chunk);
             }
@@ -99,6 +127,9 @@ fn main() {
         }
         _ => false,
     };
+    finish(mode, ok)
+}
+fn finish(mode: &str, ok: bool) -> ! {
     println!("probe mode={mode} ok={ok}");
     std::io::stdout().flush().ok();
     std::process::exit(if ok { 0 } else { 3 });
