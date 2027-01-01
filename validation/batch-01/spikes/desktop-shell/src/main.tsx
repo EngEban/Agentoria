@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
+import { ControlPlane } from './control-plane';
 
 type Info = {
   name: string;
@@ -82,6 +83,7 @@ function App() {
         <dt>Sidecar restarts</dt>
         <dd>{status.restarts}</dd>
       </dl>
+      <ControlPlane />
     </main>
   );
 }

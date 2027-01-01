@@ -41,6 +41,8 @@ const HEALTH_FAILURE_LIMIT: u32 = 3;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MAX_CHILD_LINE_BYTES: usize = 8192;
 const MAX_HTTP_RESPONSE_BYTES: u64 = 8192;
+const MAX_PROXY_RESPONSE_BYTES: u64 = 1_048_576;
+const MAX_PROXY_REQUEST_BYTES: usize = 65_536;
 
 // ---------------------------------------------------------------------------
 // Status exposed to the WebView (never contains secret or port)
@@ -450,7 +452,10 @@ fn backend_is_ready(port: u16, secret: &Secret) -> bool {
     let health_ok = http_get_json(port, "/health", None)
         .map(|value| {
             value.get("status").and_then(|v| v.as_str()) == Some("ok")
-                && value.get("service").and_then(|v| v.as_str()) == Some("agentoria-backend")
+                && matches!(
+                    value.get("service").and_then(|v| v.as_str()),
+                    Some("agentoria-backend") | Some("agentoria-control-plane")
+                )
         })
         .unwrap_or(false);
     if !health_ok {
@@ -492,21 +497,44 @@ enum Outcome {
     },
 }
 
+/// Live backend connection for the native proxy. Held only in native
+/// memory while the backend is verified ready; never sent to WebView.
+#[derive(Clone)]
+struct BackendConn {
+    port: u16,
+    secret: Arc<str>,
+    owner_secret: Arc<str>,
+}
+
 struct Supervisor {
     status: Mutex<StatusView>,
     shutdown: AtomicBool,
     resource_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    conn: Mutex<Option<BackendConn>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Supervisor {
-    fn new(resource_dir: Option<PathBuf>) -> Arc<Self> {
+    fn new(resource_dir: Option<PathBuf>, data_dir: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             status: Mutex::new(StatusView::new("starting", 0, "sidecars not started yet")),
             shutdown: AtomicBool::new(false),
             resource_dir,
+            data_dir,
+            conn: Mutex::new(None),
             thread: Mutex::new(None),
         })
+    }
+
+    fn conn(&self) -> Option<BackendConn> {
+        self.conn.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn set_conn(&self, conn: Option<BackendConn>) {
+        if let Ok(mut guard) = self.conn.lock() {
+            *guard = conn;
+        }
     }
 
     fn status(&self) -> StatusView {
@@ -630,6 +658,15 @@ impl Supervisor {
                 }
             }
         };
+        let owner_secret = match Secret::generate() {
+            Ok(secret) => secret,
+            Err(_) => {
+                return Outcome::Failed {
+                    detail: "could not generate owner secret",
+                    ready_for: Duration::ZERO,
+                }
+            }
+        };
         let port = match pick_ephemeral_port() {
             Ok(port) => port,
             Err(_) => {
@@ -694,9 +731,19 @@ impl Supervisor {
         }
         // Deliver port + secret over stdin only, then close it. The
         // backend reads exactly one JSON line (see backend.py).
+        let db_path = self
+            .data_dir
+            .as_ref()
+            .map(|dir| dir.join("agentoria.db"))
+            .unwrap_or_else(|| std::env::temp_dir().join("agentoria-control-plane.db"));
+        if let Some(parent) = db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let config_line = serde_json::json!({
             "port": port,
             "sessionSecret": secret.as_str(),
+            "ownerSecret": owner_secret.as_str(),
+            "dbPath": db_path.to_string_lossy(),
         })
         .to_string();
         let config_sent = backend
@@ -800,6 +847,11 @@ impl Supervisor {
             };
         }
 
+        self.set_conn(Some(BackendConn {
+            port,
+            secret: Arc::from(secret.as_str()),
+            owner_secret: Arc::from(owner_secret.as_str()),
+        }));
         self.set_status(
             "ready",
             restarts,
@@ -926,6 +978,9 @@ impl Supervisor {
 
     /// Graceful-then-forced tree cleanup. Always reaps both children.
     fn cleanup(&self, running: &mut Running) {
+        // Proxy must stop forwarding before the backend goes away; a
+        // restarted attempt publishes a fresh conn with fresh secrets.
+        self.set_conn(None);
         if let Some(mut stdin) = running.runner_stdin.take() {
             let _ = stdin.write_all(b"shutdown\n");
             let _ = stdin.flush();
@@ -1046,6 +1101,168 @@ fn kill_tree(running: &mut Running) {
 }
 
 // ---------------------------------------------------------------------------
+// Native Control Plane proxy (Batch 02)
+//
+// The WebView may only invoke this command with a method + path + JSON
+// body. The native host validates the request shape, attaches the
+// session secret (and the owner secret only for approval decisions,
+// which is the human owner's click in the UI), and forwards to the
+// loopback backend. Secrets and the backend port never reach WebView
+// JavaScript, and arbitrary URLs/hosts cannot be expressed.
+// ---------------------------------------------------------------------------
+
+fn validate_cp_request(method: &str, path: &str) -> Result<(), String> {
+    if !matches!(method, "GET" | "POST" | "PATCH") {
+        return Err("method not allowed".to_string());
+    }
+    let path_only = path.split('?').next().unwrap_or("");
+    if !path_only.starts_with("/api/v1/")
+        || path.contains("..")
+        || path.contains("//")
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control() || c == ' ' || c == '#')
+        || path.len() > 512
+    {
+        return Err("path not allowed".to_string());
+    }
+    Ok(())
+}
+
+fn is_approval_decision(method: &str, path: &str) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or("");
+    let parts: Vec<&str> = path_only.split('/').collect();
+    parts.len() == 6
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "approvals"
+        && !parts[4].is_empty()
+        && matches!(parts[5], "approve" | "reject")
+}
+
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&rest[..line_end]).ok()?.trim();
+        let size = usize::from_str_radix(size_str.split(';').next()?, 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        if &rest[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        rest = &rest[size + 2..];
+    }
+}
+
+fn cp_forward(
+    conn: &BackendConn,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    validate_cp_request(method, path)?;
+    let payload = match body {
+        Some(value) if !value.is_null() => {
+            serde_json::to_vec(value).map_err(|_| "request body is not serializable".to_string())?
+        }
+        _ => Vec::new(),
+    };
+    if payload.len() > MAX_PROXY_REQUEST_BYTES {
+        return Err("request body too large".to_string());
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], conn.port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|_| "control plane unavailable".to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| "control plane unavailable".to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| "control plane unavailable".to_string())?;
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Agentoria-Session: {}\r\n",
+        conn.port, conn.secret
+    );
+    if is_approval_decision(method, path) {
+        request.push_str(&format!("X-Agentoria-Owner: {}\r\n", conn.owner_secret));
+    }
+    if !payload.is_empty() {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    request.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.write_all(&payload))
+        .map_err(|_| "control plane unavailable".to_string())?;
+    let mut response = Vec::new();
+    stream
+        .take(MAX_PROXY_RESPONSE_BYTES + 1)
+        .read_to_end(&mut response)
+        .map_err(|_| "control plane unavailable".to_string())?;
+    if response.len() as u64 > MAX_PROXY_RESPONSE_BYTES {
+        return Err("control plane response too large".to_string());
+    }
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed control plane response".to_string())?;
+    let head = String::from_utf8_lossy(&response[..split]).to_string();
+    let raw_body = &response[split + 4..];
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| "malformed control plane response".to_string())?;
+    let body_bytes = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(raw_body).ok_or_else(|| "malformed control plane response".to_string())?
+    } else {
+        raw_body.to_vec()
+    };
+    let value: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|_| "control plane returned non-JSON body".to_string())?;
+    if status >= 400 {
+        let detail = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request failed");
+        let detail: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        return Err(format!("control plane {status}: {detail}"));
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+fn control_plane_request(
+    supervisor: tauri::State<'_, Arc<Supervisor>>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let conn = supervisor
+        .conn()
+        .ok_or_else(|| "control plane unavailable".to_string())?;
+    cp_forward(&conn, &method, &path, body.as_ref())
+}
+
+// ---------------------------------------------------------------------------
 // Tauri commands and entry point
 // ---------------------------------------------------------------------------
 
@@ -1069,12 +1286,17 @@ fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
-            let supervisor = Supervisor::new(resource_dir);
+            let data_dir = app.path().app_data_dir().ok();
+            let supervisor = Supervisor::new(resource_dir, data_dir);
             app.manage(Arc::clone(&supervisor));
             supervisor.start();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![app_info, backend_status])
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            backend_status,
+            control_plane_request
+        ])
         .build(tauri::generate_context!())
         .expect("error while building Agentoria validation host");
 
@@ -1132,5 +1354,45 @@ mod tests {
         } else {
             assert_eq!(name, "agentoria-backend");
         }
+    }
+    #[test]
+    fn cp_request_validation_is_strict() {
+        assert!(validate_cp_request("GET", "/api/v1/projects").is_ok());
+        assert!(validate_cp_request("POST", "/api/v1/approvals?status=pending").is_ok());
+        assert!(validate_cp_request("DELETE", "/api/v1/projects").is_err());
+        assert!(validate_cp_request("GET", "/api/status").is_err());
+        assert!(validate_cp_request("GET", "/api/v1/../health").is_err());
+        assert!(validate_cp_request("GET", "//evil.example/api/v1/projects").is_err());
+        assert!(validate_cp_request("GET", "/api/v1/projects\\@evil").is_err());
+        assert!(validate_cp_request("GET", "/api/v1/projects x").is_err());
+    }
+
+    #[test]
+    fn owner_secret_only_for_approval_decisions() {
+        assert!(is_approval_decision(
+            "POST",
+            "/api/v1/approvals/abc/approve"
+        ));
+        assert!(is_approval_decision("POST", "/api/v1/approvals/abc/reject"));
+        assert!(!is_approval_decision(
+            "POST",
+            "/api/v1/approvals/abc/cancel"
+        ));
+        assert!(!is_approval_decision(
+            "GET",
+            "/api/v1/approvals/abc/approve"
+        ));
+        assert!(!is_approval_decision("POST", "/api/v1/projects"));
+        assert!(!is_approval_decision("POST", "/api/v1/approvals//approve"));
+    }
+
+    #[test]
+    fn chunked_decoding_round_trip_and_rejects_truncation() {
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap(),
+            b"Wikipedia"
+        );
+        assert!(decode_chunked(b"4\r\nWi").is_none());
+        assert!(decode_chunked(b"zz\r\nWiki\r\n").is_none());
     }
 }
