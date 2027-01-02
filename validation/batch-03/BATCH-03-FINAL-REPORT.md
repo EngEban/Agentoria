@@ -58,3 +58,20 @@ BLOCKED: Batch 01 CI closure (laptop), exactly-once external execution.
   Fixed in code; packaged Windows proof still pending CI.
 - CI previously did not run the Batch 02-04 app tests or Ruff on
   `app/`; evidence above was local only. Workflow now covers them.
+
+## Correction addendum (2027-01-02, Checkpoint E)
+
+Historical sections above are unchanged. "Packaged Windows proof
+still pending CI" is superseded for the pre-remediation head:
+combined CI run #29 (id `53289260066`, head
+`40f52dcae02d3abc5f899df0fcfde8caeff742de`) passed 2027-01-02
+(Linux+Windows, app tests, K3/K2/K1, NSIS artifact; K1 installer =
+Agentoria Validation 0.1.0, validation desktop Spike — not a finished
+production Desktop product). Checkpoint C (verified termination of
+whole process containment incl. Windows Job Object path, local
+`b1f11cc`, snapshot `c6e58db`, branch
+`remediation/batches-01-04-post-audit`) postdates that run and is
+PARTIALLY PROVEN: local evidence only, Windows Job Object path not
+yet CI-proven. AppContainer remains a proven spike, not production
+spawn-path isolation; production OS sandboxing and exactly-once
+remain NOT IMPLEMENTED/not claimed.

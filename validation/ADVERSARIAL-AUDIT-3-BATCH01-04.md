@@ -244,3 +244,80 @@ steps), malformed-config rejection reproduced from source
 (exit 1, exact message). PowerShell syntax could not be executed
 locally (no pwsh in this environment); the probe block is small
 and follows the file's existing patterns.
+
+## Addendum 2 — combined CI green + post-audit remediation A–E (2027-01-02)
+
+This addendum supersedes the "CI has NOT been rerun / combined
+four-batch green is NOT claimed" statements above, which were true at
+their writing. Historical sections and logs above are unchanged.
+
+**Combined CI — PROVEN.** Run #29, id `53289260066`, head
+`40f52dcae02d3abc5f899df0fcfde8caeff742de`, passed 2027-01-02: Linux
+and Windows jobs green, including app tests, Batch 01
+unit/integration/packaging, Ruff, frontend build, rustfmt/clippy
+(`-D warnings`), exact Rust count 18 passed/1 filtered (the count at
+that head), K3 AppContainer adversarial matrix (exact 1 passed), K2
+WebView2 presence gate, K1 installer lifecycle, and NSIS installer
+artifact upload. K1's proven installer is **Agentoria Validation
+0.1.0** from the validation desktop Spike
+(`validation/batch-01/spikes/desktop-shell`); this packaging proof is
+not a finished production Desktop product, and AppContainer remains a
+proven spike, not production spawn-path isolation.
+
+**Post-audit findings (distinct from Audit 3's findings above).** Four
+defects found after Audit 3 were remediated on branch
+`remediation/batches-01-04-post-audit` (nothing merged; `main` and the
+original feature branches untouched):
+
+- **A** — pending cancellation with exact in-flight settlement:
+  local `a03a41c`, pushed snapshot `864ced1`.
+- **B** — exact native owner confirmation for agent tool approvals
+  (+13 `approval_detail` Rust tests, +2 `main` Rust tests, frontend
+  approval-flow tests): local `323d418`, pushed snapshot `901a806`.
+- **C** — verified termination of whole process containment,
+  including the Windows Job Object path: local `b1f11cc`, pushed
+  snapshot `c6e58db`.
+- **D** — deterministic Alembic step-number normalization + `0009`
+  forward repair, with `tests/test_migration_step_normalization.py`:
+  local `5669208`, pushed snapshot `8acada8`.
+- **E** — this documentation/workflow correction pass.
+
+Status of A–D: **PARTIALLY PROVEN** — implemented with local test
+evidence; not yet proven in CI (the green run above predates them).
+In particular the Windows Job Object termination path (C) and the 15
+new Rust tests (B) have no CI evidence yet.
+
+**Workflow (Checkpoint E, local file only).**
+`.github/workflows/validation.yml` remains untracked locally and is
+not part of any commit; it reaches GitHub only via the owner's
+browser upload. Checkpoint E corrected it locally: (1) header
+Cargo.lock contradiction removed — `Cargo.lock` is tracked at
+`validation/batch-01/spikes/desktop-shell/src-tauri/Cargo.lock`, so
+`--locked` is used; the absent-lock fallback is retained but no
+longer described as the current state; (2) exact Rust count updated
+18 passed/1 filtered → **33 passed/1 filtered** (34 `#[test]` fns:
+13 main + 13 approval_detail + 8 isolation, minus 1 skipped
+adversarial; Checkpoint B added the 15); (3) app tests now run the
+whole `tests/` tree on Linux and Windows, so Checkpoint D's migration
+tests are included (the previous explicit file list omitted them);
+(4) `npm test` (frontend approval-flow tests) added to the frontend
+step in both jobs. No existing gate was weakened. YAML parses
+(16 Linux + 20 Windows steps). Until the owner uploads this file and
+CI reruns on the remediation head, items (2)–(4) are **UNVERIFIED**
+in CI.
+
+**Classification (2027-01-02).**
+
+- PROVEN: combined CI at `40f52dc` as above; K3 spike matrix; K2
+  presence gate; K1 lifecycle for Agentoria Validation 0.1.0 (Spike).
+- PARTIALLY PROVEN: Checkpoints A–D (local evidence, CI pending);
+  AppContainer as spike only.
+- UNVERIFIED: A–D in CI; live providers; WebView2 missing-runtime
+  clean-machine behavior; updated workflow gates (33/1, `tests/`,
+  `npm test`) in CI.
+- BLOCKED: workflow upload via owner browser; PR #1 fast-forward
+  sync via connector.
+- NOT IMPLEMENTED / not claimed: production AppContainer or OS
+  sandboxing for production execution, exactly-once external
+  execution, live-provider verification, unrestricted production
+  coding agent, finished commercial product.

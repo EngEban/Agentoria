@@ -49,3 +49,21 @@ BLOCKED: live paid verification (owner/no credentials), Batch 01 CI.
   Fixed in code; packaged Windows proof still pending CI.
 - CI previously did not run the Batch 02-04 app tests or Ruff on
   `app/`; evidence above was local only. Workflow now covers them.
+
+## Correction addendum (2027-01-02, Checkpoint E)
+
+Historical sections above are unchanged. "Packaged Windows proof
+still pending CI" is superseded for the pre-remediation head:
+combined CI run #29 (id `53289260066`, head
+`40f52dcae02d3abc5f899df0fcfde8caeff742de`) passed 2027-01-02
+(Linux+Windows, app tests, K3/K2/K1, NSIS artifact; K1 installer =
+Agentoria Validation 0.1.0, validation desktop Spike — not a finished
+production Desktop product). Checkpoints A (pending cancellation with
+exact in-flight settlement, `a03a41c`/`864ced1`), B (exact native
+owner confirmation for agent tool approvals, `323d418`/`901a806`) and
+D (Alembic step-number normalization + `0009`, `5669208`/`8acada8`)
+on branch `remediation/batches-01-04-post-audit` postdate that run:
+PARTIALLY PROVEN (local evidence; CI pending). Live-provider
+verification remains UNVERIFIED/not claimed; exactly-once and
+unrestricted production coding agent remain NOT IMPLEMENTED/not
+claimed.

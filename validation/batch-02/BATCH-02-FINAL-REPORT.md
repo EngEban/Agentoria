@@ -98,3 +98,22 @@ static_analysis_tools.
   `app/`, and clippy ran without `-D warnings`; local evidence above
   was local only. The workflow now covers all three plus an exact K3
   test with a `1 passed` assertion. No CI run has proven this yet.
+
+## Correction addendum (2027-01-02, Checkpoint E)
+
+Historical sections above are unchanged. The correction note's "No CI
+run has proven this yet" is superseded: combined four-batch CI run
+#29 (id `53289260066`, head `40f52dcae02d3abc5f899df0fcfde8caeff742de`)
+passed 2027-01-02 on Linux and Windows, including Batch 02-04 app
+tests, Ruff on `app/`, clippy `-D warnings`, K3/K2/K1 and the NSIS
+artifact. K1's installer is Agentoria Validation 0.1.0 (validation
+desktop Spike), not a finished production Desktop product. Post-audit
+remediation A–D (branch `remediation/batches-01-04-post-audit`; A
+pending-cancellation settlement `a03a41c`/snapshot `864ced1`, B exact
+native owner confirmation `323d418`/`901a806`, C verified containment
+termination `b1f11cc`/`c6e58db`, D Alembic normalization `5669208`/
+`8acada8`) postdates that run: PARTIALLY PROVEN (local evidence; CI
+pending, incl. B's 15 new Rust tests and C's Windows Job Object
+path). Not claimed: production AppContainer/OS sandboxing,
+exactly-once, live-provider verification, unrestricted production
+coding agent, finished commercial product.
