@@ -1,0 +1,10 @@
+Checkpoint N/O unit gate
+Command: validation/batch-01/.venv/bin/python scripts/run_all.py unit
+Baseline before N/O: 138 passed, 1 failed
+  (test_n10_desktop_backend_status_honest -- pre-existing: asserts the
+   placeholder backend status string removed when the Tauri sidecar
+   lifecycle landed in 9d4de32; outside Checkpoint N/O scope)
+After N/O: 156 passed, 1 failed (same pre-existing failure only)
+New tests: +11 runner cross-process/secret-policy, +4 reliability O,
++3 gateway deep-immutability = +18
+Local commits: d228d81 (N), fa0da4e (O reliability), 85301bc (O gateway)

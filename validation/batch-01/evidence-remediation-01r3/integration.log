@@ -1,0 +1,5 @@
+command: .venv-fresh/bin/python scripts/run_all.py integration
+=== integration ===
+....                                                                     [100%]
+4 passed in 43.59s
+exit: 0
