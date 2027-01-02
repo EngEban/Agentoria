@@ -363,12 +363,30 @@ jobs:
             exit 1
           }
           $envelopeOut | Tee-Object -FilePath ../../ci-logs/windows/runner-envelope-smoke.txt
-          'not-json' | & "$binaries/agentoria-backend-x86_64-pc-windows-msvc.exe" --stdio-config 2>&1 |
+          # Expected-failure probe: the backend MUST reject this.
+          # Capture the exit code and assert both the rejection and
+          # its exact message, then reset $LASTEXITCODE -- this is
+          # the step's last native command, and the Actions pwsh
+          # wrapper exits the step with $LASTEXITCODE, so leaving
+          # the probe's 1 in place fails the step even though the
+          # probe passed (CI run 53287472980). ErrorActionPreference
+          # is relaxed only around the probe so the stderr line
+          # cannot become a terminating error before capture.
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $malformedOut = 'not-json' | & "$binaries/agentoria-backend-x86_64-pc-windows-msvc.exe" --stdio-config 2>&1 |
             Tee-Object -FilePath ../../ci-logs/windows/backend-malformed-config.txt
-          if ($LASTEXITCODE -eq 0) {
+          $malformedExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($malformedExit -eq 0) {
             Write-Error 'backend accepted a malformed stdio config'
             exit 1
           }
+          if (($malformedOut -join "`n") -notmatch 'invalid stdio config: not JSON') {
+            Write-Error "malformed-config rejection message mismatch: $malformedOut"
+            exit 1
+          }
+          $global:LASTEXITCODE = 0
 
       - name: Frontend install and build
         working-directory: validation/batch-01/spikes/desktop-shell
