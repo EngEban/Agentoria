@@ -2,9 +2,38 @@
 name = "agentoria-validation"
 version = "0.1.0"
 edition = "2021"
+# Matches the pinned toolchain in /rust-toolchain.toml (repo root).
+rust-version = "1.101"
+
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Independent verification of the persisted approval input hash in the
+# native owner-confirmation dialog (Checkpoint B). Already in the lock
+# file as a transitive dependency; pinned to the locked 0.11 series.
+sha2 = "0.11"
+
+# Process-group signalling for sidecar tree cleanup on Unix.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Job Object containment, suspended spawn/resume, and BCryptGenRandom
+# for the session secret on Windows. No shell plugin: sidecars are
+# launched with std::process from the host only.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

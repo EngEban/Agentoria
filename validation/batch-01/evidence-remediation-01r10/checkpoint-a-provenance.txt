@@ -1,0 +1,13 @@
+Batch 01R.10 Checkpoint A — Source identity & provenance repair
+Tested source SHA (exact PR #1 HEAD): 69edc1c36e8d3a94bf2476b68232dd1cf518e1f9
+Tested tree SHA: 01b7f8a8629940dae5d17f46625c9c635652a850
+Closure branch remote HEAD: a638ffaeb77081616f90e1cf83dba6661bb8fbce (same tree 01b7f8a)
+Local closure HEAD: 3972a59d6242c450f98097b628954c37ffb4bd6e (same tree)
+Previously reported tested source: 9f39712cd555eeb58a22a3d14d40eebb686c0636 (local-only commit; content included in tree 01b7f8a)
+main: 15b467b67be4f2fc628d63e12a1d56d1b282a51f (ancestor of PR head, unchanged)
+Environment: fresh venv from requirements-validation.txt, Python 3.12.3, Node v24.22.1, npm 10.9.4, Linux
+Commands:
+  python3 -m venv /tmp/01r10-venv && pip install -r requirements-validation.txt
+  python scripts/run_all.py all  -> unit 132 passed, integration 4 passed, packaging 1 passed, exit 0
+  npm ci && npm run build (desktop-shell) -> built, JS 224.82 kB / gzip 69.94 kB, exit 0
+Conclusion: PR source byte-for-byte tree-identical to closure branch; provenance discrepancy resolved by retesting exact PR HEAD. Evidence commit is evidence-only.

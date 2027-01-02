@@ -1,0 +1,17 @@
+tested-source-sha: 3246a8d4dc641a713d329fc7fabed7fdcf2be672
+branch: review/batch-01r4-legacy-ledger
+2026-12-31T15:42:04Z
+Python 3.12.3
+Python 3.12.3
+Linux 7.0.0-58-generic x86_64
+v24.22.1
+10.9.4
+command: .venv-01r4-full/bin/python scripts/run_all.py unit
+commands:
+- .venv-01r4-full/bin/python scripts/run_all.py unit -> exit 0, 83 passed (unit.log)
+- .venv-01r4-full/bin/python scripts/run_all.py integration -> exit 0, 4 passed (integration.log)
+- .venv-01r4-full/bin/python scripts/run_all.py packaging -> exit 0, 1 passed (packaging.log)
+- spikes/desktop-shell: rm -rf node_modules dist && npm ci && npm run build -> exit 0 (frontend-build.log)
+fresh-environment: new venv .venv-01r4-full installed from requirements-validation.txt (pinned direct deps; transitive not hash-locked, Partially Proven); frontend node_modules/dist deleted before npm ci.
+note: local checkout HEAD 3291cf9 has identical content to tested remote SHA for all validation files (snapshot-push history); gates ran on that content.
+provenance-correction: Batch 01R.3 CP5 cited local commit cb5cfd850409674c747620a374ca08ad178ae782, which exists only in the local clone because pushes are snapshot commits; it is not resolvable on GitHub. Its content was published as remote 481f208 (CP4) within PR #1 branch. This manifest supersedes that citation for verification purposes; historical logs are preserved unchanged.

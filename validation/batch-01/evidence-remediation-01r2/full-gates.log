@@ -1,0 +1,12 @@
+Batch 01R.2 verification evidence
+Date (UTC): 2026-12-31T14:46:45Z
+Base remote: 84bf88cc77426396e9afc5f2776f66ea01b465ad (local 43cdcec)
+Branch: review/batch-01-remediation
+Environment: Linux 7.0.0-58-generic x86_64; Python Python 3.12.3; Node v24.22.1; npm 10.9.4
+Commands (from validation/batch-01, venv python):
+  python scripts/run_all.py unit        -> 59 passed
+  python scripts/run_all.py integration -> 4 passed (binaries rebuilt from source)
+  python scripts/run_all.py packaging   -> 1 passed (bundle rebuilt: npm ci + build + PyInstaller)
+  npm run build (desktop-shell)         -> passed, JS 224.82 kB / gzip 69.94 kB
+Migration probe: populated 0001 DB (2 tool_results same job) upgrade head OK, downgrade OK (in test_migration_populated_old_db).
+Secret scan: see report; no secrets/binaries in diff.

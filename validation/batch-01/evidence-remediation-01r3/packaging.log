@@ -1,0 +1,5 @@
+command: .venv-fresh/bin/python scripts/run_all.py packaging
+=== packaging ===
+.                                                                        [100%]
+1 passed in 53.87s
+exit: 0
