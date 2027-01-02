@@ -1,9 +1,12 @@
 import io
 import json
 import os
+import pathlib
 import subprocess
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 import run_all
@@ -59,3 +62,24 @@ def test_sidecar_hook_dispatches_frozen_runner_module_invocation(monkeypatch):
     monkeypatch.setattr(runner_main, "main", lambda: 7)
     assert hook.dispatch(["agentoria-backend", "-s", "-m", "app.runner_main"]) == 7
     assert hook.dispatch(["agentoria-backend", "-m", "app.backend_main"]) is None
+
+
+def test_workflow_malformed_config_probe_resets_lastexitcode():
+    # CI run 53287472980: the frozen backend correctly rejected the
+    # malformed stdio config (exit 1, "invalid stdio config: not
+    # JSON"), but the probe was the step's last native command, so
+    # the Actions pwsh wrapper exited the whole step with that
+    # $LASTEXITCODE. The probe must capture the code, assert the
+    # rejection message, and reset $LASTEXITCODE to 0 -- without
+    # weakening the rejection assertion itself. In CI the workflow
+    # file is always present (it is what is running); a bare source
+    # tree without .github/ skips explicitly.
+    repo_root = pathlib.Path(__file__).resolve().parents[3]
+    workflow = repo_root / ".github" / "workflows" / "validation.yml"
+    if not workflow.is_file():
+        pytest.skip("workflow file not present in this tree")
+    text = workflow.read_text(encoding="utf-8")
+    probe = text.split("'not-json'", 1)[1].split("- name:", 1)[0]
+    assert "$malformedExit = $LASTEXITCODE" in probe
+    assert "invalid stdio config: not JSON" in probe
+    assert "$global:LASTEXITCODE = 0" in probe

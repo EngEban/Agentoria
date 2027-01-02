@@ -199,3 +199,48 @@ is bounded by `MAX_USAGE_TOKENS`.
 - PR #1 fast-forward sync: BLOCKED (no safe ref-update in connector).
 - Nothing merged; `main` untouched. Unified report still withheld
   until combined CI is green, per owner instruction.
+
+
+## Addendum — combined CI run 53287472980 (2027-01-02)
+
+Linux passed fully; Windows app tests, K3, and K2 passed. The
+PyInstaller sidecar step failed after runner health and the frozen
+envelope smoke, ending with `invalid stdio config: not JSON` and
+exit 1; Frontend/Rust/NSIS steps were skipped, so K1 and the
+installer upload failed only from the missing NSIS bundle.
+
+Root cause (proven from code + workflow, reproduced locally):
+the malformed-config probe worked as designed — `app/backend_main.py`
+rejects `not-json` with exactly that message and exit 1 — but the
+probe was the step's last native command. The Actions pwsh wrapper
+exits the step with `$LASTEXITCODE`, so the probe's expected 1
+failed the step despite the `if ($LASTEXITCODE -eq 0)` guard passing.
+
+Fix (workflow, local file pending browser upload): capture the
+probe exit code, assert nonzero AND the exact rejection message,
+relax `ErrorActionPreference` only around the probe so its stderr
+cannot terminate before capture, then reset `$global:LASTEXITCODE`
+to 0. The rejection assertion is stricter than before, not weaker.
+Regression test
+`test_workflow_malformed_config_probe_resets_lastexitcode`
+(`validation/batch-01/scripts/test_run_all.py`) failed before the
+workflow fix and passes after; it runs wherever the workflow file
+is present, which includes every CI checkout.
+
+Downstream Windows steps reviewed as one system before rerun:
+Frontend (same lockfile that passed on Linux), Rust fmt/check/
+clippy (fmt + Windows-target clippy re-verified locally, clean),
+exact Rust count (19 `#[test]` fns − 1 skipped adversarial = 18/1,
+verified by count), pinned tauri-cli, NSIS bundle path and
+`externalBin` names, K1 lifecycle script (DB path and app-data
+identifier match `main.rs`/`tauri.conf.json`), artifact upload.
+No other confirmed defect found; K1/NSIS remain unproven until the
+rerun actually reaches them.
+
+Local evidence for this addendum: Batch 01 unit **171 passed**
+(170 + 1 regression), Ruff check + format clean in
+`validation/batch-01`, workflow YAML parses (16 Linux + 20 Windows
+steps), malformed-config rejection reproduced from source
+(exit 1, exact message). PowerShell syntax could not be executed
+locally (no pwsh in this environment); the probe block is small
+and follows the file's existing patterns.
