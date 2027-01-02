@@ -7,11 +7,13 @@
 # - All third-party actions are pinned to full commit SHAs (verified by owner).
 # - Node is pinned to 24.24.0 and npm is forced to 10.9.4 in both jobs.
 # - tauri-cli is pinned to exact version 2.13.1.
-# - Cargo.lock IS committed in spikes/desktop-shell/src-tauri:
-#   the Windows job records that fact and only passes --locked when the file
-#   exists. Rust dependency reproducibility stays BLOCKED/unverified until a
-#   Cargo.lock is committed. `cargo fmt` has no --locked flag, so it is not
-#   passed there.
+# - Cargo.lock IS committed (tracked) at
+#   validation/batch-01/spikes/desktop-shell/src-tauri/Cargo.lock, so the
+#   Windows job passes --locked to cargo check/clippy/test and the Tauri
+#   build. The job still records lock presence and fails closed to a
+#   warning + no --locked if the file ever disappears; that fallback does
+#   not mean the lock is currently absent. `cargo fmt` has no --locked
+#   flag, so it is not passed there.
 name: validation
 
 on:
@@ -139,10 +141,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pytest -q -rs \
-            tests/test_control_plane.py \
-            tests/test_execution.py \
-            tests/test_agent_runtime.py \
+          # Whole tests/ tree: includes Checkpoint D migration tests
+          # (tests/test_migration_step_normalization.py); an explicit
+          # file list silently omitted new test files before.
+          python -m pytest -q -rs tests/ \
             2>&1 | tee ci-logs/linux/app-tests.log
 
       - name: Integration tests
@@ -161,7 +163,7 @@ jobs:
           python scripts/run_all.py packaging \
             2>&1 | tee ../../ci-logs/linux/packaging.log
 
-      - name: Frontend install and build
+      - name: Frontend install, build and test
         working-directory: validation/batch-01/spikes/desktop-shell
         shell: bash
         run: |
@@ -171,6 +173,8 @@ jobs:
             2>&1 | tee ../../../../ci-logs/linux/npm-ci.log
           npm run build \
             2>&1 | tee ../../../../ci-logs/linux/frontend-build.log
+          npm test \
+            2>&1 | tee ../../../../ci-logs/linux/frontend-tests.log
 
       - name: Upload Linux logs
         if: always()
@@ -272,7 +276,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          python -m pytest -q -rs tests/test_control_plane.py tests/test_execution.py tests/test_agent_runtime.py 2>&1 |
+          python -m pytest -q -rs tests/ 2>&1 |
             Tee-Object -FilePath ci-logs/windows/app-tests.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -388,7 +392,7 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
-      - name: Frontend install and build
+      - name: Frontend install, build and test
         working-directory: validation/batch-01/spikes/desktop-shell
         shell: pwsh
         run: |
@@ -399,6 +403,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build 2>&1 |
             Tee-Object -FilePath ../../../../ci-logs/windows/frontend-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test 2>&1 |
+            Tee-Object -FilePath ../../../../ci-logs/windows/frontend-tests.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Rust fmt, check and clippy
@@ -441,10 +448,18 @@ jobs:
           # and require the precise passed/failed/filtered numbers,
           # never a substring match ('1 passed' also matches
           # '11 passed', and a filter matching nothing exits 0).
-          # EXPECTED: 19 #[test] fns on Windows (11 main + 8
-          # isolation, incl. the cfg(windows) adversarial matrix)
-          # minus 1 skipped adversarial = 18 passed,
-          # 1 filtered out. Update this count when adding tests.
+          # EXPECTED: 54 #[test] fns on Windows (14 main + 32
+          # approval_detail + 8 isolation, incl. the cfg(windows)
+          # adversarial matrix) minus 1 skipped adversarial =
+          # 53 passed, 1 filtered out. M4 (route-specific proxy
+          # timeout) added +1 main. Checkpoint B (exact native
+          # owner confirmation) added 15 over the previous 18:
+          # +13 approval_detail +2 main; H-02 (exact owner-action
+          # body, full-text paging) added +3 approval_detail.
+          # HIGH-1 (integrated native confirmation regression tests:
+          # every owner_prompt branch, dialog paging, post-dialog
+          # revalidation, single-flight) added +16 approval_detail.
+          # Update when adding tests.
           cargo test --manifest-path validation/batch-01/spikes/desktop-shell/src-tauri/Cargo.toml --locked --bin agentoria-validation -- --skip isolation::tests::appcontainer_adversarial_matrix 2>&1 |
             Tee-Object -FilePath ci-logs/windows/cargo-unit-tests.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -459,8 +474,8 @@ jobs:
           $filtered = ($summaries | ForEach-Object { [int]$_.Groups[4].Value } | Measure-Object -Sum).Sum
           "rust unit tests: passed=$passed failed=$failed filtered=$filtered" |
             Tee-Object -FilePath ci-logs/windows/cargo-unit-tests-count.txt
-          if ($passed -ne 18 -or $failed -ne 0 -or $filtered -ne 1) {
-            Write-Error "Exact Rust unit-test count mismatch: passed=$passed (want 18) failed=$failed (want 0) filtered=$filtered (want 1)"
+          if ($passed -ne 53 -or $failed -ne 0 -or $filtered -ne 1) {
+            Write-Error "Exact Rust unit-test count mismatch: passed=$passed (want 53) failed=$failed (want 0) filtered=$filtered (want 1)"
             exit 1
           }
 
