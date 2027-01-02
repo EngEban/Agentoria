@@ -2833,7 +2833,7 @@ def test_checkpoint_a_migration_0008_cancelling_and_dispatched(tmp_path):
     command.upgrade(cfg, "head")
     conn = sqlite3.connect(tmp_path / "mig8.db")
     assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
-        "0008_cancelling_dispatch"
+        "0009_step_number_normalization"
     )
     conn.execute(
         "INSERT INTO agent_profiles (id, role, system_prompt, allowed_tools,"

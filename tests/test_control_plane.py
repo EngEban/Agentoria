@@ -381,7 +381,7 @@ def test_alembic_fresh_upgrade_downgrade(tmp_path):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)")}
     assert {"expires_at", "version"} <= cols
     assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
-        "0008_cancelling_dispatch"
+        "0009_step_number_normalization"
     )
     command.downgrade(cfg, "0001_control_plane")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)")}
@@ -814,7 +814,7 @@ def test_legacy_0001_database_stamped_and_migrated_on_startup(tmp_path):
     conn = sqlite3.connect(tmp_path / "legacy.db")
     assert conn.execute("SELECT COUNT(*) FROM company").fetchone()[0] == 1
     assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
-        "0008_cancelling_dispatch"
+        "0009_step_number_normalization"
     )
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     conn.close()
@@ -932,7 +932,7 @@ def test_legacy_old_0004_schema_repaired_by_0005(tmp_path):
     ).fetchone()
     assert row == ("", 30, 3)
     assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
-        "0008_cancelling_dispatch"
+        "0009_step_number_normalization"
     )
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     conn.close()
@@ -1299,6 +1299,6 @@ def test_alembic_0006_cancels_unbound_pending_and_enforces_invariants(tmp_path):
     conn = sqlite3.connect(tmp_path / "mig6.db")
     assert conn.execute("SELECT status FROM approvals WHERE id='b2'").fetchone()[0] == "cancelled"
     assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
-        "0008_cancelling_dispatch"
+        "0009_step_number_normalization"
     )
     conn.close()

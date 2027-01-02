@@ -317,7 +317,7 @@ def _startup_lock(key: str) -> threading.Lock:
         return _startup_locks.setdefault(key, threading.Lock())
 
 
-_ALEMBIC_HEAD = "0008_cancelling_dispatch"
+_ALEMBIC_HEAD = "0009_step_number_normalization"
 _CORE_TABLES = {"company", "projects", "tasks", "approvals", "audit_records"}
 _EXECUTION_TABLES = {
     "execution_authorizations",
