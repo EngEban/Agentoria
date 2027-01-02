@@ -1115,8 +1115,11 @@ def test_m6_unknown_result_resolution(tmp_path):
     )
     with pytest.raises(IdempotencyConflict):
         st.resolve_tool_result(jid, "op", "failed", "", evidence="other evidence")
-    # Original recording preserved; identical replay still replays.
-    st.save_tool_result(jid, "op", "unknown", "", request_hash="h", aid=a[0], token=a[1])
+    # Original recording preserved. Re-beginning (unknown intent) after
+    # resolution is refused (audit 3 L1): 'replayed' would invite the
+    # caller to re-execute the side effect.
+    with pytest.raises(IdempotencyConflict):
+        st.save_tool_result(jid, "op", "unknown", "", request_hash="h", aid=a[0], token=a[1])
     # A non-unknown result cannot be "resolved".
     st.save_tool_result(jid, "op2", "succeeded", "ok", request_hash="h2", aid=a[0], token=a[1])
     with pytest.raises(LedgerError):
@@ -1794,3 +1797,27 @@ def test_past_clock_cannot_resurrect_expired_lease(tmp_path):
         )
     with pytest.raises(ValueError):
         st.claim(jid, "w2", now=time.time() + 10000)
+
+
+def test_begin_after_completion_refused(tmp_path):
+    """Audit 3 L1: begin after completion must not return 'replayed'
+    (caller would re-execute the side effect)."""
+    st = Store(f"sqlite:///{tmp_path}/db.sqlite")
+    jid = st.create_job()
+    aid, tok = st.claim(jid, "w", lease_s=60)
+    assert st.begin_tool_operation(jid, "op", "h1", aid, tok) == "recorded"
+    assert (
+        st.save_tool_result(jid, "op", "succeeded", "done", request_hash="h1", aid=aid, token=tok)
+        == "recorded"
+    )
+    with pytest.raises(IdempotencyConflict):
+        st.begin_tool_operation(jid, "op", "h1", aid, tok)
+
+
+def test_settle_after_ttl_expiry_refused(tmp_path):
+    """Audit 3 L2: reservation TTL is enforced at settle time."""
+    st = Store(f"sqlite:///{tmp_path}/db.sqlite", budget_cents=1000)
+    rid = st.reserve(100, ttl_s=0.05)
+    time.sleep(0.1)
+    with pytest.raises(LedgerError):
+        st.settle_reservation(rid, 50)

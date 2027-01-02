@@ -137,7 +137,10 @@ def test_packaged_backend_security():
             pass
 
 
-def test_reject_non_loopback():
+def test_argv_host_port_rejected_no_nonloopback_bind():
+    # The backend takes NO host/port argv (stdio config only, loopback
+    # bind hardcoded); passing --host 0.0.0.0 must fail closed rather
+    # than bind a non-loopback interface.
     r = subprocess.run(
         [str(EXE), "--host", "0.0.0.0", "--port", "8765"],
         capture_output=True,

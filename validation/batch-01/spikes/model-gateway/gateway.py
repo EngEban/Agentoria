@@ -429,8 +429,11 @@ class Gateway:
         # an unknown fallback name) deny a request the primary could
         # lawfully serve, while the data must still never be sent to a
         # fallback that does not allow its classification.
-        if fallback is not None:
-            self._adapter(fallback)  # name/type must exist; classification checked on use
+        if fallback is not None and not isinstance(fallback, str):
+            raise ProviderError("fallback must be a provider name", kind="invalid_request")
+        # Unknown fallback name is NOT checked here: it must not deny
+        # a request the primary can serve. It is resolved (and fails)
+        # only if fallback is actually invoked below.
         _ad = self._adapter(provider)
         if req.classification not in _ad.allowed_classifications:
             raise ProviderError(

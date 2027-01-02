@@ -9,9 +9,28 @@ import { invoke } from '@tauri-apps/api/core';
 // views show an honest empty state.
 type Project = { id: string; name: string; status: string; version: number };
 type Task = { id: string; title: string; status: string; priority: string; version: number };
-type Approval = { id: string; action: string; status: string };
-type AgentRun = { id: string; status: string; provider: string; model: string };
-type Execution = { id: string; operation: string; status: string; task_id: string };
+type Approval = {
+  id: string;
+  action: string;
+  status: string;
+  target_type: string;
+  target_id: string;
+  target_name: string | null;
+  requested_by: string;
+  reason: string | null;
+  execution: { operation: string; input_text: string; timeout_seconds: number } | null;
+};
+type AgentRun = {
+  id: string;
+  status: string;
+  provider: string;
+  model: string;
+  classification: string;
+  cost_actual: number | null;
+  cost_reserved: number;
+  pending_approval_id: string | null;
+};
+type Execution = { id: string; operation: string; status: string; task_id: string; requested_by: string; timeout_seconds: number };
 type Activity = { id: string; event_type: string; actor: string; created_at: string };
 
 async function cp<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -32,9 +51,11 @@ export function ControlPlane() {
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [error, setError] = useState('');
+  const [truncated, setTruncated] = useState(false);
   const [name, setName] = useState('');
   const [selected, setSelected] = useState('');
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const busyRef = useRef<Set<string>>(new Set());
   // Monotonic request sequences: a slow earlier response must never
   // overwrite newer state (stale refresh / stale task list).
   const refreshSeq = useRef(0);
@@ -50,11 +71,11 @@ export function ControlPlane() {
   const refresh = useCallback(async () => {
     const seq = ++refreshSeq.current;
     const results = await Promise.allSettled([
-      cp<{ items: Project[] }>('GET', '/api/v1/projects'),
-      cp<{ items: Approval[] }>('GET', '/api/v1/approvals?status=pending'),
-      cp<{ items: Activity[] }>('GET', '/api/v1/activity'),
-      cp<{ items: Execution[] }>('GET', '/api/v1/executions'),
-      cp<{ items: AgentRun[] }>('GET', '/api/v1/agent-runs'),
+      cp<{ items: Project[]; total?: number }>('GET', '/api/v1/projects?limit=100'),
+      cp<{ items: Approval[]; total?: number }>('GET', '/api/v1/approvals?status=pending&limit=100'),
+      cp<{ items: Activity[]; total?: number }>('GET', '/api/v1/activity?limit=100'),
+      cp<{ items: Execution[]; total?: number }>('GET', '/api/v1/executions?limit=100'),
+      cp<{ items: AgentRun[] }>('GET', '/api/v1/agent-runs?limit=100'),
     ]);
     if (!mounted.current || seq !== refreshSeq.current) return; // stale
     const [p, a, act, ex, ar] = results;
@@ -63,6 +84,15 @@ export function ControlPlane() {
     if (act.status === 'fulfilled') setActivity(act.value.items ?? []);
     if (ex.status === 'fulfilled') setExecutions(ex.value.items ?? []);
     if (ar.status === 'fulfilled') setRuns(ar.value.items ?? []);
+    setTruncated(
+      results.some(
+        (r) =>
+          r.status === 'fulfilled' &&
+          typeof (r.value as { total?: number }).total === 'number' &&
+          ((r.value as { total?: number }).total ?? 0) >
+            ((r.value as { items?: unknown[] }).items?.length ?? 0),
+      ),
+    );
     const failed = results.find((r) => r.status === 'rejected');
     setError(
       failed && failed.status === 'rejected'
@@ -72,7 +102,26 @@ export function ControlPlane() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    // Backend may still be starting when the view mounts: retry with
+    // bounded backoff until data loads or ~30s pass, instead of
+    // showing a permanently empty Control Plane.
+    let cancelled = false;
+    let timer: number | undefined;
+    let attempt = 0;
+    const tryRefresh = async () => {
+      await refresh();
+      if (cancelled) return;
+      attempt += 1;
+      // refresh() sets error on failure; retry while it keeps failing.
+      if (attempt < 15) {
+        timer = window.setTimeout(() => void tryRefresh(), Math.min(500 * attempt, 3000));
+      }
+    };
+    void tryRefresh();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, [refresh]);
 
   useEffect(() => {
@@ -98,7 +147,10 @@ export function ControlPlane() {
   // and the list refreshes only after a successful mutation.
   const act = useCallback(
     async (key: string, run: () => Promise<unknown>) => {
-      if (busy.has(key)) return;
+      // Synchronous ref guard: React state alone lets a double-click
+      // through before the re-render disables the button.
+      if (busyRef.current.has(key)) return;
+      busyRef.current.add(key);
       setBusy((prev) => new Set(prev).add(key));
       try {
         await run();
@@ -107,6 +159,7 @@ export function ControlPlane() {
       } catch (err) {
         if (mounted.current) setError(errorText(err));
       } finally {
+        busyRef.current.delete(key);
         if (mounted.current) {
           setBusy((prev) => {
             const next = new Set(prev);
@@ -116,7 +169,7 @@ export function ControlPlane() {
         }
       }
     },
-    [busy, refresh],
+    [refresh],
   );
 
   const createProject = () => {
@@ -135,6 +188,7 @@ export function ControlPlane() {
     <section>
       <h2>Control Plane</h2>
       {error && <p role="alert">{error}</p>}
+      {truncated && <p>Showing the first 100 items; more exist.</p>}
       <button onClick={() => void refresh()} disabled={busy.size > 0}>
         Refresh
       </button>
@@ -168,7 +222,11 @@ export function ControlPlane() {
       <ul>
         {approvals.map((a) => (
           <li key={a.id}>
-            {a.action}
+            {a.action} on {a.target_type} {a.target_name ?? a.target_id} — requested by{' '}
+            {a.requested_by}
+            {a.execution &&
+              ` (operation ${a.execution.operation}, timeout ${a.execution.timeout_seconds}s, input ${JSON.stringify(a.execution.input_text)})`}
+            {a.reason ? ` — ${a.reason}` : ''}
             <button
               disabled={busy.has(`approval-${a.id}`)}
               onClick={() =>
@@ -214,6 +272,48 @@ export function ControlPlane() {
                 Cancel
               </button>
             )}
+            {e.status === 'awaiting_review' && (
+              <>
+                <button
+                  disabled={busy.has(`review-${e.id}`)}
+                  onClick={() =>
+                    void act(`review-${e.id}`, () =>
+                      cp('POST', `/api/v1/executions/${encodeURIComponent(e.id)}/review`, {
+                        decision: 'succeeded',
+                      }),
+                    )
+                  }
+                >
+                  Accept result
+                </button>
+                <button
+                  disabled={busy.has(`review-${e.id}`)}
+                  onClick={() =>
+                    void act(`review-${e.id}`, () =>
+                      cp('POST', `/api/v1/executions/${encodeURIComponent(e.id)}/review`, {
+                        decision: 'failed',
+                      }),
+                    )
+                  }
+                >
+                  Reject result
+                </button>
+              </>
+            )}
+            {(e.status === 'failed' || e.status === 'interrupted' || e.status === 'unknown') && (
+              <button
+                disabled={busy.has(`retry-${e.id}`)}
+                onClick={() =>
+                  void act(`retry-${e.id}`, () =>
+                    cp('POST', `/api/v1/executions/${encodeURIComponent(e.id)}/retry`, {
+                      confirm_unknown_risk: e.status === 'unknown',
+                    }),
+                  )
+                }
+              >
+                Retry
+              </button>
+            )}
           </li>
         ))}
       </ul>
@@ -222,7 +322,60 @@ export function ControlPlane() {
       <ul>
         {runs.map((r) => (
           <li key={r.id}>
-            {r.provider}/{r.model} — {r.status}
+            {r.provider}/{r.model} — {r.status} ({r.classification}, cost{' '}
+            {r.cost_actual === null ? 'unknown' : r.cost_actual})
+            {r.status === 'awaiting_approval' && r.pending_approval_id && (
+              <>
+                <button
+                  disabled={busy.has(`agent-approval-${r.id}`)}
+                  onClick={() =>
+                    void act(`agent-approval-${r.id}`, async () => {
+                      await cp(
+                        'POST',
+                        `/api/v1/agent-runs/${encodeURIComponent(r.id)}/approvals/${encodeURIComponent(r.pending_approval_id!)}/approve`,
+                        { reason: '' },
+                      );
+                      await cp('POST', `/api/v1/agent-runs/${encodeURIComponent(r.id)}/resume`, {
+                        approval_id: r.pending_approval_id,
+                      });
+                    })
+                  }
+                >
+                  Approve tool
+                </button>
+                <button
+                  disabled={busy.has(`agent-approval-${r.id}`)}
+                  onClick={() =>
+                    void act(`agent-approval-${r.id}`, async () => {
+                      await cp(
+                        'POST',
+                        `/api/v1/agent-runs/${encodeURIComponent(r.id)}/approvals/${encodeURIComponent(r.pending_approval_id!)}/reject`,
+                        { reason: '' },
+                      );
+                      await cp('POST', `/api/v1/agent-runs/${encodeURIComponent(r.id)}/resume`, {
+                        approval_id: r.pending_approval_id,
+                      });
+                    })
+                  }
+                >
+                  Reject tool
+                </button>
+              </>
+            )}
+            {(r.status === 'queued' ||
+              r.status === 'running' ||
+              r.status === 'awaiting_approval') && (
+              <button
+                disabled={busy.has(`agent-cancel-${r.id}`)}
+                onClick={() =>
+                  void act(`agent-cancel-${r.id}`, () =>
+                    cp('POST', `/api/v1/agent-runs/${encodeURIComponent(r.id)}/cancel`, {}),
+                  )
+                }
+              >
+                Cancel run
+              </button>
+            )}
           </li>
         ))}
       </ul>

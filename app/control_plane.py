@@ -317,7 +317,7 @@ def _startup_lock(key: str) -> threading.Lock:
         return _startup_locks.setdefault(key, threading.Lock())
 
 
-_ALEMBIC_HEAD = "0006_approval_snapshot_binding"
+_ALEMBIC_HEAD = "0007_agent_invariants_slots"
 _CORE_TABLES = {"company", "projects", "tasks", "approvals", "audit_records"}
 _EXECUTION_TABLES = {
     "execution_authorizations",
@@ -331,7 +331,16 @@ _EXECUTION_TABLES = {
 # execution_authorizations arrived after 0003; a legacy database
 # without it is still recognisable and 0005 creates it.
 _LEGACY_EXECUTION_TABLES = _EXECUTION_TABLES - {"execution_authorizations"}
-_AGENT_TABLES = {"agent_profiles", "model_providers", "agent_runs", "agent_steps"}
+_AGENT_TABLES = {
+    "agent_profiles",
+    "model_providers",
+    "agent_runs",
+    "agent_steps",
+    "execution_slots",
+}
+# execution_slots arrived in 0007; a legacy database without it is
+# still recognisable and 0007 creates it.
+_LEGACY_AGENT_TABLES = _AGENT_TABLES - {"execution_slots"}
 
 
 def _legacy_stamp_revision(insp, tables: set[str]) -> str | None:
@@ -351,18 +360,21 @@ def _legacy_stamp_revision(insp, tables: set[str]) -> str | None:
         and "singleton" in company_cols
         and ("request_fingerprint" in approval_cols)
     ):
-        if not (_EXECUTION_TABLES | _AGENT_TABLES) <= tables:
+        if not (_EXECUTION_TABLES | _LEGACY_AGENT_TABLES) <= tables:
             raise RuntimeError("partial legacy schema at head shape")
         approval_indexes = {ix["name"] for ix in insp.get_indexes("approvals")}
         if {"target_version", "target_status"} <= approval_cols and (
             "uq_approvals_pending_action_target" in approval_indexes
         ):
-            return _ALEMBIC_HEAD
+            # 0006 shape without slots: let 0007 finish the job.
+            return (
+                _ALEMBIC_HEAD if "execution_slots" in tables else "0006_approval_snapshot_binding"
+            )
         # 0005 shape (or a partially-applied 0006): let the 0006
         # migration finish the job instead of stamping head.
         return "0005_batch02_audit_fixes"
-    if tables & _AGENT_TABLES:
-        if not (_LEGACY_EXECUTION_TABLES | _AGENT_TABLES) <= tables:
+    if tables & _LEGACY_AGENT_TABLES:
+        if not (_LEGACY_EXECUTION_TABLES | _LEGACY_AGENT_TABLES) <= tables:
             raise RuntimeError("partial legacy agent-runtime schema")
         return "0004_agent_runtime"
     if tables & _EXECUTION_TABLES:
@@ -421,6 +433,23 @@ def _migrate(eng, url: URL) -> None:
                 raise RuntimeError(
                     f"schema incomplete after migration: missing={missing} version={version}"
                 )
+            # Schema parity (audit 3): a legacy stamp is marker-based;
+            # a database whose tables exist but whose columns drifted
+            # from the models must fail loudly here, not at first query
+            # with a confusing OperationalError.
+            drift = []
+            for table in Base.metadata.sorted_tables:
+                if table.name not in tables:
+                    continue
+                actual = {c["name"] for c in insp.get_columns(table.name)}
+                expected = {c.name for c in table.columns}
+                if actual != expected:
+                    drift.append(
+                        f"{table.name}: missing={sorted(expected - actual)} "
+                        f"extra={sorted(actual - expected)}"
+                    )
+            if drift:
+                raise RuntimeError(f"schema drift after migration: {drift}")
             violations = conn.execute(text("PRAGMA foreign_key_check")).fetchall()
             if violations:
                 raise RuntimeError(f"foreign key violations: {violations!r}")
@@ -561,6 +590,11 @@ class GuardMiddleware:
 
             try:
                 json.loads(body, object_pairs_hook=_no_duplicates)
+            except RecursionError:
+                await JSONResponse({"error": "json_too_deep"}, status_code=400)(
+                    scope, receive, send
+                )
+                return
             except ValueError as exc:
                 if str(exc) == "duplicate_json_key":
                     await JSONResponse({"error": "duplicate_json_key"}, status_code=400)(
@@ -584,8 +618,11 @@ class GuardMiddleware:
 # strict=True: no silent coercion ("1" is not an int version, 72.0 is
 # not an int TTL, true is not 1). Patterns reject control characters;
 # single-line fields reject all of them, prose keeps \n and \t only.
-_LINE = "^[^\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+$"
-_PROSE = r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$"
+# Single-line fields also reject zero-width/format characters (a name of
+# only U+200B is invisible); prose rejects bidi controls so displayed
+# descriptions cannot spoof their own rendering.
+_LINE = "^[^\x00-\x1f\x7f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+$"
+_PROSE = r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]*$"
 _PRIORITY = "^(low|normal|high|urgent)$"
 _TASK_STATUS = "^(draft|pending|ready|in_progress|blocked|failed|completed|cancelled)$"
 
@@ -602,7 +639,7 @@ class ProjectIn(Strict):
 class ProjectPatch(Strict):
     name: str | None = Field(default=None, min_length=1, max_length=200, pattern=_LINE)
     description: str | None = Field(default=None, max_length=2000, pattern=_PROSE)
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=2_147_483_647)
 
 
 class TaskIn(Strict):
@@ -621,12 +658,12 @@ class TaskPatch(Strict):
     # Explicit null clears the assignee; omission leaves it unchanged.
     # The endpoint distinguishes the two via model_fields_set.
     assignee: str | None = Field(default=None, min_length=1, max_length=100, pattern=_LINE)
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=2_147_483_647)
 
 
 class TransitionIn(Strict):
     to_status: str = Field(pattern=_TASK_STATUS)
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=2_147_483_647)
 
 
 class ApprovalIn(Strict):
@@ -687,8 +724,41 @@ def task_out(t: Task) -> dict:
     }
 
 
-def approval_out(a: Approval) -> dict:
+def approval_out(a: Approval, db: Session | None = None) -> dict:
+    """Approval as the deciding owner must see it: what action, on which
+    named target, requested by whom, and (for execution.run) the exact
+    bound operation/input/timeout. A bare action+UUID is a blind
+    approval."""
+    target_name = None
+    execution = None
+    if db is not None:
+        if a.target_type == "project":
+            row = db.get(Project, a.target_id)
+            target_name = row.name if row else None
+        elif a.target_type == "task":
+            row = db.get(Task, a.target_id)
+            target_name = row.title if row else None
+        if a.action == "execution.run":
+            try:
+                bound = db.execute(
+                    text(
+                        "SELECT operation, input_text, timeout_seconds"
+                        " FROM execution_authorizations WHERE approval_id = :id"
+                    ),
+                    {"id": a.id},
+                ).first()
+            except Exception:
+                db.rollback()
+                bound = None
+            if bound is not None:
+                execution = {
+                    "operation": bound[0],
+                    "input_text": bound[1],
+                    "timeout_seconds": bound[2],
+                }
     return {
+        "target_name": target_name,
+        "execution": execution,
         "id": a.id,
         "action": a.action,
         "target_type": a.target_type,
@@ -757,6 +827,26 @@ def create_app(
     @app.exception_handler(HTTPException)
     async def _err(_req: Request, exc: HTTPException):
         return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
+
+    from fastapi.exceptions import RequestValidationError
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_err(_req: Request, exc: RequestValidationError):
+        # Same {"error": ...} shape as domain errors, without echoing
+        # submitted values back to the caller.
+        fields = sorted(
+            {
+                ".".join(str(part) for part in err.get("loc", ()) if part != "body")
+                for err in exc.errors()
+            }
+        )
+        return JSONResponse({"error": "validation_error", "fields": fields}, status_code=422)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _starlette_err(_req: Request, exc: StarletteHTTPException):
+        detail = exc.detail if isinstance(exc.detail, str) else "request_failed"
+        return JSONResponse({"error": detail}, status_code=exc.status_code)
 
     def _matches(provided: str, expected: str) -> bool:
         if not expected:
@@ -841,7 +931,7 @@ def create_app(
     @app.get("/api/v1/projects", dependencies=[Depends(auth)])
     def list_projects(
         limit: int = Query(50, ge=1, le=100),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=1_000_000),
         db: Session = Depends(get_db),
     ):
         rows = db.scalars(
@@ -995,7 +1085,7 @@ def create_app(
         pid: str,
         status: str | None = Query(None, pattern=_TASK_STATUS),
         limit: int = Query(50, ge=1, le=100),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=1_000_000),
         db: Session = Depends(get_db),
     ):
         get_project(db, pid)
@@ -1215,7 +1305,7 @@ def create_app(
             raise HTTPException(422, "action_target_mismatch")
         existing = _existing_for_key(db, body, actor)
         if existing:
-            return approval_out(existing)
+            return approval_out(existing, db)
         # An expired pending approval must not block a fresh request
         # for the same action/target via the duplicate-pending index.
         sweep_expired(db)
@@ -1281,7 +1371,7 @@ def create_app(
             # touch lock first: that is a replay, not a duplicate.
             existing = _existing_for_key(db, body, actor)
             if existing:
-                return approval_out(existing)
+                return approval_out(existing, db)
             raise HTTPException(409, "duplicate_pending_approval")
         a = Approval(
             action=body.action,
@@ -1309,7 +1399,7 @@ def create_app(
             db.rollback()
             existing = _existing_for_key(db, body, actor)
             if existing:
-                return approval_out(existing)
+                return approval_out(existing, db)
             duplicate = db.scalar(
                 select(Approval.id).where(
                     Approval.action == body.action,
@@ -1321,13 +1411,13 @@ def create_app(
             if duplicate is not None:
                 raise HTTPException(409, "duplicate_pending_approval") from None
             raise HTTPException(409, "idempotency_conflict") from None
-        return approval_out(a)
+        return approval_out(a, db)
 
     @app.get("/api/v1/approvals", dependencies=[Depends(auth)])
     def list_approvals(
         status: str | None = Query(None, pattern="^(pending|approved|rejected|cancelled|expired)$"),
         limit: int = Query(50, ge=1, le=100),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=1_000_000),
         db: Session = Depends(get_db),
     ):
         sweep_expired(db)
@@ -1337,7 +1427,7 @@ def create_app(
         rows = db.scalars(
             q.order_by(Approval.created_at.desc(), Approval.id.desc()).limit(limit).offset(offset)
         ).all()
-        return {"items": [approval_out(a) for a in rows], "limit": limit, "offset": offset}
+        return {"items": [approval_out(a, db) for a in rows], "limit": limit, "offset": offset}
 
     def apply_effect(db: Session, a: Approval, actor: str) -> None:
         """Apply the approved action only if the target is still in
@@ -1506,7 +1596,7 @@ def create_app(
         )
         db.commit()
         db.expire_all()
-        return approval_out(db.get(Approval, aid))
+        return approval_out(db.get(Approval, aid), db)
 
     @app.post("/api/v1/approvals/{aid}/approve")
     def approve(
@@ -1540,7 +1630,7 @@ def create_app(
         entity_type: str | None = Query(None, pattern=r"^[a-z][a-z0-9_]{0,49}$"),
         entity_id: str | None = Query(None, max_length=36),
         limit: int = Query(50, ge=1, le=100),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=1_000_000),
         db: Session = Depends(get_db),
     ):
         q = select(Audit)

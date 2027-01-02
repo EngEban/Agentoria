@@ -392,3 +392,12 @@ def test_fallback_classification_checked_only_when_invoked():
     with pytest.raises(ProviderError) as e:
         g.generate("gemini", Request("x", classification="internal"), fallback="grok")
     assert e.value.kind == "classification_denied"
+
+
+def test_unknown_fallback_does_not_deny_servable_primary():
+    """Audit 3 G1: an unknown fallback name fails only if invoked."""
+    g = default_gateway()
+    assert g.generate("ollama", Request("x"), fallback="no-such-provider").provider == "ollama"
+    g.adapters["gemini"].fail = True
+    with pytest.raises(ProviderError):
+        g.generate("gemini", Request("x"), fallback="no-such-provider")

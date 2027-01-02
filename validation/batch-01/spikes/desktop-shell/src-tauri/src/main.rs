@@ -372,9 +372,9 @@ fn read_capped_line(reader: &mut impl BufRead, out: &mut Vec<u8>, cap: usize) ->
     Ok(total)
 }
 
-fn sanitize_line(raw: &[u8], redact: Option<&str>) -> String {
+fn sanitize_line(raw: &[u8], redact: &[&str]) -> String {
     let mut line = String::from_utf8_lossy(raw).trim_end().to_string();
-    if let Some(secret) = redact {
+    for secret in redact {
         if !secret.is_empty() && line.contains(secret) {
             line = line.replace(secret, "[redacted]");
         }
@@ -389,7 +389,7 @@ fn sanitize_line(raw: &[u8], redact: Option<&str>) -> String {
 fn drain_stream<R: Read + Send + 'static>(
     stream: R,
     label: &'static str,
-    redact: Option<Arc<str>>,
+    redact: Vec<Arc<str>>,
     forward: Option<mpsc::SyncSender<String>>,
 ) {
     thread::spawn(move || {
@@ -399,7 +399,8 @@ fn drain_stream<R: Read + Send + 'static>(
             match read_capped_line(&mut reader, &mut buf, MAX_CHILD_LINE_BYTES) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let line = sanitize_line(&buf, redact.as_deref());
+                    let secrets: Vec<&str> = redact.iter().map(|s| s.as_ref()).collect();
+                    let line = sanitize_line(&buf, &secrets);
                     if !line.is_empty() {
                         eprintln!("[agentoria:{label}] {line}");
                     }
@@ -781,9 +782,23 @@ impl Supervisor {
             .arg("--stdio-config")
             .env_clear()
             .envs(std::env::vars().filter(|(k, _)| {
+                // Windows env names are case-insensitive ("Path" is
+                // common); match accordingly and keep the variables
+                // the sidecars legitimately need.
                 matches!(
-                    k.as_str(),
-                    "PATH" | "SystemRoot" | "TEMP" | "TMP" | "LANG" | "HOME" | "USERPROFILE"
+                    k.to_ascii_uppercase().as_str(),
+                    "PATH"
+                        | "SYSTEMROOT"
+                        | "WINDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "LANG"
+                        | "HOME"
+                        | "USERPROFILE"
+                        | "APPDATA"
+                        | "LOCALAPPDATA"
+                        | "PATHEXT"
+                        | "COMSPEC"
                 )
             }))
             .stdin(Stdio::piped())
@@ -809,12 +824,15 @@ impl Supervisor {
                 }
             }
         };
-        let redact: Arc<str> = Arc::from(secret.as_str());
+        // Both secrets are redacted from child output: a backend log
+        // line echoing its config must not leak either credential.
+        let redact: Vec<Arc<str>> =
+            vec![Arc::from(secret.as_str()), Arc::from(owner_secret.as_str())];
         if let Some(stdout) = backend.stdout.take() {
-            drain_stream(stdout, "backend", Some(Arc::clone(&redact)), None);
+            drain_stream(stdout, "backend", redact.clone(), None);
         }
         if let Some(stderr) = backend.stderr.take() {
-            drain_stream(stderr, "backend", Some(redact), None);
+            drain_stream(stderr, "backend", redact, None);
         }
         // Deliver port + secret over stdin only, then close it. The
         // backend reads exactly one JSON line (see backend.py).
@@ -822,7 +840,15 @@ impl Supervisor {
             "port": port,
             "sessionSecret": secret.as_str(),
             "ownerSecret": owner_secret.as_str(),
-            "dbPath": db_path.to_string_lossy(),
+            "dbPath": match db_path.to_str() {
+                Some(path) => path,
+                None => {
+                    return Outcome::Failed {
+                        detail: "app data path is not valid UTF-8; refusing lossy DB path",
+                        ready_for: Duration::ZERO,
+                    };
+                }
+            },
         })
         .to_string();
         let config_sent = backend
@@ -857,9 +883,23 @@ impl Supervisor {
             .arg("serve")
             .env_clear()
             .envs(std::env::vars().filter(|(k, _)| {
+                // Windows env names are case-insensitive ("Path" is
+                // common); match accordingly and keep the variables
+                // the sidecars legitimately need.
                 matches!(
-                    k.as_str(),
-                    "PATH" | "SystemRoot" | "TEMP" | "TMP" | "LANG" | "HOME" | "USERPROFILE"
+                    k.to_ascii_uppercase().as_str(),
+                    "PATH"
+                        | "SYSTEMROOT"
+                        | "WINDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "LANG"
+                        | "HOME"
+                        | "USERPROFILE"
+                        | "APPDATA"
+                        | "LOCALAPPDATA"
+                        | "PATHEXT"
+                        | "COMSPEC"
                 )
             }))
             .stdin(Stdio::piped())
@@ -888,10 +928,10 @@ impl Supervisor {
         };
         let (runner_tx, runner_rx) = mpsc::sync_channel::<String>(64); // bounded: flooding runner cannot grow host memory
         if let Some(stdout) = runner.stdout.take() {
-            drain_stream(stdout, "runner", None, Some(runner_tx));
+            drain_stream(stdout, "runner", Vec::new(), Some(runner_tx));
         }
         if let Some(stderr) = runner.stderr.take() {
-            drain_stream(stderr, "runner", None, None);
+            drain_stream(stderr, "runner", Vec::new(), None);
         }
         let runner_stdin = runner.stdin.take();
         let mut running = Running {
@@ -1267,6 +1307,34 @@ fn validate_cp_request(method: &str, path: &str) -> Result<(), String> {
     if rest.is_empty() || !rest.iter().all(|segment| segment_ok(segment)) {
         return Err("path not allowed".to_string());
     }
+    // Route allowlist (audit 3): shape validation alone let any
+    // /api/v1/* path through with the session secret, including
+    // runner registration/claim and every future route. Only the
+    // routes the desktop UI actually uses may pass.
+    let route_ok = matches!(
+        (method, rest.as_slice()),
+        ("GET", ["projects"])
+            | ("POST", ["projects"])
+            | ("GET", ["projects", _, "tasks"])
+            | ("GET", ["approvals"])
+            | ("POST", ["approvals", _, "approve" | "reject"])
+            | ("GET", ["activity"])
+            | ("GET", ["executions"])
+            | ("GET", ["executions", _])
+            | ("GET", ["executions", _, "timeline"])
+            | ("POST", ["executions", _, "cancel" | "review" | "retry"])
+            | ("GET", ["agent-runs"])
+            | ("GET", ["agent-runs", _])
+            | ("POST", ["agent-runs", "recover"])
+            | ("POST", ["agent-runs", _, "resume" | "cancel"])
+            | (
+                "POST",
+                ["agent-runs", _, "approvals", _, "approve" | "reject"]
+            )
+    );
+    if !route_ok {
+        return Err("path not allowed".to_string());
+    }
     if let Some(query) = query {
         // Simple key[=value] pairs only; no '%', '+', ';', '#', or a
         // second '?' smuggled into a value.
@@ -1290,24 +1358,92 @@ fn validate_cp_request(method: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn approval_decision<'a>(method: &str, path: &'a str) -> Option<(&'a str, &'a str)> {
+fn approval_decision(method: &str, path: &str) -> Option<(String, &'static str)> {
+    // Both approval surfaces require native owner confirmation before
+    // the owner secret is attached: Batch 02 control-plane approvals
+    // (/api/v1/approvals/{id}/approve|reject) and Batch 04 agent tool
+    // approvals (/api/v1/agent-runs/{run}/approvals/{id}/approve|reject).
+    // The returned subject names exactly what the dialog asks about.
     if method != "POST" {
         return None;
     }
     let path_only = path.split('?').next().unwrap_or("");
     let parts: Vec<&str> = path_only.split('/').collect();
+    let id_ok = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    let decision = match *parts.last()? {
+        "approve" => "approve",
+        "reject" => "reject",
+        "cancel" => "cancel",
+        "resume" => "resume",
+        "recover" => "recover",
+        "review" => "review",
+        "retry" => "retry",
+        _ => return None,
+    };
+    // Owner-only agent-run lifecycle actions reachable from the desktop:
+    // cancel/resume may spend or stop external work, recover is
+    // owner-only in the backend. Without native confirmation the
+    // desktop session (service actor) could never perform them.
+    if decision == "recover"
+        && parts.len() == 5
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "agent-runs"
+        && parts[4] == "recover"
+    {
+        return Some(("stale agent runs".to_string(), decision));
+    }
+    if matches!(decision, "cancel" | "resume")
+        && parts.len() == 6
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "agent-runs"
+        && id_ok(parts[4])
+    {
+        return Some((format!("agent run {}", parts[4]), decision));
+    }
+    if matches!(parts.last(), Some(&"review") | Some(&"retry"))
+        && parts.len() == 6
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "executions"
+        && id_ok(parts[4])
+    {
+        let verb = if parts[5] == "review" {
+            "review"
+        } else {
+            "retry"
+        };
+        return Some((format!("execution {}", parts[4]), verb));
+    }
+    if !matches!(decision, "approve" | "reject") {
+        return None;
+    }
     if parts.len() == 6
         && parts[1] == "api"
         && parts[2] == "v1"
         && parts[3] == "approvals"
-        && !parts[4].is_empty()
-        && parts[4].len() <= 128
-        && parts[4]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        && matches!(parts[5], "approve" | "reject")
+        && id_ok(parts[4])
     {
-        Some((parts[4], parts[5]))
+        Some((format!("approval {}", parts[4]), decision))
+    } else if parts.len() == 8
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "agent-runs"
+        && id_ok(parts[4])
+        && parts[5] == "approvals"
+        && id_ok(parts[6])
+    {
+        Some((
+            format!("agent tool approval {} on run {}", parts[6], parts[4]),
+            decision,
+        ))
     } else {
         None
     }
@@ -1348,7 +1484,7 @@ fn confirm_owner_action(approval_id: &str, decision: &str) -> bool {
     const MB_SETFOREGROUND: u32 = 0x0001_0000;
     const IDYES: i32 = 6;
     let text: Vec<u16> = format!(
-        "Agentoria owner confirmation\n\n{decision} approval {approval_id}?\n\nOnly confirm if you personally requested this decision."
+        "Agentoria owner confirmation\n\n{decision} {approval_id}?\n\nOnly confirm if you personally requested this decision."
     )
     .encode_utf16()
     .chain(Some(0))
@@ -1484,6 +1620,111 @@ fn cp_forward(
     Ok(value)
 }
 
+/// Human-readable detail for the native owner dialog, fetched natively
+/// (session secret only) so the owner confirms an informed decision --
+/// action, named target, requester, bound execution -- not a bare UUID.
+/// Any fetch failure refuses the decision (fail closed).
+fn owner_action_detail(conn: &BackendConn, method: &str, path: &str) -> Option<String> {
+    let (subject, _decision) = approval_decision(method, path)?;
+    let path_only = path.split('?').next()?;
+    let parts: Vec<&str> = path_only.split('/').collect();
+    let clean = |v: &serde_json::Value| -> String {
+        v.as_str()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect()
+    };
+    if parts.len() == 6 && parts[3] == "approvals" {
+        let list = cp_forward(
+            conn,
+            "GET",
+            "/api/v1/approvals?status=pending&limit=100",
+            None,
+            false,
+        )
+        .ok()?;
+        let item = list
+            .get("items")?
+            .as_array()?
+            .iter()
+            .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(parts[4]))?;
+        let mut detail = format!(
+            "{subject}\nAction: {}\nTarget: {} {} ({})\nRequested by: {}",
+            clean(item.get("action")?),
+            clean(item.get("target_type")?),
+            clean(item.get("target_name").unwrap_or(&serde_json::Value::Null)),
+            clean(item.get("target_id")?),
+            clean(item.get("requested_by")?),
+        );
+        if let Some(exec) = item.get("execution").filter(|e| !e.is_null()) {
+            detail.push_str(&format!(
+                "\nExecution: operation={} timeout={}s input={:?}",
+                clean(exec.get("operation")?),
+                exec.get("timeout_seconds")?,
+                clean(exec.get("input_text")?),
+            ));
+        }
+        if let Some(reason) = item.get("reason").filter(|r| !r.is_null()) {
+            detail.push_str(&format!("\nReason: {}", clean(reason)));
+        }
+        return Some(detail);
+    }
+    if parts.len() == 8 && parts[3] == "agent-runs" {
+        let run = cp_forward(
+            conn,
+            "GET",
+            &format!("/api/v1/agent-runs/{}", parts[4]),
+            None,
+            false,
+        )
+        .ok()?;
+        return Some(format!(
+            "{subject}\nRun status: {} classification: {} provider: {} model: {}\nReserved cost: {}",
+            clean(run.get("status")?),
+            clean(run.get("classification")?),
+            clean(run.get("provider")?),
+            clean(run.get("model")?),
+            run.get("cost_reserved")?,
+        ));
+    }
+    if parts.len() == 6 && parts[3] == "executions" {
+        let exec = cp_forward(
+            conn,
+            "GET",
+            &format!("/api/v1/executions/{}", parts[4]),
+            None,
+            false,
+        )
+        .ok()?;
+        return Some(format!(
+            "{subject}\nOperation: {} status: {} requested by: {} timeout: {}s",
+            clean(exec.get("operation")?),
+            clean(exec.get("status")?),
+            clean(exec.get("requested_by")?),
+            exec.get("timeout_seconds")?,
+        ));
+    }
+    if parts.len() == 6 && parts[3] == "agent-runs" {
+        let run = cp_forward(
+            conn,
+            "GET",
+            &format!("/api/v1/agent-runs/{}", parts[4]),
+            None,
+            false,
+        )
+        .ok()?;
+        return Some(format!(
+            "{subject}\nRun status: {} classification: {} provider: {}",
+            clean(run.get("status")?),
+            clean(run.get("classification")?),
+            clean(run.get("provider")?),
+        ));
+    }
+    Some(subject)
+}
+
 #[tauri::command]
 fn control_plane_request(
     supervisor: tauri::State<'_, Arc<Supervisor>>,
@@ -1491,15 +1732,45 @@ fn control_plane_request(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
+    // Validate shape/route/body size BEFORE any dialog: a malformed
+    // or oversized request must never prompt the owner.
+    validate_cp_request(&method, &path)?;
+    if let Some(value) = body.as_ref().filter(|v| !v.is_null()) {
+        let len = serde_json::to_vec(value)
+            .map_err(|_| "request body is not serializable".to_string())?
+            .len();
+        if len > MAX_PROXY_REQUEST_BYTES {
+            return Err("request body too large".to_string());
+        }
+    }
     let conn = supervisor
         .conn()
         .ok_or_else(|| "control plane unavailable".to_string())?;
     // Explicit owner action gate: approval decisions need native
     // confirmation outside the WebView before the owner secret is
     // attached. Declined/unavailable confirmation refuses the request.
+    // Single-flight: stacked dialogs from concurrent invokes are refused.
+    static OWNER_DIALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let owner_confirmed = match approval_decision(&method, &path) {
-        Some((approval_id, decision)) => {
-            if confirm_owner_action(approval_id, decision) {
+        Some((_subject, decision)) => {
+            let _guard = OWNER_DIALOG
+                .try_lock()
+                .map_err(|_| "another owner confirmation is already open".to_string())?;
+            let detail = owner_action_detail(&conn, &method, &path).ok_or_else(|| {
+                "could not load decision details; refusing blind confirmation".to_string()
+            })?;
+            if confirm_owner_action(&detail, decision) {
+                // Backend may have restarted during the dialog: the
+                // confirmed decision must go to the same backend
+                // instance whose details were shown.
+                let current = supervisor
+                    .conn()
+                    .ok_or_else(|| "control plane unavailable".to_string())?;
+                if current.port != conn.port || current.secret != conn.secret {
+                    return Err(
+                        "backend restarted during confirmation; decision not sent".to_string()
+                    );
+                }
                 true
             } else {
                 return Err(
@@ -1581,9 +1852,9 @@ mod tests {
     #[test]
     fn sanitize_redacts_secret_and_truncates() {
         let secret = "deadbeefcafe";
-        let line = sanitize_line(format!("token {secret} leaked").as_bytes(), Some(secret));
+        let line = sanitize_line(format!("token {secret} leaked").as_bytes(), &[secret]);
         assert_eq!(line, "token [redacted] leaked");
-        let long = sanitize_line(&vec![b'x'; 2000], None);
+        let long = sanitize_line(&vec![b'x'; 2000], &[]);
         assert_eq!(long.chars().count(), 512);
     }
 
@@ -1609,7 +1880,7 @@ mod tests {
     #[test]
     fn cp_request_validation_is_strict() {
         assert!(validate_cp_request("GET", "/api/v1/projects").is_ok());
-        assert!(validate_cp_request("POST", "/api/v1/approvals?status=pending").is_ok());
+        assert!(validate_cp_request("GET", "/api/v1/approvals?status=pending").is_ok());
         assert!(validate_cp_request("DELETE", "/api/v1/projects").is_err());
         assert!(validate_cp_request("GET", "/api/status").is_err());
         assert!(validate_cp_request("GET", "/api/v1/../health").is_err());
@@ -1642,7 +1913,13 @@ mod tests {
             assert!(validate_cp_request("GET", path).is_err(), "{path}");
         }
         assert!(validate_cp_request("GET", "/api/v1/executions?limit=100&offset=0").is_ok());
-        assert!(validate_cp_request("POST", "/api/v1/agents/backend_developer/disable").is_ok());
+        // Route allowlist: non-UI routes never pass, even well-formed.
+        assert!(validate_cp_request("POST", "/api/v1/agents/backend_developer/disable").is_err());
+        assert!(validate_cp_request("POST", "/api/v1/runners").is_err());
+        assert!(validate_cp_request("POST", "/api/v1/executions/abc/claim").is_err());
+        assert!(validate_cp_request("POST", "/api/v1/executions/abc/review").is_ok());
+        assert!(validate_cp_request("POST", "/api/v1/agent-runs/abc/resume").is_ok());
+        assert!(validate_cp_request("PATCH", "/api/v1/projects/abc").is_err());
     }
 
     #[test]
@@ -1685,13 +1962,49 @@ mod tests {
         ));
         assert_eq!(
             approval_decision("POST", "/api/v1/approvals/abc-123/reject"),
-            Some(("abc-123", "reject"))
+            Some(("approval abc-123".to_string(), "reject"))
+        );
+        // Batch 04 agent tool approvals are owner decisions too.
+        assert!(is_approval_decision(
+            "POST",
+            "/api/v1/agent-runs/run-1/approvals/appr-1/approve"
+        ));
+        assert!(should_attach_owner_secret(
+            "POST",
+            "/api/v1/agent-runs/run-1/approvals/appr-1/reject",
+            true
+        ));
+        assert!(!is_approval_decision(
+            "POST",
+            "/api/v1/agent-runs/run-1/approvals/appr-1/resume"
+        ));
+        assert!(!is_approval_decision(
+            "POST",
+            "/api/v1/agent-runs/run-1/extra/approvals/appr-1/approve"
+        ));
+        assert_eq!(
+            approval_decision("POST", "/api/v1/agent-runs/run-1/approvals/a%0Ab/approve"),
+            None
         );
         // IDs that could smuggle dialog/header content are not decisions.
         assert_eq!(
             approval_decision("POST", "/api/v1/approvals/a%0Ab/approve"),
             None
         );
+        // Owner-only lifecycle actions also need native confirmation.
+        assert!(is_approval_decision(
+            "POST",
+            "/api/v1/agent-runs/run-1/cancel"
+        ));
+        assert!(is_approval_decision(
+            "POST",
+            "/api/v1/agent-runs/run-1/resume"
+        ));
+        assert!(is_approval_decision("POST", "/api/v1/agent-runs/recover"));
+        assert!(!is_approval_decision(
+            "POST",
+            "/api/v1/executions/exec-1/cancel"
+        ));
     }
 
     #[test]

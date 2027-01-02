@@ -36,33 +36,51 @@ def _fail(error_class: str) -> int:
     return 2
 
 
-def _workspace_ok(workspace: Path) -> bool:
+def _workspace_ok(workspace: Path, execution_id: str, attempt_id: str) -> bool:
+    """Workspace must be exactly ``<root>/<execution_id>/<attempt_id>``
+    reached through lexical components, none of them a symlink.
+
+    Walking the *resolved* path (the old check) misses an intermediate
+    symlink inside the root that redirects into another execution's
+    workspace, because the resolved components are not symlinks.
+    """
     root_raw = os.environ.get("AGENTORIA_WORKSPACE_ROOT", "")
     if not root_raw or not str(workspace).strip():
         return False
     root = Path(root_raw).resolve()
-    if workspace.is_symlink() or not workspace.is_dir():
+    expected = root / execution_id / attempt_id
+    # Lexical normalization without following symlinks.
+    given = Path(os.path.abspath(workspace))
+    if given != expected:
         return False
-    resolved = workspace.resolve()
-    if root not in resolved.parents:
-        return False
-    # Walk every component between root and workspace: any symlink in
-    # the chain breaks isolation even if it happens to resolve inside.
     current = root
-    for part in resolved.relative_to(root).parts:
+    for part in (execution_id, attempt_id):
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() or not current.is_dir():
             return False
     return True
 
 
 def main() -> int:
-    raw = sys.stdin.read(MAX_INPUT + 1)
-    if len(raw) > MAX_INPUT:
+    raw_bytes = sys.stdin.buffer.read(MAX_INPUT + 1)
+    if len(raw_bytes) > MAX_INPUT:
         return _fail("envelope_too_large")
     try:
-        env = json.loads(raw)
-    except json.JSONDecodeError:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return _fail("envelope_malformed")
+
+    def _no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+
+    try:
+        env = json.loads(raw, object_pairs_hook=_no_duplicates)
+    except (json.JSONDecodeError, ValueError):
         return _fail("envelope_malformed")
     if not isinstance(env, dict) or set(env) - ENVELOPE_KEYS:
         return _fail("envelope_invalid")
@@ -85,9 +103,11 @@ def main() -> int:
     ):
         return _fail("envelope_invalid")
     workspace_raw = env.get("workspace", "")
-    if not isinstance(workspace_raw, str) or not _workspace_ok(Path(workspace_raw)):
+    if not isinstance(workspace_raw, str) or not _workspace_ok(
+        Path(workspace_raw), execution_id, attempt_id
+    ):
         return _fail("workspace_invalid")
-    workspace = Path(workspace_raw).resolve()
+    workspace = Path(os.path.abspath(workspace_raw))
     if op == "noop":
         result = {"ok": True, "output": "noop"}
     elif op == "echo":

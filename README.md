@@ -27,17 +27,23 @@ local-first; Android last, SaaS only a possible future.
 - Approval decisions require explicit native owner confirmation
   outside the WebView before the owner secret is attached (Windows;
   fail-closed on platforms without a native dialog yet).
-- Untrusted workloads require the Windows AppContainer boundary
-  (per-workload profile/SID, ACL grants revoked and profile deleted
-  on completion, zero capabilities, job limits, enforced timeout)
-  and are refused elsewhere. Windows runtime proof is pending CI on
-  the owner's laptop; compilation alone is not claimed as proof.
+- The Windows AppContainer boundary (per-workload profile/SID, ACL
+  grants revoked and profile deleted on completion, zero
+  capabilities, job limits, enforced timeout) is proven as a spike by
+  the K3 adversarial matrix on Windows CI, but it is NOT yet
+  integrated into the production runner/execution spawn path, which
+  currently relies on Job Object containment and the closed operation
+  set. Do not read AppContainer proof as production workload
+  isolation until that integration lands.
 - No exactly-once external execution claim: tool intent is recorded
   before side effects (`unknown`), completion/reconciliation after.
 
 ## Status
 
-Batches 01-04 are implemented on feature branches, unmerged; Batch 01
-closure/Windows CI is deferred until the owner's laptop is available.
+Batches 01-04 are implemented on feature branches, unmerged. Batch 01
+Windows CI (build/NSIS/install/launch/auth/health/uninstall +
+AppContainer matrix) passed on GitHub Windows CI; the combined
+four-batch CI run is still pending upload of the corrected workflow
+from the owner's laptop. Nothing is merged to `main`.
 See `validation/batch-0*/BATCH-*-FINAL-REPORT.md` (including audit
 correction notes) for proven / partially proven / unverified items.

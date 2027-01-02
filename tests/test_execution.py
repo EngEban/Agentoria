@@ -574,8 +574,11 @@ def test_recovery_expired_lease(client, tmp_path):
     rec = client.post("/api/v1/executions/recover", headers=H).json()
     assert e["id"] in rec["recovered"]
     detail = client.get(f"/api/v1/executions/{e['id']}", headers=H).json()
-    assert detail["status"] == "interrupted"
-    assert detail["attempts"][0]["status"] == "interrupted"
+    # External runner claimed (preparing) but never started: it may
+    # already have done the work, so recovery quarantines as unknown
+    # rather than claiming a clean interruption.
+    assert detail["status"] == "unknown"
+    assert detail["attempts"][0]["status"] == "unknown"
     assert {c["kind"] for c in detail["cost_records"]} == {"estimated", "actual"}
     # Recovery is idempotent/conditional: nothing left to recover.
     rec2 = client.post("/api/v1/executions/recover", headers=H).json()
@@ -916,7 +919,8 @@ def test_cancel_before_spawn_aborts_without_spawning(client, monkeypatch):
 def test_recover_cancel_intent_and_possibly_live_unknown(client, tmp_path):
     """H3: expired lease + (cancel intent | started attempt) recovers
     to quarantined unknown, never retryable interrupted.  A merely
-    preparing attempt with no cancel intent stays interrupted."""
+    preparing external attempt is also unknown: the runner may have
+    done the work without ever calling start."""
     import sqlite3
 
     t = ready_task(client)
@@ -951,14 +955,14 @@ def test_recover_cancel_intent_and_possibly_live_unknown(client, tmp_path):
     for eid, expected in (
         (live["id"], "unknown"),
         (cancelling["id"], "unknown"),
-        (preparing["id"], "interrupted"),
+        (preparing["id"], "unknown"),  # external preparing is unproven
     ):
         detail = client.get(f"/api/v1/executions/{eid}", headers=H).json()
         assert detail["status"] == expected, detail
         assert detail["attempts"][0]["status"] == expected
         assert len([c for c in detail["cost_records"] if c["kind"] == "actual"]) == 1
     # Unknown is quarantined: service retry and unconfirmed owner
-    # retry both refused; interrupted remains service-retryable.
+    # retry both refused.
     assert (
         client.post(f"/api/v1/executions/{live['id']}/retry", json={}, headers=H).status_code == 403
     )
@@ -973,7 +977,15 @@ def test_recover_cancel_intent_and_possibly_live_unknown(client, tmp_path):
     )
     assert r.status_code == 200 and r.json()["status"] == "authorized"
     assert r.json()["cancel_requested"] is False
-    r = client.post(f"/api/v1/executions/{preparing['id']}/retry", json={}, headers=H)
+    assert (
+        client.post(f"/api/v1/executions/{preparing['id']}/retry", json={}, headers=H).status_code
+        == 403
+    )
+    r = client.post(
+        f"/api/v1/executions/{preparing['id']}/retry",
+        json={"confirm_unknown_risk": True},
+        headers=HO,
+    )
     assert r.status_code == 200 and r.json()["status"] == "authorized"
 
 

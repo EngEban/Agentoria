@@ -44,6 +44,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    exists,
     func,
     or_,
     select,
@@ -303,14 +304,18 @@ class ExecutionApprovalIn(Strict):
     operation: str = Field(pattern="^(noop|echo|sleep|fail)$")
     input_text: str = Field(default="", max_length=MAX_INPUT)
     timeout_seconds: int = Field(default=30, ge=1, le=600)
-    idempotency_key: str | None = Field(default=None, max_length=100)
+    idempotency_key: str | None = Field(
+        default=None, min_length=1, max_length=100, pattern=r"^\S+$"
+    )
     ttl_hours: int = Field(default=72, ge=1, le=720)
 
 
 class ExecutionIn(Strict):
     operation: str = Field(pattern="^(noop|echo|sleep|fail)$")
     approval_id: str = Field(min_length=1, max_length=36)
-    idempotency_key: str | None = Field(default=None, max_length=100)
+    idempotency_key: str | None = Field(
+        default=None, min_length=1, max_length=100, pattern=r"^\S+$"
+    )
     input_text: str = Field(default="", max_length=MAX_INPUT)
     timeout_seconds: int = Field(default=30, ge=1, le=600)
 
@@ -347,7 +352,7 @@ class ResultIn(Strict):
     runner_token: str = Field(min_length=1, max_length=200)
     fencing_token: int
     outcome: str = Field(pattern="^(succeeded|failed|timed_out)$")
-    exit_code: int | None = None
+    exit_code: int | None = Field(default=None, ge=-2_147_483_648, le=2_147_483_647)
     output: str = Field(default="", max_length=MAX_OUTPUT)
     error_class: str = Field(default="", max_length=50, pattern=r"^[a-z0-9_]*$")
 
@@ -445,16 +450,19 @@ def _publish_artifact_file(workspace: Path, attempt_id: str, text_value: str) ->
     return {"path": str(dest.resolve()), "sha256": digest, "size": len(data)}
 
 
-def _terminate_tree(proc: subprocess.Popen) -> None:
+def _terminate_tree(proc: subprocess.Popen) -> bool:
+    """Terminate the process tree; True only when death is verified."""
     if proc.poll() is not None:
-        return
+        return True
     try:
         if os.name == "nt":
-            subprocess.run(
+            result = subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                 capture_output=True,
                 timeout=10,
             )
+            if result.returncode != 0 and proc.poll() is None:
+                proc.kill()
         else:
             os.killpg(proc.pid, signal.SIGTERM)
             try:
@@ -466,6 +474,11 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    return proc.poll() is not None
 
 
 def _conditional(db, model, conditions, values) -> int:
@@ -706,7 +719,7 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
     @app.get("/api/v1/runners", dependencies=[Depends(auth)])
     def list_runners(
         limit: int = Query(50, ge=1, le=100),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=1_000_000),
         db: Session = Depends(get_db),
     ):
         total = db.scalar(select(func.count()).select_from(RunnerInstance)) or 0
@@ -993,6 +1006,26 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
         exec_dir = workspace_root / eid
         if exec_dir.is_symlink():
             raise HTTPException(422, "workspace_escape")
+        # Task/project state and the global running cap are pinned
+        # inside the winning UPDATE, not only read beforehand: an
+        # archive/complete that commits between the read check and
+        # this write makes the claim lose instead of running work in
+        # an archived project.
+        task_ok = exists(
+            select(Task.id)
+            .join(Project, Project.id == Task.project_id)
+            .where(
+                Task.id == Execution.task_id,
+                Task.status.in_(EXECUTABLE_TASK_STATUSES),
+                Project.status == "active",
+            )
+        )
+        running_count = (
+            select(func.count())
+            .select_from(Execution)
+            .where(Execution.status == "running")
+            .scalar_subquery()
+        )
         won = _conditional(
             db,
             Execution,
@@ -1001,6 +1034,8 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                 Execution.status == "authorized",
                 Execution.cancel_requested == 0,
                 Execution.current_attempt_id.is_(None),
+                task_ok,
+                running_count < MAX_CONCURRENT_RUNS * 4,
             ),
             {"status": "running", "version": Execution.version + 1, "updated_at": now()},
         )
@@ -1729,6 +1764,51 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                             break
                     time.sleep(0.02)
                 exit_code = proc.returncode
+                if proc.poll() is None:
+                    # Kill could not be verified: the work may still be
+                    # live. Quarantine as unknown instead of publishing
+                    # a terminal timed_out/failed that invites a retry
+                    # alongside the still-running process.
+                    stop_heartbeat.set()
+                    heartbeat_thread.join(timeout=5)
+                    db.expire_all()
+                    gated = _conditional(
+                        db,
+                        Execution,
+                        (
+                            Execution.id == eid,
+                            Execution.status == "running",
+                            Execution.current_attempt_id == claimed["attempt_id"],
+                        ),
+                        {
+                            "status": "unknown",
+                            "version": Execution.version + 1,
+                            "updated_at": now(),
+                        },
+                    )
+                    if gated:
+                        attempt_row = db.get(ExecutionAttempt, claimed["attempt_id"])
+                        if attempt_row is not None and attempt_row.status not in TERMINAL_ATTEMPT:
+                            if attempt_row.status == "running":
+                                _attempt_transition(db, attempt_row, "cancelling")
+                                db.expire_all()
+                                attempt_row = db.get(ExecutionAttempt, claimed["attempt_id"])
+                            _attempt_transition(
+                                db,
+                                attempt_row,
+                                "unknown",
+                                ended_at=now(),
+                                error_class="termination_unverified",
+                            )
+                        audit(db, "ExecutionUnknown", "execution", eid, actor)
+                        db.commit()
+                    else:
+                        db.rollback()
+                    db.expire_all()
+                    return {
+                        **execution_out(get_execution(db, eid)),
+                        "duration_seconds": time.monotonic() - started,
+                    }
                 stop_heartbeat.set()
                 heartbeat_thread.join(timeout=5)
                 for reader in readers:
@@ -2001,6 +2081,9 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
 
     @app.post("/api/v1/executions/recover")
     def recover(actor: str = Depends(auth), db: Session = Depends(get_db)):
+        return _recover_expired(db, actor)
+
+    def _recover_expired(db: Session, actor: str) -> dict:
         """Deterministic reconciliation of expired active leases (and
         lease-less non-terminal attempts).  Never auto-retried, history
         preserved, every hop conditional with rowcount checked, and a
@@ -2076,10 +2159,22 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                     break  # renewed/released meanwhile: still authoritative
                 local_live = any(
                     entry.attempt_id == attempt.id
-                    and (not entry.resolved.is_set() or entry.proc is not None)
+                    and (
+                        not entry.resolved.is_set()
+                        or (entry.proc is not None and entry.proc.poll() is None)
+                    )
                     for entry in _local_entries(e.id)
                 )
-                possibly_live = attempt.status in ("running", "cancelling") or local_live
+                # An external runner in preparing/starting may already
+                # have done the work without calling start; only a
+                # local entry proves it never spawned. Created (never
+                # claimed into preparation) is safely interrupted.
+                external_unproven = attempt.status in ("preparing", "starting") and not any(
+                    entry.attempt_id == attempt.id for entry in _local_entries(e.id)
+                )
+                possibly_live = (
+                    attempt.status in ("running", "cancelling") or local_live or external_unproven
+                )
                 if e.cancel_requested:
                     final, reason = "unknown", "cancel_intent_unverified"
                 elif possibly_live:
@@ -2162,7 +2257,7 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
     def timeline(
         eid: str,
         limit: int = Query(50, ge=1, le=100),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=1_000_000),
         db: Session = Depends(get_db),
     ):
         from app.control_plane import Audit
@@ -2203,3 +2298,9 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
             "offset": offset,
             "next_offset": offset + limit if offset + limit < total else None,
         }
+
+    # Startup reconciliation: expired-lease executions left by a crashed
+    # sidecar are settled deterministically at boot, not left running
+    # until someone discovers the recover endpoint.
+    with factory() as _startup_db:
+        _recover_expired(_startup_db, "system")

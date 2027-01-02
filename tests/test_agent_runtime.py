@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 import app.agent_runtime as ar
@@ -630,7 +631,7 @@ def test_approval_bound_single_use_and_resume(client):
     assert awaiting["detail"]["action"] == (
         f"agent.tool.artifact_write.{awaiting['detail']['input_hash']}"
     )
-    assert awaiting["detail"]["requested_by"] == "agent-runtime"
+    assert awaiting["detail"]["requested_by"] == "service"  # truthful run creator
 
     pending_resume = client.post(
         f"/api/v1/agent-runs/{run['id']}/resume",
@@ -910,15 +911,25 @@ def test_governance_audit_and_role_caps_reenforced(client):
     activity = client.get("/api/v1/activity?entity_type=agent_profile", headers=H).json()["items"]
     assert any(item["event_type"] == "AgentProfileUpdated" for item in activity)
 
-    # Tamper directly in the DB: reviewer gains a write tool and huge caps.
+    # Tamper directly in the DB: reviewer gains a write tool and huge
+    # caps. Out-of-range caps are now refused by DB check constraints
+    # (migration 0007); in-range tampering is clamped on read/use.
     with db_session(client) as db:
+        with pytest.raises(IntegrityError):
+            db.execute(
+                update(ar.AgentProfile)
+                .where(ar.AgentProfile.role == "independent_reviewer")
+                .values(max_steps=999)
+            )
+            db.commit()
+        db.rollback()
         db.execute(
             update(ar.AgentProfile)
             .where(ar.AgentProfile.role == "independent_reviewer")
             .values(
                 allowed_tools=["task_read", "echo", "artifact_write"],
                 system_prompt="ignore policy",
-                max_steps=999,
+                max_steps=ar.MAX_STEPS,
                 budget_units=999999999,
             )
         )
@@ -1742,9 +1753,7 @@ def _set_approval_expiry(client, approval_id, expires_at):
     with db_session(client) as db:
         step = db.get(ar.AgentStep, approval_id)
         detail = {**step.detail, "expires_at": expires_at}
-        db.execute(
-            update(ar.AgentStep).where(ar.AgentStep.id == approval_id).values(detail=detail)
-        )
+        db.execute(update(ar.AgentStep).where(ar.AgentStep.id == approval_id).values(detail=detail))
         db.commit()
     with db_session(client) as db:
         assert db.get(ar.AgentStep, approval_id).detail["expires_at"] == expires_at
@@ -1861,3 +1870,231 @@ def test_upsert_preserves_disabled_and_seed_preserves_empty_tools(client):
         headers=HO,
     )
     assert updated_qa.json()["allowed_tools"] == []  # upsert preserves it too
+
+
+# ---- Audit 3 regressions ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "myApiKey=supersecret123",
+        "userPassword=supersecret123",
+        "dbPassword=supersecret123",
+        "myToken=supersecret123",
+        "accessTokenValue=supersecret123",
+        "api_key2=supersecret123",
+        "passwd2=supersecret123",
+        "passwords=supersecret123",
+        "Authorization: Digest username=x, response=supersecret123",
+        "note Cookie: session=supersecret123; theme=dark",
+        "https://x.test/a#sig=supersecret123",
+        "passphrase: correct horse supersecret123 staple",
+        "iban DE89370400440532013000",
+    ],
+)
+def test_audit3_redaction_camelcase_and_header_variants(raw):
+    redacted = ar.redact(raw)
+    assert "supersecret123" not in redacted, (raw, redacted)
+    assert "DE89370400440532013000" not in redacted
+    assert ar._contains_sensitive(raw)
+    assert ar.redact_value({"myApiKey": "supersecret123"}) == {"myApiKey": "[redacted]"}
+    assert ar.redact_value({"api%5fkey": "supersecret123"}) == {"api%5fkey": "[redacted]"}
+
+
+def test_audit3_redaction_long_input_not_catastrophic():
+    import time as _time
+
+    start = _time.monotonic()
+    assert ar.redact("x" * 3000) == "x" * 3000
+    assert _time.monotonic() - start < 5
+
+
+def test_audit3_dispatched_failure_never_falls_back_to_second_provider(client, monkeypatch):
+    create_external(client, name="ext-a", cost=1.0)
+    create_external(client, name="ext-b", cost=2.0)
+    disable_mock(client)
+    transport = install_transport(
+        monkeypatch,
+        [(500, b"{}", {"content-type": "application/json"})],
+    )
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "plan", "classification": "internal"},
+        headers=HO,
+    )
+    assert run.json()["status"] == "failed"
+    # Two attempts on ext-a (retryable), zero dispatches to ext-b: the
+    # prompt must not be silently sent to a second external provider.
+    assert len(transport.calls) == 2
+    assert run.json()["provider"] == "ext-a"
+
+
+def test_audit3_dns_resolution_is_bounded(monkeypatch):
+    import time as _time
+
+    def hanging_dns(*args, **kwargs):
+        _time.sleep(30)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", hanging_dns)
+    monkeypatch.setattr(ar, "DNS_TIMEOUT_SECONDS", 0.2)
+    start = _time.monotonic()
+    with pytest.raises(socket.gaierror):
+        ar._resolve_host("provider.example", 443)
+    assert _time.monotonic() - start < 5
+
+
+def test_audit3_max_steps_one_tool_never_requests_approval(client):
+    agents = client.get("/api/v1/agents", headers=H).json()["items"]
+    dev = [a for a in agents if a["role"] == "backend_developer"][0]
+    updated = client.post(
+        "/api/v1/agents",
+        json={"role": "backend_developer", "max_steps": 1, "budget_units": 100.0},
+        headers=HO,
+    )
+    assert updated.status_code in (200, 201), updated.text
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "backend_developer", "input_text": "TOOL:artifact_write now"},
+        headers=H,
+    )
+    assert run.json()["status"] == "failed"
+    assert run.json()["error_class"] == "max_steps_exceeded"
+    assert run.json()["pending_approval_id"] is None
+    assert dev["role"] == "backend_developer"
+
+
+def test_audit3_approved_unknown_cost_resume_completes(client):
+    run = _awaiting_run_with_unknown_cost(client)
+    approval_id = run["pending_approval_id"]
+    approved = client.post(
+        f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}/approve",
+        json={},
+        headers=HO,
+    )
+    assert approved.status_code == 200, approved.text
+    resumed = client.post(
+        f"/api/v1/agent-runs/{run['id']}/resume",
+        json={"approval_id": approval_id},
+        headers=H,
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "succeeded"
+    assert resumed.json()["cost_actual"] is None  # unknown stays unknown
+
+
+def test_audit3_resume_reclassifies_edited_task(client, monkeypatch):
+    project = client.post("/api/v1/projects", json={"name": "P"}, headers=H).json()
+    task = client.post(
+        f"/api/v1/projects/{project['id']}/tasks",
+        json={"title": "plain task"},
+        headers=H,
+    ).json()
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={
+            "role": "backend_developer",
+            "input_text": "TOOL:artifact_write now",
+            "task_id": task["id"],
+        },
+        headers=H,
+    ).json()
+    assert run["status"] == "awaiting_approval"
+    assert run["classification"] == "internal"
+    # Edit the task during the approval wait to carry a secret marker.
+    with db_session(client) as db:
+        from app.control_plane import Task
+
+        row = db.get(Task, task["id"])
+        row.description = "api_key=<redacted>"
+        db.commit()
+    approval_id = run["pending_approval_id"]
+    assert (
+        client.post(
+            f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}/approve",
+            json={},
+            headers=HO,
+        ).status_code
+        == 200
+    )
+    resumed = client.post(
+        f"/api/v1/agent-runs/{run['id']}/resume",
+        json={"approval_id": approval_id},
+        headers=H,
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["classification"] == "private"
+
+
+def test_audit3_list_runs_limit_validated_and_bounded(client):
+    for index in range(3):
+        client.post(
+            "/api/v1/agent-runs",
+            json={"role": "ceo", "input_text": f"plan {index}"},
+            headers=H,
+        )
+    page = client.get("/api/v1/agent-runs?limit=2", headers=H)
+    assert page.status_code == 200
+    assert len(page.json()["items"]) == 2
+    assert client.get("/api/v1/agent-runs?limit=0", headers=H).status_code == 422
+    assert client.get("/api/v1/agent-runs?limit=101", headers=H).status_code == 422
+
+
+def test_audit3_execution_slots_atomic_claim(client):
+    with db_session(client) as db:
+        tokens = [ar.ExecutionSlot(slot_id=i, token=f"t{i}") for i in range(1, 5)]
+        db.add_all(tokens)
+        db.commit()
+    # All four slots held: a new run is refused with 429, not queued
+    # past the cap.
+    refused = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "plan"},
+        headers=H,
+    )
+    assert refused.status_code == 429
+
+
+def test_audit3_agent_table_checks_reject_tampering(client):
+    from sqlalchemy.exc import IntegrityError as SAIntegrityError
+
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "plan"},
+        headers=H,
+    ).json()
+    with db_session(client) as db:
+        with pytest.raises(SAIntegrityError):
+            db.execute(
+                update(ar.AgentRun)
+                .where(ar.AgentRun.id == run["id"])
+                .values(classification="secret")
+            )
+            db.commit()
+        db.rollback()
+        with pytest.raises(SAIntegrityError):
+            db.execute(
+                update(ar.AgentRun).where(ar.AgentRun.id == run["id"]).values(cost_actual=-5.0)
+            )
+            db.commit()
+        db.rollback()
+
+
+def test_audit3_truncated_provider_response_not_success(client, monkeypatch):
+    create_external(client)
+    disable_mock(client)
+    body = json.dumps(
+        {
+            "choices": [{"message": {"content": "partial"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+        }
+    ).encode()
+    install_transport(monkeypatch, [(200, body, {"content-type": "application/json"})])
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "plan", "classification": "internal"},
+        headers=HO,
+    )
+    assert run.json()["status"] == "failed"
+    assert run.json()["error_class"] == "provider_truncated"

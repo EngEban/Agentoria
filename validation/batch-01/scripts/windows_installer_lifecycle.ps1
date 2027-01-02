@@ -50,27 +50,36 @@ $psi.UseShellExecute = $false
 $p = [Diagnostics.Process]::Start($psi)
 if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'installer timed out after 300s' }
 Step 'silent-install' ($p.ExitCode -eq 0) "exit=$($p.ExitCode) sha256=$hash"
-$appExe = Get-ChildItem -LiteralPath $installDir -Filter *.exe | Where-Object { $_.Name -notmatch 'uninstall|backend|runner' } | Select-Object -First 1
-Step 'app-exe-present' ($null -ne $appExe) "$(if ($appExe) { $appExe.FullName })"
+$appExes = @(Get-ChildItem -LiteralPath $installDir -Filter *.exe | Where-Object { $_.Name -notmatch 'uninstall|backend|runner' })
+Step 'app-exe-present' ($appExes.Count -eq 1) "count=$($appExes.Count) $(if ($appExes.Count -eq 1) { $appExes[0].FullName })"
+$appExe = $appExes[0]
 foreach ($side in @('agentoria-backend.exe','agentoria-runner.exe')) {
   Step "sidecar-$side" (Test-Path -LiteralPath (Join-Path $installDir $side)) $side
 }
 # Launch installed app, capture stderr supervisor lines
 $errLog = Join-Path $EvidenceDir 'app-stderr.log'
 $app = Start-Process -FilePath $appExe.FullName -WorkingDirectory $installDir -RedirectStandardError $errLog -PassThru
-$ready = $false; $backend = $null
+$ready = $false
 for ($i=0; $i -lt 60; $i++) {
   Start-Sleep -Seconds 1
-  $backend = Get-Process -Name 'agentoria-backend' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
   if ((Test-Path -LiteralPath $errLog) -and (Select-String -LiteralPath $errLog -Pattern 'state=ready' -Quiet)) { $ready = $true; break }
   if ($app.HasExited) { break }
 }
-Step 'backend-sidecar-running' ($null -ne $backend) "pid=$(if ($backend) { $backend.Id })"
 Step 'supervisor-ready' $ready 'stderr state=ready (health+authenticated status verified by host)'
-# Unauthenticated request must be rejected on backend listening port
-$port = (Get-NetTCPConnection -State Listen -OwningProcess $backend.Id -ErrorAction SilentlyContinue |
-  Where-Object LocalAddress -eq '127.0.0.1' | Select-Object -First 1).LocalPort
-Step 'backend-loopback-port' ($null -ne $port) "port=$port"
+# PyInstaller onefile = bootloader parent + child that actually runs.
+# Selecting the first same-name process can pick the bootloader (no
+# listening socket) and flake. Select by listening socket joined to
+# an install-dir backend process instead.
+$backendProcs = @(Get-Process -Name 'agentoria-backend' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) })
+Step 'backend-sidecar-running' ($backendProcs.Count -ge 1) "pids=$($backendProcs.Id -join ',')"
+$listener = $null
+foreach ($proc in $backendProcs) {
+  $conn = Get-NetTCPConnection -State Listen -OwningProcess $proc.Id -ErrorAction SilentlyContinue |
+    Where-Object LocalAddress -eq '127.0.0.1' | Select-Object -First 1
+  if ($conn) { $listener = $conn; break }
+}
+$port = if ($listener) { $listener.LocalPort } else { $null }
+Step 'backend-loopback-port' ($null -ne $port) "port=$port owningPid=$(if ($listener) { $listener.OwningProcess })"
 try {
   Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/status" -UseBasicParsing -TimeoutSec 5 | Out-Null
   Step 'unauthenticated-rejected' $false 'request unexpectedly succeeded'
@@ -88,8 +97,10 @@ Step 'health-service-control-plane' ($healthBody.service -eq 'agentoria-control-
 $graceful = $false
 try { $graceful = $app.CloseMainWindow() } catch {}
 for ($i=0; $i -lt 15 -and -not $app.HasExited; $i++) { Start-Sleep -Seconds 1 }
+$closedGracefully = $app.HasExited
 if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue; $app.WaitForExit(5000) | Out-Null }
 Step 'app-closed' $app.HasExited "gracefulCloseRequested=$graceful"
+Step 'app-closed-gracefully' $closedGracefully 'app exited on CloseMainWindow without force-kill'
 Start-Sleep -Seconds 3
 $orphans = @(Get-Process -Name 'agentoria-backend','agentoria-runner' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) })
 Step 'no-orphan-sidecars' ($orphans.Count -eq 0) "orphans=$($orphans.Count) scopedToInstallDir"
@@ -111,7 +122,12 @@ $u = Start-Process -FilePath $uninst.FullName -ArgumentList '/S' -PassThru
 if (-not $u.WaitForExit(300000)) { $u.Kill(); throw 'uninstaller timed out after 300s' }
 for ($i=0; $i -lt 30 -and (Test-Path -LiteralPath $appExe.FullName); $i++) { Start-Sleep -Seconds 1 }
 Step 'silent-uninstall' ($u.ExitCode -eq 0) "exit=$($u.ExitCode)"
-Step 'files-removed' (-not (Test-Path -LiteralPath $appExe.FullName)) 'app exe removed after poll'
+$remaining = @('agentoria-backend.exe','agentoria-runner.exe') | Where-Object { Test-Path -LiteralPath (Join-Path $installDir $_) }
+Step 'files-removed' ((-not (Test-Path -LiteralPath $appExe.FullName)) -and $remaining.Count -eq 0) "app exe + sidecars removed; remaining=$($remaining -join ',')"
+# The real DB the backend created must survive uninstall too, not
+# only a canary file placed by this script.
+$dbFile = Join-Path $appDataDir 'agentoria.db'
+Step 'user-db-preserved' (Test-Path -LiteralPath $dbFile) "db=$dbFile"
 Step 'user-data-preserved' ((Test-Path -LiteralPath $canaryFile) -and ((Get-Content -LiteralPath $canaryFile -Raw).Trim() -eq 'preserve-me')) 'app-data canary preserved per policy'
 } catch {
   $result.error = "$_"

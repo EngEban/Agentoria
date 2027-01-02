@@ -4,8 +4,11 @@ Agents are bounded, auditable run loops over a policy-enforcing model
 gateway and a closed tool registry. Deterministic planes stay authoritative:
 agent output never completes a task, side-effecting tools need a run-bound
 single-use approval, credentials are env-var references only, private data
-never routes to external providers, and no live paid call happens without
-explicit provider, classification, and budget configuration.
+never routes to external providers, and external dispatch requires an
+owner-registered/enabled provider with known cost, owner actor, a
+classification floor that permits it, and a pre-dispatch budget
+reservation. Default routing picks the cheapest eligible provider; an
+explicit provider_name pins routing with no fallback.
 """
 
 from __future__ import annotations
@@ -29,7 +32,21 @@ from urllib.parse import unquote, urlparse
 
 from fastapi import Depends, HTTPException, Query
 from pydantic import Field, field_validator
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, func, select, update
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    delete,
+    func,
+    select,
+    update,
+)
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -74,10 +91,20 @@ MAX_CONCURRENT_AGENT_RUNS = 4
 # for this long. A single provider dispatch is capped at 120s and every
 # attempt records a step before dispatch, so a live run is never this quiet.
 STALE_RUN_SECONDS = 600
+# Hard wall-clock bound for one synchronous run execution; the loop
+# checks it before every model step and caps each dispatch timeout.
+MAX_RUN_SECONDS = 300.0
+# Fallback chain bound: at most this many providers per gateway call.
+MAX_FALLBACK_PROVIDERS = 4
 
 
 class AgentProfile(Base):
     __tablename__ = "agent_profiles"
+    __table_args__ = (
+        CheckConstraint("max_steps BETWEEN 1 AND 20", name="ck_agent_profiles_max_steps"),
+        CheckConstraint("budget_units >= 0", name="ck_agent_profiles_budget"),
+        CheckConstraint("enabled IN (0, 1)", name="ck_agent_profiles_enabled"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     role: Mapped[str] = mapped_column(String(50), unique=True, index=True)
     system_prompt: Mapped[str] = mapped_column(String(2000))
@@ -90,6 +117,11 @@ class AgentProfile(Base):
 
 class ProviderConfig(Base):
     __tablename__ = "model_providers"
+    __table_args__ = (
+        CheckConstraint("enabled IN (0, 1)", name="ck_model_providers_enabled"),
+        CheckConstraint("external IN (0, 1)", name="ck_model_providers_external"),
+        CheckConstraint("cost_per_1k IS NULL OR cost_per_1k >= 0", name="ck_model_providers_cost"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     name: Mapped[str] = mapped_column(String(100), unique=True)
     kind: Mapped[str] = mapped_column(String(30))  # mock | ollama | openai_compatible
@@ -104,6 +136,23 @@ class ProviderConfig(Base):
 
 class AgentRun(Base):
     __tablename__ = "agent_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'awaiting_approval',"
+            " 'succeeded', 'failed', 'cancelled', 'interrupted')",
+            name="ck_agent_runs_status",
+        ),
+        CheckConstraint(
+            "classification IN ('public', 'internal', 'private')",
+            name="ck_agent_runs_classification",
+        ),
+        CheckConstraint("steps_used >= 0", name="ck_agent_runs_steps_used"),
+        CheckConstraint("cost_reserved >= 0", name="ck_agent_runs_cost_reserved"),
+        CheckConstraint(
+            "cost_actual IS NULL OR cost_actual >= 0", name="ck_agent_runs_cost_actual"
+        ),
+        CheckConstraint("version >= 1", name="ck_agent_runs_version"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     agent_id: Mapped[str] = mapped_column(ForeignKey("agent_profiles.id"), index=True)
     task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
@@ -125,6 +174,18 @@ class AgentRun(Base):
 
 class AgentStep(Base):
     __tablename__ = "agent_steps"
+    __table_args__ = (
+        CheckConstraint("step_number >= 1", name="ck_agent_steps_number"),
+        CheckConstraint("kind IN ('model', 'tool', 'system')", name="ck_agent_steps_kind"),
+        CheckConstraint(
+            "status IN ('reserved', 'completed', 'failed',"
+            " 'awaiting_approval', 'approved_approval', 'rejected_approval',"
+            " 'consumed_approval', 'cancelled_approval', 'cancelled',"
+            " 'interrupted')",
+            name="ck_agent_steps_status",
+        ),
+        UniqueConstraint("run_id", "step_number", name="uq_agent_steps_run_number"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     run_id: Mapped[str] = mapped_column(ForeignKey("agent_runs.id"), index=True)
     step_number: Mapped[int] = mapped_column(Integer)
@@ -133,6 +194,22 @@ class AgentStep(Base):
     status: Mapped[str] = mapped_column(String(20), default="completed")
     detail: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ExecutionSlot(Base):
+    """One of MAX_CONCURRENT_AGENT_RUNS atomic execution slots.
+
+    Claimed by primary-key insert (ON CONFLICT DO NOTHING), so the
+    concurrency cap holds across processes, not only within one
+    process semaphore. Stale slots (crashed holder) are reclaimed
+    after STALE_RUN_SECONDS.
+    """
+
+    __tablename__ = "execution_slots"
+    __table_args__ = (CheckConstraint("slot_id BETWEEN 1 AND 4", name="ck_execution_slots_id"),)
+    slot_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[str] = mapped_column(String(36), unique=True)
+    acquired_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class ProviderError(Exception):
@@ -167,7 +244,7 @@ _SENSITIVE_CORE = (
     rf"private{_SEP}key|public{_SEP}key|encryption{_SEP}key|signing{_SEP}key|"
     rf"master{_SEP}key|session{_SEP}key|auth{_SEP}key|client{_SEP}secret|"
     rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:key|signature)|"
-    rf"secret(?:{_SEP}key)?|token|password|passwd|pwd|passphrase|"
+    rf"secrets?(?:{_SEP}key)?|token|passwords?|passwd|pwd|passphrase|"
     rf"authorization|cookie|session(?:{_SEP}id)?|credentials?|auth|key|"
     rf"ssn|social{_SEP}security(?:{_SEP}number)?|"
     rf"(?:credit{_SEP})?card(?:{_SEP}number)?|cvv|cvc|iban|"
@@ -175,8 +252,22 @@ _SENSITIVE_CORE = (
     # Common non-English password labels (unicode-label bypass).
     r"mot de passe|passwort|contraseña|contrasena|senha|пароль|كلمة السر"
 )
+# Camel-case compounds (``myApiKey``, ``userPassword``, ``accessTokenValue``):
+# case-sensitive cores so benign lowercase words (``tokenizer``, ``monkey``,
+# ``secretary``) never match, while a lowercase prefix segment plus a
+# capitalized sensitive core (plus optional capitalized/digit suffix) does.
+_CAMEL_CORE = (
+    r"ApiKey|AccessKey|AccountKey|SshKey|SSHKey|PrivateKey|PublicKey|"
+    r"EncryptionKey|SigningKey|MasterKey|SessionKey|AuthKey|ClientSecret|"
+    r"AppSecret|ApiSecret|SharedAccessKey|SecretKey|Secret|Token|Password|"
+    r"Passwd|Passphrase|Credentials?|Authorization|Cookie|SessionId|SessionID"
+)
 _SENSITIVE_KEY = (
-    rf"(?:[A-Za-z0-9]+[_-])*(?:{_SENSITIVE_CORE})(?:[_-][A-Za-z0-9]+)*"
+    rf"(?:[A-Za-z0-9]+[_-])*(?:{_SENSITIVE_CORE})(?:[_-][A-Za-z0-9]+|[0-9]+)*"
+    # Bounded segment lengths: an unbounded prefix star backtracks
+    # catastrophically on long lowercase runs (e.g. a 3000-char artifact).
+    rf"|(?-i:(?:[a-z]{{1,24}}|[A-Z][a-z]{{1,24}})?(?:{_CAMEL_CORE})"
+    r"(?:[A-Z][A-Za-z0-9]{0,24}|[0-9]{1,6})?)"
     # Concatenated compounds with no separator at all.
     r"|(?:aws|azure|gcp|account|ssh|api|access|private|public|client|"
     r"encryption|signing|master|session|auth|sharedaccess)key"
@@ -280,7 +371,7 @@ def _redact_plain(value: str) -> str:
     # URL userinfo and sensitive query parameters.
     value = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1[redacted]@", value)
     value = re.sub(
-        rf"(?i)([?&](?:{_SENSITIVE_KEY}|signature|sig)=)[^&\s#]+",
+        rf"(?i)([?&#](?:{_SENSITIVE_KEY}|signature|sig)=)[^&\s#]+",
         r"\1[redacted]",
         value,
     )
@@ -292,7 +383,11 @@ def _redact_plain(value: str) -> str:
         r"\1 [redacted]",
         value,
     )
-    value = re.sub(r"(?im)^(\s*(?:cookie|set-cookie)\s*:).*$", r"\1 [redacted]", value)
+    # Whole header value, wherever it appears: Digest parameters and
+    # cookie pairs carry credentials beyond the first token.
+    value = re.sub(
+        r"(?i)\b(authorization|cookie|set-cookie)(\s*:)[^\n]*", r"\1\2 [redacted]", value
+    )
     # Quoted JSON / assignments first, then unquoted assignments.
     value = re.sub(
         rf"""(?i)(["']?(?:{_SENSITIVE_KEY})["']?\s*[:=]\s*")([^"]*)(")""",
@@ -306,6 +401,13 @@ def _redact_plain(value: str) -> str:
     )
     value = re.sub(
         rf"(?i)\b({_SENSITIVE_KEY})\b(\s*[:=]\s*)[^\s,;}}\]]+",
+        r"\1\2[redacted]",
+        value,
+    )
+    # Unquoted password/passphrase values may contain spaces; redact to
+    # end of line rather than only the first word.
+    value = re.sub(
+        r"(?i)\b(passwords?|passwd|passphrase)(\s*[:=]\s*)[^\n]+",
         r"\1\2[redacted]",
         value,
     )
@@ -328,6 +430,19 @@ def _redact_plain(value: str) -> str:
         r"\b(?:\d{4}[ -]\d{4}[ -]\d{4}(?:[ -]\d{1,4})?|"
         r"\d{4}[ -]\d{6}[ -]\d{5}|\d{13,19})\b",
         "[redacted-card]",
+        value,
+    )
+
+    # Bare IBANs, validated by mod-97 so part numbers survive.
+    def _iban(match: re.Match) -> str:
+        compact = re.sub(r"\s", "", match.group(0))
+        rearranged = compact[4:] + compact[:4]
+        numeric = "".join(str(int(ch, 36)) if ch.isalpha() else ch for ch in rearranged)
+        return "[redacted-iban]" if int(numeric) % 97 == 1 else match.group(0)
+
+    value = re.sub(
+        r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b",
+        _iban,
         value,
     )
     # US SSN shape.
@@ -393,7 +508,7 @@ def redact_value(value: object, _depth: int = 0) -> object:
             # Anchored: a compound sensitive label redacts its value, but a
             # benign key merely containing a core substring (reserve_tokens,
             # monkey) does not.
-            if re.fullmatch(_SENSITIVE_KEY, str(key).strip(), re.I):
+            if re.fullmatch(_SENSITIVE_KEY, _normalize_for_redaction(str(key)).strip(), re.I):
                 out[safe_key] = "[redacted]"
             else:
                 out[safe_key] = redact_value(item, _depth + 1)
@@ -433,7 +548,8 @@ def _contains_sensitive(text: object) -> bool:
             r"(?i)\b(confidential|private|secret|password|passwd|passphrase|"
             r"credentials?|api[ ._-]?key|access[ ._-]?key|accountkey|ssh[ ._-]?key|"
             r"aws[ ._-]?secret|token|ssn|social[ -]security|credit[ -]card|"
-            r"card[ -]number|phone[ -]number)\b",
+            r"card[ -]number|phone[ -]number)\b"
+            r"|(?-i:(?:[a-z]{1,24})?(?:" + _CAMEL_CORE + r")(?![a-z]))",
             normalized,
         )
     )
@@ -473,8 +589,32 @@ def _ip_kind(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
     return "global"
 
 
+DNS_TIMEOUT_SECONDS = 10.0
+
+
 def _resolve_host(hostname: str, port: int) -> tuple[str, ...]:
-    infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP, type=socket.SOCK_STREAM)
+    # getaddrinfo has no deadline parameter; a hung resolver must not
+    # hold a run (and its budget reservation) past cancellation/recovery.
+    # Resolve on a daemon thread and abandon it on timeout: the caller
+    # fails closed as provider_dns_failed and never dispatches.
+    outcome: dict = {}
+
+    def _lookup() -> None:
+        try:
+            outcome["infos"] = socket.getaddrinfo(
+                hostname, port, proto=socket.IPPROTO_TCP, type=socket.SOCK_STREAM
+            )
+        except BaseException as exc:  # surfaced in the calling thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_lookup, daemon=True)
+    worker.start()
+    worker.join(DNS_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        raise socket.gaierror("dns resolution timed out")
+    if "error" in outcome:
+        raise outcome["error"]
+    infos = outcome["infos"]
     addresses: list[str] = []
     for info in infos:
         address = str(info[4][0])
@@ -823,7 +963,9 @@ def _valid_usage(value: object) -> int | None:
     return value
 
 
-def _http_complete(provider: ProviderConfig, prompt: str, timeout: float) -> dict:
+def _http_complete(
+    provider: ProviderConfig, prompt: str, timeout: float, pre_dispatch=None
+) -> dict:
     try:
         validated = _validate_provider_url(provider.base_url or "", resolve=True, for_call=True)
         # Kind/locality is re-checked at dispatch: a tampered row cannot
@@ -882,6 +1024,10 @@ def _http_complete(provider: ProviderConfig, prompt: str, timeout: float) -> dic
         "User-Agent": "Agentoria/1",
         **({"Authorization": f"Bearer {key}"} if key else {}),
     }
+    if pre_dispatch is not None:
+        # Last-moment state recheck after DNS/validation: a run cancelled
+        # or recovered while resolving must never dispatch afterwards.
+        pre_dispatch()
     status, raw, response_headers = _http_transport(validated, path, payload, headers, timeout)
     if 300 <= status < 400:
         # Never follow a provider redirect, and never forward Authorization
@@ -907,6 +1053,8 @@ def _http_complete(provider: ProviderConfig, prompt: str, timeout: float) -> dic
         raise ProviderError("malformed_provider_response", dispatched=True)
 
     if provider.kind == "ollama":
+        if data.get("done_reason") == "length":
+            raise ProviderError("provider_truncated", dispatched=True)
         text = data.get("response")
         if not isinstance(text, str):
             raise ProviderError("malformed_provider_response", dispatched=True)
@@ -922,9 +1070,15 @@ def _http_complete(provider: ProviderConfig, prompt: str, timeout: float) -> dic
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ProviderError("malformed_provider_response", dispatched=True)
+        if choices[0].get("finish_reason") in ("length", "content_filter"):
+            raise ProviderError("provider_truncated", dispatched=True)
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise ProviderError("malformed_provider_response", dispatched=True)
+        if message.get("tool_calls"):
+            # Real-provider tool calling is not implemented yet; an empty
+            # content + tool_calls response must not read as plain success.
+            raise ProviderError("tool_calls_unsupported", dispatched=True)
         content = message.get("content")
         if isinstance(content, list):
             parts: list[str] = []
@@ -981,14 +1135,16 @@ def _validate_result(result: object) -> dict:
     }
 
 
-def call_provider(provider: ProviderConfig, prompt: str, timeout: float = 30.0) -> dict:
+def call_provider(
+    provider: ProviderConfig, prompt: str, timeout: float = 30.0, pre_dispatch=None
+) -> dict:
     timeout = min(max(float(timeout), 0.1), 120.0)
     if provider.kind == "mock":
         if provider.base_url or provider.api_key_env or provider.external:
             raise ProviderError("provider_not_configured")
         result = _mock_complete(provider, prompt)
     elif provider.kind in ("ollama", "openai_compatible"):
-        result = _http_complete(provider, prompt, timeout)
+        result = _http_complete(provider, prompt, timeout, pre_dispatch=pre_dispatch)
     else:
         raise ProviderError("provider_not_configured")
     result = _validate_result(result)
@@ -1028,21 +1184,26 @@ def select_providers(
     saw_unknown_cost = False
     saw_classification_block = False
     saw_invalid = False
+    saw_blocked_real = False
     for provider in rows:
         if provider.api_key_env and provider.api_key_env in binding_conflicts:
             saw_invalid = True
+            saw_blocked_real = saw_blocked_real or provider.kind != "mock"
             continue
         try:
             external = _provider_external(provider)
         except ValueError:
             saw_invalid = True
+            saw_blocked_real = saw_blocked_real or provider.kind != "mock"
             continue
         if classification == "private" and external:
             saw_classification_block = True
+            saw_blocked_real = saw_blocked_real or provider.kind != "mock"
             continue
         cost = _provider_cost(provider, external)
         if cost is None:
             saw_unknown_cost = True
+            saw_blocked_real = saw_blocked_real or provider.kind != "mock"
             continue
         eligible.append((cost, provider.created_at, provider))
     if not eligible:
@@ -1053,11 +1214,13 @@ def select_providers(
         if provider_name and saw_invalid:
             raise ProviderError("provider_not_configured")
         raise ProviderError("no_provider_for_classification")
-    eligible.sort(key=lambda item: (item[0], item[1]))
+    # Deterministic even on cost/created_at ties (SQLite timestamp ties
+    # are common): name is the final tie-break.
+    eligible.sort(key=lambda item: (item[0], item[1], item[2].name))
     providers = [item[2] for item in eligible]
     if not provider_name and any(p.kind != "mock" for p in providers):
         providers = [p for p in providers if p.kind != "mock"]
-    return providers
+    return providers[:MAX_FALLBACK_PROVIDERS]
 
 
 def gateway_complete(
@@ -1068,6 +1231,7 @@ def gateway_complete(
     provider_name: str | None = None,
     before_call=None,
     after_call=None,
+    pre_dispatch=None,
 ) -> tuple[ProviderConfig, dict, object]:
     """Route by privacy then cost; retry retryable once; fall back in order.
 
@@ -1078,29 +1242,34 @@ def gateway_complete(
     last: ProviderError | None = None
     for provider in providers:
         for attempt in (1, 2):
-            reservation = before_call(provider, attempt) if before_call else None
             try:
-                result = call_provider(provider, prompt, timeout)
+                reservation = before_call(provider, attempt) if before_call else None
+            except ProviderError as exc:
+                # Provably undispatched availability failures (provider
+                # disabled/misconfigured between selection and dispatch)
+                # may fall back; policy/budget/state failures are terminal.
+                if exc.error_class in ("provider_not_available", "provider_not_configured"):
+                    last = exc
+                    break
+                raise
+            try:
+                result = call_provider(provider, prompt, timeout, pre_dispatch=pre_dispatch)
             except ProviderError as exc:
                 if after_call:
                     after_call(provider, reservation, None, exc)
                 last = exc
                 if exc.retryable and attempt == 1:
                     continue
-                # Only availability failures may fall back. A dispatched,
-                # malformed, redirect, SSRF, auth, or usage failure is
-                # terminal: silently sending the prompt to another provider
-                # would be an unexpected second dispatch.
-                if exc.dispatched and not exc.retryable:
+                # Fallback only on provably undispatched failures. A
+                # dispatched failure (incl. retryable 429/5xx) may already
+                # be billed; sending the prompt to another provider would
+                # be an unexpected second external dispatch.
+                if exc.dispatched:
                     raise
-                if (
-                    exc.error_class
-                    not in (
-                        "provider_not_available",
-                        "provider_dns_failed",
-                        "provider_unavailable",
-                    )
-                    and not exc.retryable
+                if exc.error_class not in (
+                    "provider_not_available",
+                    "provider_dns_failed",
+                    "provider_unavailable",
                 ):
                     raise
                 break
@@ -1322,10 +1491,18 @@ def seed_defaults(db: Session) -> None:
             # emptied tool list is owner configuration and stays empty
             # across restarts; seeding must not re-grant tools.
             agent.allowed_tools = [tool for tool in cfg["tools"] if tool in stored]
-            agent.max_steps = min(max(int(agent.max_steps or 1), 1), MAX_STEPS)
-            if not math.isfinite(float(agent.budget_units or 0)) or agent.budget_units <= 0:
-                agent.budget_units = 100.0
-            agent.budget_units = min(float(agent.budget_units), MAX_BUDGET_UNITS)
+            try:
+                stored_steps = int(agent.max_steps or 1)
+            except (TypeError, ValueError):
+                stored_steps = 1
+            agent.max_steps = min(max(stored_steps, 1), MAX_STEPS)
+            try:
+                stored_budget = float(agent.budget_units or 0)
+            except (TypeError, ValueError):
+                stored_budget = 0.0
+            if not math.isfinite(stored_budget) or stored_budget <= 0:
+                stored_budget = 100.0
+            agent.budget_units = min(stored_budget, MAX_BUDGET_UNITS)
     mock = db.scalar(select(ProviderConfig).where(ProviderConfig.name == "mock-local"))
     if not mock:
         db.add(
@@ -1451,11 +1628,12 @@ def register_agents(app, factory, auth, get_db) -> None:
             return value if isinstance(value, str) else None
         return None
 
-    # Global execution cap: a semaphore for this process plus a database
-    # count of queued/running runs (other processes, crashed rows).
-    _execution_slots = threading.BoundedSemaphore(MAX_CONCURRENT_AGENT_RUNS)
-
-    def _acquire_execution_slot(db: Session, exclude_run_id: str | None = None) -> None:
+    # Global execution cap: an atomic database slot claim (primary-key
+    # insert, valid across processes) plus a count of queued/running
+    # runs so crashed/fabricated rows also occupy capacity. The old
+    # check-then-insert count + per-process semaphore let two processes
+    # both observe spare capacity and overshoot the cap.
+    def _acquire_execution_slot(db: Session, exclude_run_id: str | None = None) -> str:
         query = (
             select(func.count())
             .select_from(AgentRun)
@@ -1465,8 +1643,31 @@ def register_agents(app, factory, auth, get_db) -> None:
             query = query.where(AgentRun.id != exclude_run_id)
         if int(db.scalar(query) or 0) >= MAX_CONCURRENT_AGENT_RUNS:
             raise HTTPException(429, "agent_run_concurrency_limit")
-        if not _execution_slots.acquire(blocking=False):
-            raise HTTPException(429, "agent_run_concurrency_limit")
+        # Reclaim slots whose holder crashed without releasing.
+        db.execute(
+            delete(ExecutionSlot).where(
+                ExecutionSlot.acquired_at < now() - timedelta(seconds=STALE_RUN_SECONDS)
+            )
+        )
+        token = uid()
+        for slot_id in range(1, MAX_CONCURRENT_AGENT_RUNS + 1):
+            claimed = db.execute(
+                sqlite_insert(ExecutionSlot)
+                .values(slot_id=slot_id, token=token, acquired_at=now())
+                .on_conflict_do_nothing(index_elements=["slot_id"])
+            )
+            if claimed.rowcount == 1:
+                db.commit()
+                return token
+        db.rollback()
+        raise HTTPException(429, "agent_run_concurrency_limit")
+
+    def _release_execution_slot(db: Session, token: str) -> None:
+        try:
+            db.execute(delete(ExecutionSlot).where(ExecutionSlot.token == token))
+            db.commit()
+        except Exception:
+            db.rollback()
 
     def _run_creator(db: Session, run_id: str) -> str | None:
         created = db.scalar(
@@ -1910,7 +2111,7 @@ def register_agents(app, factory, auth, get_db) -> None:
         # but any routing (incl. fallback) that could dispatch externally
         # requires the owner credential, whatever the classification.
         _require_external_spend_owner(db, actor, classification, body.provider_name)
-        _acquire_execution_slot(db)
+        slot_token = _acquire_execution_slot(db)
         try:
             run = AgentRun(
                 agent_id=agent.id,
@@ -1960,10 +2161,11 @@ def register_agents(app, factory, auth, get_db) -> None:
                 "outstanding_reserved": 0.0,
                 "version": run.version,
                 "model_steps_used": 0,
+                "deadline": time.monotonic() + MAX_RUN_SECONDS,
             }
             return _execute(db, state, start_model_step=1)
         finally:
-            _execution_slots.release()
+            _release_execution_slot(db, slot_token)
 
     # -- Execution ------------------------------------------------------------
 
@@ -2051,6 +2253,8 @@ def register_agents(app, factory, auth, get_db) -> None:
                 agent = _refresh_agent(db, state)
                 if model_step > agent.max_steps:
                     break
+                if time.monotonic() > state.get("deadline", time.monotonic() + MAX_RUN_SECONDS):
+                    raise ProviderError("run_deadline_exceeded", dispatched=True)
                 state["version"] = run.version
                 state["current_model_step"] = model_step
                 prompt = build_prompt(agent.system_prompt, state["context"], state["history"])
@@ -2303,13 +2507,25 @@ def register_agents(app, factory, auth, get_db) -> None:
                         raise ProviderError("budget_exceeded", dispatched=True)
                     return {"cost": detail.get("cost"), "usage_tokens": detail.get("usage_tokens")}
 
+                def pre_dispatch():
+                    current = _refresh(db, state["run_id"])
+                    if current.status == "cancelled":
+                        raise _RunCancelled
+                    if current.status != "running":
+                        raise ProviderError("run_state_conflict")
+
+                remaining = (
+                    state.get("deadline", time.monotonic() + MAX_RUN_SECONDS) - time.monotonic()
+                )
                 provider, result, _settlement = gateway_complete(
                     db,
                     state["classification"],
                     prompt,
+                    timeout=min(30.0, max(remaining, 0.1)),
                     provider_name=state["provider_name"],
                     before_call=before_call,
                     after_call=after_call,
+                    pre_dispatch=pre_dispatch,
                 )
 
                 run = _refresh(db, state["run_id"])
@@ -2378,6 +2594,12 @@ def register_agents(app, factory, auth, get_db) -> None:
             )
             raise
 
+        if model_step >= agent.max_steps:
+            # No model step remains to consume a tool result; requesting
+            # approval (or executing) here would spend the single-use
+            # approval on a run that can never synthesize an outcome.
+            _record_tool_step(db, state, name, "failed", {"error_class": "max_steps_exceeded"})
+            raise ProviderError("max_steps_exceeded", dispatched=True)
         input_hash = _canonical_hash({"tool": name, "input": tool_input})
         state["history"].append(
             f"Assistant tool call: {name} input={json.dumps(redact_value(tool_input), sort_keys=True)}"
@@ -2472,7 +2694,7 @@ def register_agents(app, factory, auth, get_db) -> None:
                         "tool": name,
                         "input": tool_input,
                         "input_hash": input_hash,
-                        "requested_by": "agent-runtime",
+                        "requested_by": state["actor"],
                         "expires_at": expires_at.isoformat(),
                     }
                 ),
@@ -2581,8 +2803,9 @@ def register_agents(app, factory, auth, get_db) -> None:
         if not step:
             raise HTTPException(404, "approval_not_found")
         detail = _validate_approval_step(step, rid)
-        if detail.get("requested_by") == actor:
-            raise HTTPException(403, "separation_of_duties")
+        # Single-owner desktop: the owner is the only possible decider, so
+        # separation-of-duties against the run creator cannot apply; the
+        # recorded requested_by is the truthful run creator for audit.
         expires_at = _approval_expiry(detail)
         if expires_at is None or expires_at <= now():
             raise HTTPException(409, "approval_expired")
@@ -2704,8 +2927,29 @@ def register_agents(app, factory, auth, get_db) -> None:
         agent = effective_agent(profile)
         if not agent.enabled or tool_name not in agent.allowed_tools:
             raise HTTPException(409, "tool_not_allowed")
-        if run.cost_actual is None:
-            raise HTTPException(409, "unknown_provider_cost")
+        # Re-derive the classification floor from current task/project
+        # content: an edit during the approval wait must not smuggle
+        # private content out under the classification stored at create.
+        task = db.get(Task, run.task_id) if run.task_id else None
+        project = db.get(Project, task.project_id) if task else None
+        derived = _effective_classification(actor, None, run.input_text, task, project)
+        stored = run.classification if run.classification in CLASSIFICATION_ORDER else "private"
+        effective = max((stored, derived), key=lambda v: CLASSIFICATION_ORDER[v])
+        if effective != run.classification:
+            if not _cas_run(
+                db,
+                rid,
+                ("awaiting_approval",),
+                {"classification": effective},
+                expected_version=run.version,
+            ):
+                db.rollback()
+                raise HTTPException(409, "run_state_conflict")
+            db.commit()
+            run = _refresh(db, rid)
+        # Unknown prior cost does not deadlock an approved resume: the
+        # retained reservation stays in the budget envelope and the total
+        # stays honestly unknown (state cost_unknown in _resume_approved).
         try:
             # Do not consume a one-time approval if the provider that must
             # continue the run is currently unavailable.
@@ -2714,11 +2958,11 @@ def register_agents(app, factory, auth, get_db) -> None:
             raise HTTPException(409, exc.error_class) from None
         # Global concurrency cap, checked before the approval is consumed
         # so a refused resume leaves the approval intact.
-        _acquire_execution_slot(db, exclude_run_id=rid)
+        slot_token = _acquire_execution_slot(db, exclude_run_id=rid)
         try:
             return _resume_approved(db, run, step, detail, agent, actor)
         finally:
-            _execution_slots.release()
+            _release_execution_slot(db, slot_token)
 
     def _resume_approved(db, run, step, detail, agent, actor):
         rid = run.id
@@ -2788,8 +3032,10 @@ def register_agents(app, factory, auth, get_db) -> None:
             "history": history,
             "actual_total": float(run.cost_actual or 0.0),
             "outstanding_reserved": float(run.cost_reserved or 0.0),
+            "cost_unknown": run.cost_actual is None,
             "version": run.version,
             "model_steps_used": run.steps_used,
+            "deadline": time.monotonic() + MAX_RUN_SECONDS,
         }
         try:
             output = _run_tool(db, tool_name, normalized_input, run.task_id)
@@ -2838,18 +3084,25 @@ def register_agents(app, factory, auth, get_db) -> None:
     @app.get("/api/v1/agent-runs")
     def list_runs(
         status: str | None = None,
-        limit: int = Query(50),
+        limit: int = Query(50, ge=1, le=100),
         actor: str = Depends(auth),
         db: Session = Depends(get_db),
     ):
         query = select(AgentRun)
         if status:
             query = query.where(AgentRun.status == status)
-        rows = db.scalars(query.order_by(AgentRun.created_at.desc())).all()
         if actor != "owner":
-            # The service lists only its own runs, never the owner's.
-            rows = [row for row in rows if _run_creator(db, row.id) == actor]
-        rows = rows[: min(max(limit, 1), 100)]
+            # The service lists only its own runs, never the owner's;
+            # scoped in SQL via the creation audit, not in Python.
+            own = select(Audit.entity_id).where(
+                Audit.event_type == "AgentRunCreated",
+                Audit.entity_type == "agent_run",
+                Audit.actor == actor,
+            )
+            query = query.where(AgentRun.id.in_(own))
+        rows = db.scalars(
+            query.order_by(AgentRun.created_at.desc(), AgentRun.id.desc()).limit(limit)
+        ).all()
         return {"items": [run_out(row, _pending_approval_id(db, row.id)) for row in rows]}
 
     @app.get("/api/v1/agent-runs/{rid}")

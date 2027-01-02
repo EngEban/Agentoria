@@ -40,3 +40,6 @@ validation/batch-01/spikes/desktop-shell/src-tauri/permissions/
 *.p8
 id_ecdsa*
 service-account*.json
+
+*.db-shm
+validation/batch-01/evidence/tmp/

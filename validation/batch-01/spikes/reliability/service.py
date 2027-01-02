@@ -787,6 +787,14 @@ class Store:
                 {"j": jid, "k": tool_key},
             ).first()
             if existing is not None:
+                if status == "unknown" and existing[2] is not None:
+                    # begin_tool_operation after completion: returning
+                    # 'replayed' would let a caller believe it holds a
+                    # fresh intent and re-execute the side effect.
+                    raise IdempotencyConflict(
+                        f"tool key {tool_key!r} for job {jid} already completed; "
+                        "begin after completion is refused"
+                    )
                 if existing[0] == payload_hash:
                     return "replayed"
                 # begin_tool_operation recorded intent as 'unknown' with
@@ -1579,6 +1587,10 @@ class Store:
             raise LedgerError("actual must be a non-negative integer (cents) within int64 range")
 
         def fn(conn):
+            # TTL is enforced at settle, not only by an explicit sweep:
+            # an expired hold is released first, then settle is refused
+            # as already-released instead of reviving stale headroom.
+            self._expire_conn(conn, time.time())
             t, held, scope = self._reservation_state(conn, rid)
             if "actual" in t:
                 if t["actual"] != actual_cents:
