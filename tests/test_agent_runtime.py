@@ -2869,3 +2869,179 @@ def test_checkpoint_a_migration_0008_cancelling_and_dispatched(tmp_path):
     )
     conn.close()
     command.upgrade(cfg, "head")
+
+
+# -- Checkpoint B: authoritative exact-action approval detail -----------------
+
+
+def _awaiting_approval(client):
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "backend_developer", "input_text": "TOOL:artifact_write now"},
+        headers=H,
+    ).json()
+    assert run["status"] == "awaiting_approval", run
+    return run, run["pending_approval_id"]
+
+
+def test_approval_detail_exact_persisted_action_owner_only(client):
+    run, approval_id = _awaiting_approval(client)
+    url = f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}"
+    # Owner-only: the service credential and anonymous callers get nothing.
+    assert client.get(url, headers=H).status_code == 403
+    assert client.get(url).status_code == 401
+    detail = client.get(url, headers=HO)
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["run_id"] == run["id"]
+    assert body["approval_id"] == approval_id
+    assert body["agent_role"] == "backend_developer"
+    assert body["requesting_actor"] == "service"
+    assert body["tool"] == "artifact_write"
+    assert body["normalized_input"] == {"name": "note.txt", "text": "agent note"}
+    assert body["input_hash"] == ar._canonical_hash(
+        {"tool": "artifact_write", "input": body["normalized_input"]}
+    )
+    assert body["action"] == f"agent.tool.artifact_write.{body['input_hash']}"
+    assert body["run_status"] == "awaiting_approval"
+    assert body["approval_status"] == "awaiting_approval"
+    assert body["classification"] in ("public", "internal", "private")
+    assert body["target_type"] == "agent_run" and body["target_id"] == run["id"]
+    assert body["provider"] == "mock-local" and body["model"]
+    assert body["expired"] is False and body["expires_at"]
+    assert body["cost_reserved"] >= 0
+    assert body["cost_unknown"] is (body["cost_actual"] is None)
+    assert "artifact_write" in body["explanation"]
+    assert "note.txt" in body["explanation"]
+
+
+def test_approval_detail_wrong_run_or_approval_not_found(client):
+    run, approval_id = _awaiting_approval(client)
+    other, other_approval = _awaiting_approval(client)
+    assert (
+        client.get(f"/api/v1/agent-runs/nope/approvals/{approval_id}", headers=HO).status_code
+        == 404
+    )
+    assert (
+        client.get(f"/api/v1/agent-runs/{run['id']}/approvals/nope", headers=HO).status_code == 404
+    )
+    # A real approval bound to a different run is not this run's approval.
+    cross = client.get(f"/api/v1/agent-runs/{run['id']}/approvals/{other_approval}", headers=HO)
+    assert cross.status_code == 404
+    assert other["id"] != run["id"]
+
+
+def test_approval_detail_modified_input_or_missing_hash_conflicts(client):
+    run, approval_id = _awaiting_approval(client)
+    url = f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}"
+    with db_session(client) as db:
+        step = db.get(ar.AgentStep, approval_id)
+        step.detail = {**step.detail, "input": {"name": "note.txt", "text": "tampered"}}
+        db.commit()
+    # Modified input cannot reuse the stored approval/hash.
+    assert client.get(url, headers=HO).status_code == 409
+    assert client.post(f"{url}/approve", json={}, headers=HO).status_code == 409
+    with db_session(client) as db:
+        step = db.get(ar.AgentStep, approval_id)
+        detail = dict(step.detail)
+        detail.pop("input_hash", None)
+        step.detail = detail
+        db.commit()
+    assert client.get(url, headers=HO).status_code == 409
+
+
+def test_approval_detail_expired_consumed_rejected_cancelled_states(client):
+    # Expired: detail reports it truthfully and decide refuses.
+    run, approval_id = _awaiting_approval(client)
+    url = f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}"
+    with db_session(client) as db:
+        step = db.get(ar.AgentStep, approval_id)
+        step.detail = {
+            **step.detail,
+            "expires_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
+        }
+        db.commit()
+    body = client.get(url, headers=HO).json()
+    assert body["expired"] is True
+    assert client.post(f"{url}/approve", json={}, headers=HO).status_code == 409
+
+    # Rejected: status reflected, duplicate decision refused, resume
+    # terminates and the tool never executes.
+    run, approval_id = _awaiting_approval(client)
+    url = f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}"
+    assert client.post(f"{url}/reject", json={}, headers=HO).status_code == 200
+    assert client.get(url, headers=HO).json()["approval_status"] == "rejected_approval"
+    assert client.post(f"{url}/approve", json={}, headers=HO).status_code == 409
+    resumed = client.post(
+        f"/api/v1/agent-runs/{run['id']}/resume",
+        json={"approval_id": approval_id},
+        headers=H,
+    )
+    assert resumed.json()["status"] == "failed"
+    steps = client.get(f"/api/v1/agent-runs/{run['id']}", headers=H).json()["steps"]
+    assert not [s for s in steps if s["kind"] == "tool" and s["status"] == "completed"], (
+        "rejected tool must never execute"
+    )
+
+    # Consumed: after approve+resume the detail shows consumed and a
+    # duplicate decision/resume cannot replay it.
+    run, approval_id = _awaiting_approval(client)
+    url = f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}"
+    assert client.post(f"{url}/approve", json={}, headers=HO).status_code == 200
+    assert client.get(url, headers=HO).json()["approval_status"] == "approved_approval"
+    assert client.post(f"{url}/approve", json={}, headers=HO).status_code == 409
+    resumed = client.post(
+        f"/api/v1/agent-runs/{run['id']}/resume",
+        json={"approval_id": approval_id},
+        headers=H,
+    )
+    assert resumed.json()["status"] == "succeeded"
+    assert client.get(url, headers=HO).json()["approval_status"] == "consumed_approval"
+    assert client.post(f"{url}/reject", json={}, headers=HO).status_code == 409
+
+    # Cancelled run: detail shows the terminal run/step state.
+    run, approval_id = _awaiting_approval(client)
+    url = f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}"
+    cancelled = client.post(f"/api/v1/agent-runs/{run['id']}/cancel", headers=HO)
+    assert cancelled.json()["status"] == "cancelled"
+    body = client.get(url, headers=HO).json()
+    assert body["run_status"] == "cancelled"
+    assert body["approval_status"] == "cancelled_approval"
+    assert client.post(f"{url}/approve", json={}, headers=HO).status_code == 409
+
+
+def test_approval_detail_long_sensitive_input_redacted_not_truncated(client, monkeypatch):
+    secret_text = "api_key=supersecretvalue123 " + "y" * 3000
+    calls = {"count": 0}
+
+    def sensitive_artifact(provider_config, prompt):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return {
+                "text": "",
+                "tool": {
+                    "name": "artifact_write",
+                    "input": {"name": "big.txt", "text": secret_text},
+                },
+                "usage_tokens": 12,
+            }
+        return {"text": "done", "tool": None, "usage_tokens": 8}
+
+    monkeypatch.setattr(ar, "_mock_complete", sensitive_artifact)
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "backend_developer", "input_text": "write it"},
+        headers=H,
+    ).json()
+    assert run["status"] == "awaiting_approval", run
+    approval_id = run["pending_approval_id"]
+    body = client.get(f"/api/v1/agent-runs/{run['id']}/approvals/{approval_id}", headers=HO).json()
+    shown = body["normalized_input"]["text"]
+    assert "supersecretvalue123" not in shown
+    assert "[redacted]" in shown
+    # The essence/length of the long input survives; only display in the
+    # native dialog is bounded, and the hash binds the full text.
+    assert len(shown) > 3000
+    assert body["input_hash"] == ar._canonical_hash(
+        {"tool": "artifact_write", "input": body["normalized_input"]}
+    )

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { createSingleFlight, decideAndResume } from './approval-flow';
 
 // Control Plane views (Batch 02). All data flows through the native proxy
 // command; the backend secret never reaches the WebView. Approval
@@ -55,7 +56,7 @@ export function ControlPlane() {
   const [name, setName] = useState('');
   const [selected, setSelected] = useState('');
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
-  const busyRef = useRef<Set<string>>(new Set());
+  const busyRef = useRef(createSingleFlight());
   // Monotonic request sequences: a slow earlier response must never
   // overwrite newer state (stale refresh / stale task list).
   const refreshSeq = useRef(0);
@@ -149,8 +150,7 @@ export function ControlPlane() {
     async (key: string, run: () => Promise<unknown>) => {
       // Synchronous ref guard: React state alone lets a double-click
       // through before the re-render disables the button.
-      if (busyRef.current.has(key)) return;
-      busyRef.current.add(key);
+      if (!busyRef.current.tryAcquire(key)) return;
       setBusy((prev) => new Set(prev).add(key));
       try {
         await run();
@@ -159,7 +159,7 @@ export function ControlPlane() {
       } catch (err) {
         if (mounted.current) setError(errorText(err));
       } finally {
-        busyRef.current.delete(key);
+        busyRef.current.release(key);
         if (mounted.current) {
           setBusy((prev) => {
             const next = new Set(prev);
@@ -326,19 +326,15 @@ export function ControlPlane() {
             {r.cost_actual === null ? 'unknown' : r.cost_actual})
             {r.status === 'awaiting_approval' && r.pending_approval_id && (
               <>
+                {' '}
+                (tool approval {r.pending_approval_id}; the exact action is shown in the
+                native confirmation dialog)
                 <button
                   disabled={busy.has(`agent-approval-${r.id}`)}
                   onClick={() =>
-                    void act(`agent-approval-${r.id}`, async () => {
-                      await cp(
-                        'POST',
-                        `/api/v1/agent-runs/${encodeURIComponent(r.id)}/approvals/${encodeURIComponent(r.pending_approval_id!)}/approve`,
-                        { reason: '' },
-                      );
-                      await cp('POST', `/api/v1/agent-runs/${encodeURIComponent(r.id)}/resume`, {
-                        approval_id: r.pending_approval_id,
-                      });
-                    })
+                    void act(`agent-approval-${r.id}`, () =>
+                      decideAndResume(cp, r.id, r.pending_approval_id!, 'approve'),
+                    )
                   }
                 >
                   Approve tool
@@ -346,16 +342,9 @@ export function ControlPlane() {
                 <button
                   disabled={busy.has(`agent-approval-${r.id}`)}
                   onClick={() =>
-                    void act(`agent-approval-${r.id}`, async () => {
-                      await cp(
-                        'POST',
-                        `/api/v1/agent-runs/${encodeURIComponent(r.id)}/approvals/${encodeURIComponent(r.pending_approval_id!)}/reject`,
-                        { reason: '' },
-                      );
-                      await cp('POST', `/api/v1/agent-runs/${encodeURIComponent(r.id)}/resume`, {
-                        approval_id: r.pending_approval_id,
-                      });
-                    })
+                    void act(`agent-approval-${r.id}`, () =>
+                      decideAndResume(cp, r.id, r.pending_approval_id!, 'reject'),
+                    )
                   }
                 >
                   Reject tool

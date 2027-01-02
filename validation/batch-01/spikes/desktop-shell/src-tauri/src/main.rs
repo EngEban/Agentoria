@@ -10,9 +10,14 @@
 //! process tree on exit. The secret and backend port never reach the
 //! WebView, argv, or logs. See `../README.md` for the full contract.
 
+mod approval_detail;
 #[allow(dead_code)]
 mod isolation;
 
+use approval_detail::{
+    is_native_approval_detail_fetch, now_epoch, render_agent_approval_detail, valid_id,
+    validate_agent_approval_detail, AgentApprovalDetail,
+};
 use serde::Serialize;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -1548,6 +1553,20 @@ fn cp_forward(
     owner_confirmed: bool,
 ) -> Result<serde_json::Value, String> {
     validate_cp_request(method, path)?;
+    cp_forward_unchecked(conn, method, path, body, owner_confirmed, false)
+}
+
+/// Forward without the WebView route allowlist. Native-internal only:
+/// callers are cp_forward (which validates first) and the native
+/// approval-detail fetch (path constructed from validated ids).
+fn cp_forward_unchecked(
+    conn: &BackendConn,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    owner_confirmed: bool,
+    native_detail_fetch: bool,
+) -> Result<serde_json::Value, String> {
     let payload = match body {
         Some(value) if !value.is_null() => {
             serde_json::to_vec(value).map_err(|_| "request body is not serializable".to_string())?
@@ -1568,7 +1587,13 @@ fn cp_forward(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nX-Agentoria-Session: {}\r\n",
         conn.port, conn.secret
     );
-    if should_attach_owner_secret(method, path, owner_confirmed) {
+    // The owner credential is attached in exactly two native-controlled
+    // cases: a decision the owner just confirmed in the native dialog,
+    // or the native-only read of the authoritative approval detail that
+    // the dialog is about to show. Never for a WebView-chosen route.
+    if should_attach_owner_secret(method, path, owner_confirmed)
+        || (native_detail_fetch && is_native_approval_detail_fetch(method, path))
+    {
         request.push_str(&format!("X-Agentoria-Owner: {}\r\n", conn.owner_secret));
     }
     if !payload.is_empty() {
@@ -1620,14 +1645,90 @@ fn cp_forward(
     Ok(value)
 }
 
+fn fetch_agent_approval_detail(
+    conn: &BackendConn,
+    run_id: &str,
+    approval_id: &str,
+    expected_statuses: &[&str],
+) -> Option<AgentApprovalDetail> {
+    if !valid_id(run_id) || !valid_id(approval_id) {
+        return None;
+    }
+    let path = format!("/api/v1/agent-runs/{run_id}/approvals/{approval_id}");
+    let value = cp_forward_unchecked(conn, "GET", &path, None, false, true).ok()?;
+    validate_agent_approval_detail(&value, run_id, approval_id, expected_statuses, now_epoch())
+}
+
+/// Same backend instance that produced the shown details: a restart
+/// during the dialog (new port and/or fresh secrets) invalidates the
+/// confirmation, even if the new instance serves the same database.
+fn same_backend(a: &BackendConn, b: &BackendConn) -> bool {
+    a.port == b.port && a.secret == b.secret && a.owner_secret == b.owner_secret
+}
+
+/// What the dialog shows plus, for agent tool decisions, the validated
+/// detail that must still match exactly after the dialog closes.
+struct OwnerPrompt {
+    text: String,
+    agent_approval: Option<(AgentApprovalDetail, Vec<&'static str>)>,
+}
+
 /// Human-readable detail for the native owner dialog, fetched natively
-/// (session secret only) so the owner confirms an informed decision --
-/// action, named target, requester, bound execution -- not a bare UUID.
-/// Any fetch failure refuses the decision (fail closed).
-fn owner_action_detail(conn: &BackendConn, method: &str, path: &str) -> Option<String> {
-    let (subject, _decision) = approval_decision(method, path)?;
+/// so the owner confirms an informed decision -- for agent tool
+/// approvals the exact persisted action (see approval_detail), for
+/// other owner actions the named target/requester -- not a bare UUID.
+/// Any fetch or validation failure refuses the decision (fail closed).
+fn owner_prompt(
+    conn: &BackendConn,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Option<OwnerPrompt> {
+    let (subject, decision) = approval_decision(method, path)?;
     let path_only = path.split('?').next()?;
     let parts: Vec<&str> = path_only.split('/').collect();
+    let plain = |text: String| OwnerPrompt {
+        text,
+        agent_approval: None,
+    };
+    // Agent tool approve/reject: exact persisted action or nothing.
+    if parts.len() == 8 && parts[3] == "agent-runs" && matches!(decision, "approve" | "reject") {
+        let expected = vec!["awaiting_approval"];
+        let detail = fetch_agent_approval_detail(conn, parts[4], parts[6], &expected)?;
+        let context = format!(
+            "{subject}\nDecision: {decision} this exact tool action. Nothing executes until the run is also resumed."
+        );
+        return Some(OwnerPrompt {
+            text: render_agent_approval_detail(&detail, &context),
+            agent_approval: Some((detail, expected)),
+        });
+    }
+    // Resume: the body names the approval; native code revalidates the
+    // exact bound action and whether resume executes it (approved) or
+    // terminates the run without executing it (rejected). A pending,
+    // consumed, cancelled, expired-approved, or mismatched approval
+    // never reaches the dialog.
+    if parts.len() == 6 && parts[3] == "agent-runs" && decision == "resume" {
+        let approval_id = body?.get("approval_id")?.as_str()?;
+        if !valid_id(approval_id) {
+            return None;
+        }
+        let expected = vec!["approved_approval", "rejected_approval"];
+        let detail = fetch_agent_approval_detail(conn, parts[4], approval_id, &expected)?;
+        let context = if detail.approval_status == "approved_approval" {
+            format!(
+                "{subject}\nDecision: resume and EXECUTE this exact approved tool action, then continue the run."
+            )
+        } else {
+            format!(
+                "{subject}\nDecision: resume after rejection. The tool below will NOT execute; the run terminates as approval_rejected."
+            )
+        };
+        return Some(OwnerPrompt {
+            text: render_agent_approval_detail(&detail, &context),
+            agent_approval: Some((detail, expected)),
+        });
+    }
     let clean = |v: &serde_json::Value| -> String {
         v.as_str()
             .unwrap_or("")
@@ -1669,25 +1770,7 @@ fn owner_action_detail(conn: &BackendConn, method: &str, path: &str) -> Option<S
         if let Some(reason) = item.get("reason").filter(|r| !r.is_null()) {
             detail.push_str(&format!("\nReason: {}", clean(reason)));
         }
-        return Some(detail);
-    }
-    if parts.len() == 8 && parts[3] == "agent-runs" {
-        let run = cp_forward(
-            conn,
-            "GET",
-            &format!("/api/v1/agent-runs/{}", parts[4]),
-            None,
-            false,
-        )
-        .ok()?;
-        return Some(format!(
-            "{subject}\nRun status: {} classification: {} provider: {} model: {}\nReserved cost: {}",
-            clean(run.get("status")?),
-            clean(run.get("classification")?),
-            clean(run.get("provider")?),
-            clean(run.get("model")?),
-            run.get("cost_reserved")?,
-        ));
+        return Some(plain(detail));
     }
     if parts.len() == 6 && parts[3] == "executions" {
         let exec = cp_forward(
@@ -1698,15 +1781,16 @@ fn owner_action_detail(conn: &BackendConn, method: &str, path: &str) -> Option<S
             false,
         )
         .ok()?;
-        return Some(format!(
+        return Some(plain(format!(
             "{subject}\nOperation: {} status: {} requested by: {} timeout: {}s",
             clean(exec.get("operation")?),
             clean(exec.get("status")?),
             clean(exec.get("requested_by")?),
             exec.get("timeout_seconds")?,
-        ));
+        )));
     }
     if parts.len() == 6 && parts[3] == "agent-runs" {
+        // Cancel: generic run detail is proportionate; no tool executes.
         let run = cp_forward(
             conn,
             "GET",
@@ -1715,14 +1799,14 @@ fn owner_action_detail(conn: &BackendConn, method: &str, path: &str) -> Option<S
             false,
         )
         .ok()?;
-        return Some(format!(
+        return Some(plain(format!(
             "{subject}\nRun status: {} classification: {} provider: {}",
             clean(run.get("status")?),
             clean(run.get("classification")?),
             clean(run.get("provider")?),
-        ));
+        )));
     }
-    Some(subject)
+    Some(plain(subject))
 }
 
 #[tauri::command]
@@ -1756,20 +1840,43 @@ fn control_plane_request(
             let _guard = OWNER_DIALOG
                 .try_lock()
                 .map_err(|_| "another owner confirmation is already open".to_string())?;
-            let detail = owner_action_detail(&conn, &method, &path).ok_or_else(|| {
+            let prompt = owner_prompt(&conn, &method, &path, body.as_ref()).ok_or_else(|| {
                 "could not load decision details; refusing blind confirmation".to_string()
             })?;
-            if confirm_owner_action(&detail, decision) {
+            if confirm_owner_action(&prompt.text, decision) {
                 // Backend may have restarted during the dialog: the
                 // confirmed decision must go to the same backend
                 // instance whose details were shown.
                 let current = supervisor
                     .conn()
                     .ok_or_else(|| "control plane unavailable".to_string())?;
-                if current.port != conn.port || current.secret != conn.secret {
+                if !same_backend(&conn, &current) {
                     return Err(
                         "backend restarted during confirmation; decision not sent".to_string()
                     );
+                }
+                // The exact action must still be the persisted one:
+                // re-fetch and require byte-identical validated detail
+                // (same run/approval/tool/input/hash/status/expiry).
+                // A decision made, consumed, cancelled, expired, or
+                // altered while the dialog was open is never sent.
+                if let Some((shown, expected)) = &prompt.agent_approval {
+                    let fresh = fetch_agent_approval_detail(
+                        &conn,
+                        &shown.run_id,
+                        &shown.approval_id,
+                        expected,
+                    )
+                    .ok_or_else(|| {
+                        "approval details changed during confirmation; decision not sent"
+                            .to_string()
+                    })?;
+                    if fresh != *shown {
+                        return Err(
+                            "approval details changed during confirmation; decision not sent"
+                                .to_string(),
+                        );
+                    }
                 }
                 true
             } else {
@@ -2069,5 +2176,37 @@ mod tests {
         );
         drop(stream);
         let _ = server.join();
+    }
+
+    #[test]
+    fn backend_restart_during_confirmation_invalidates_it() {
+        let conn = |port: u16, secret: &str, owner: &str| BackendConn {
+            port,
+            secret: Arc::from(secret),
+            owner_secret: Arc::from(owner),
+        };
+        let shown = conn(4100, "session-a", "owner-a");
+        assert!(same_backend(&shown, &conn(4100, "session-a", "owner-a")));
+        // Restart: new port and/or fresh secrets -> decision not sent.
+        assert!(!same_backend(&shown, &conn(4200, "session-a", "owner-a")));
+        assert!(!same_backend(&shown, &conn(4100, "session-b", "owner-a")));
+        assert!(!same_backend(&shown, &conn(4100, "session-a", "owner-b")));
+    }
+
+    #[test]
+    fn approval_detail_route_is_not_webview_reachable() {
+        // The exact-action detail endpoint is owner-only and native-only:
+        // the WebView proxy allowlist must never forward it, so frontend
+        // code can neither read it nor bypass the native dialog.
+        assert!(validate_cp_request("GET", "/api/v1/agent-runs/run-1/approvals/appr-1").is_err());
+        assert!(is_native_approval_detail_fetch(
+            "GET",
+            "/api/v1/agent-runs/run-1/approvals/appr-1"
+        ));
+        // Decision routes still pass shape validation (dialog gates them).
+        assert!(
+            validate_cp_request("POST", "/api/v1/agent-runs/run-1/approvals/appr-1/approve")
+                .is_ok()
+        );
     }
 }

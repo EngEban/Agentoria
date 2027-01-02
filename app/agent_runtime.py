@@ -435,6 +435,9 @@ def _redact_plain(value: str) -> str:
         r"(?i)\b(authorization|cookie|set-cookie)(\s*:)[^\n]*", r"\1\2 [redacted]", value
     )
     # Quoted JSON / assignments first, then unquoted assignments.
+    # Redaction is idempotent (already-[redacted] values are left
+    # alone): stored approval inputs are re-normalized on decide/
+    # resume/detail, and mangling them would break the hash binding.
     value = re.sub(
         rf"""(?i)(["']?(?:{_SENSITIVE_KEY})["']?\s*[:=]\s*")([^"]*)(")""",
         r"\1[redacted]\3",
@@ -446,20 +449,20 @@ def _redact_plain(value: str) -> str:
         value,
     )
     value = re.sub(
-        rf"(?i)\b({_SENSITIVE_KEY})\b(\s*[:=]\s*)[^\s,;}}\]]+",
+        rf"(?i)\b({_SENSITIVE_KEY})\b(\s*[:=]\s*)(?!\[redacted\])[^\s,;}}\]]+",
         r"\1\2[redacted]",
         value,
     )
     # Unquoted password/passphrase values may contain spaces; redact to
     # end of line rather than only the first word.
     value = re.sub(
-        r"(?i)\b(passwords?|passwd|passphrase)(\s*[:=]\s*)[^\n]+",
+        r"(?i)\b(passwords?|passwd|passphrase)(\s*[:=]\s*)(?!\[redacted\](?:\s|$))[^\n]+",
         r"\1\2[redacted]",
         value,
     )
     # ``label is <value>`` phrasing for the strongest credential labels.
     value = re.sub(
-        rf"(?i)\b({_SENSITIVE_KEY})\b(\s+is\s+)[^\s,;}}\]]+",
+        rf"(?i)\b({_SENSITIVE_KEY})\b(\s+is\s+)(?!\[redacted\])[^\s,;}}\]]+",
         r"\1\2[redacted]",
         value,
     )
@@ -3188,6 +3191,85 @@ def register_agents(app, factory, auth, get_db) -> None:
         if _canonical_hash({"tool": tool_name, "input": normalized}) != input_hash:
             raise HTTPException(409, "approval_binding_mismatch")
         return {**detail, "normalized_input": normalized}
+
+    @app.get("/api/v1/agent-runs/{rid}/approvals/{aid}")
+    def read_tool_approval_detail(
+        rid: str, aid: str, actor: str = Depends(auth), db: Session = Depends(get_db)
+    ):
+        """Authoritative exact-action detail for native owner confirmation.
+
+        Owner-only and read-only: the native host fetches this with the
+        owner credential it already holds (never exposed to the WebView,
+        and this route is not on the WebView proxy allowlist) so the
+        confirmation dialog shows the persisted approval step itself --
+        exact tool, exact normalized input, input hash, expiry, cost --
+        instead of generic run metadata or anything the frontend claims.
+        The binding (run, approval, tool, normalized input, hash) is
+        revalidated here exactly as decide/resume revalidate it; any
+        mismatch is a 409, never a best-effort rendering. This endpoint
+        decides nothing: approve/reject/resume keep their own checks.
+        """
+        if actor != "owner":
+            raise HTTPException(403, "owner_required")
+        run = db.get(AgentRun, rid)
+        if not run:
+            raise HTTPException(404, "run_not_found")
+        step = db.get(AgentStep, aid)
+        if not step or step.run_id != rid:
+            raise HTTPException(404, "approval_not_found")
+        detail = _validate_approval_step(step, rid)
+        requested_by = detail.get("requested_by")
+        if not isinstance(requested_by, str) or not requested_by:
+            raise HTTPException(409, "approval_binding_mismatch")
+        profile = db.get(AgentProfile, run.agent_id)
+        if not profile or profile.role not in ROLES:
+            raise HTTPException(409, "agent_unavailable")
+        expires_at = _approval_expiry(detail)
+        if expires_at is None:
+            raise HTTPException(409, "approval_binding_mismatch")
+        tool_name = detail["tool"]
+        normalized_input = detail["normalized_input"]
+        if tool_name == "artifact_write":
+            explanation = (
+                "Execute artifact_write: record an artifact proposal named "
+                f"'{normalized_input['name']}' with the exact text shown. "
+                "In Batch 04 this tool records a proposal only; it does not "
+                "write a file. Approving and then resuming also continues "
+                "the agent run with the provider/model shown, which may "
+                "incur further cost."
+            )
+        else:
+            explanation = (
+                f"Execute {tool_name} with the exact normalized input shown. "
+                "Approving and then resuming also continues the agent run "
+                "with the provider/model shown, which may incur further cost."
+            )
+        return {
+            "run_id": run.id,
+            "approval_id": step.id,
+            "agent_role": profile.role,
+            "requesting_actor": redact(requested_by)[:100],
+            "tool": tool_name,
+            "action": detail["action"],
+            "normalized_input": normalized_input,
+            "input_hash": detail["input_hash"],
+            "run_status": run.status,
+            "approval_status": step.status,
+            "classification": run.classification,
+            "target_type": detail["target_type"],
+            "target_id": detail["target_id"],
+            "task_id": run.task_id,
+            "provider": redact(run.provider_name)[:100],
+            "model": redact(run.model)[:100],
+            "expires_at": expires_at.isoformat(),
+            "expired": expires_at <= now(),
+            "cost_reserved": run.cost_reserved,
+            "cost_actual": run.cost_actual,
+            # Unknown actual cost is reported as unknown, never as zero:
+            # a possibly-billed attempt may still settle.
+            "cost_unknown": run.cost_actual is None,
+            "explanation": explanation,
+        }
 
     @app.post("/api/v1/agent-runs/{rid}/approvals/{aid}/approve")
     def approve_tool(
