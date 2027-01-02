@@ -1376,12 +1376,35 @@ while time.time() < end:
     time.sleep(0.05)
 """
 
+_INTERMEDIATE_SCRIPT = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", CHILD, sys.argv[1], sys.argv[2], sys.argv[3]])
+for _ in range(200):
+    try:
+        print(open(sys.argv[1]).read().strip(), flush=True)
+        break
+    except OSError:
+        time.sleep(0.05)
+""".replace("CHILD", repr(_CHILD_SCRIPT))
+
 _PARENT_SCRIPT = """
 import signal, subprocess, sys, time
 mode, ready, heartbeat, ignore_child = sys.argv[1:5]
 sys.stdin.readline()  # gate: containment is attached before any descendant exists
 if mode == "ignore_wait" and hasattr(signal, "SIGTERM"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if mode == "exit_grandchild":
+    # Intermediate child spawns the heartbeat grandchild, reports its
+    # pid, then exits; the leader exits too.  The grandchild's parent
+    # chain is fully broken before termination starts.
+    child = subprocess.Popen(
+        [sys.executable, "-c", INTERMEDIATE, ready, heartbeat, ignore_child],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    print(child.stdout.readline().strip(), flush=True)
+    child.wait()
+    raise SystemExit(0)
 if mode in ("exit", "wait", "ignore_wait"):
     child = subprocess.Popen(
         [sys.executable, "-c", CHILD, ready, heartbeat, ignore_child]
@@ -1403,7 +1426,7 @@ elif mode == "sleep":
     time.sleep(30)
 elif mode == "exit_nochild":
     print("ready", flush=True)
-""".replace("CHILD", repr(_CHILD_SCRIPT))
+""".replace("CHILD", repr(_CHILD_SCRIPT)).replace("INTERMEDIATE", repr(_INTERMEDIATE_SCRIPT))
 
 
 def _pid_working(pid):
@@ -1536,6 +1559,20 @@ def test_terminate_leader_exits_child_ignores_sigterm(tmp_path):
         assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
         # Grace was honoured before force: not an instant false success.
         assert time.monotonic() - started >= 0.4
+        assert not _pid_working(child_pid)
+        _assert_heartbeat_stopped(heartbeat)
+
+
+def test_terminate_orphaned_grandchild_after_chain_breaks(tmp_path):
+    """Leader and intermediate both exit, leaving a working grandchild
+    whose parent chain is broken.  Termination must still kill it and
+    may report success only after it is proven dead; containment must
+    not claim empty while it works (Windows CI run 53318842183)."""
+    with _supervised_parent(tmp_path, "exit_grandchild") as (proc, child_pid, heartbeat):
+        proc.wait(timeout=10)
+        assert _pid_working(child_pid), "grandchild should still be working"
+        assert proc.containment_empty() is not True
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
         assert not _pid_working(child_pid)
         _assert_heartbeat_stopped(heartbeat)
 

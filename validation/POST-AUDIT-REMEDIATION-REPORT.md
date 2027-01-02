@@ -502,3 +502,49 @@ completion claim; exact-count Rust gate; UNVERIFIED labeling).
    run there — including clippy, Rust 53/1 exact count, K3/K2/K1 and the
    Windows Job Object tests — can lift this verdict from BLOCKED to
    READY FOR OWNER REVIEW. Merge remains a separate explicit owner decision.
+
+## 20. Appendix (2027-01-02): first remediation CI run failed on Windows; root fix
+
+History above is preserved as written; this appendix records what
+happened after it. The push and workflow upload in §19 were completed:
+remote remediation head became `21829d6` (snapshot of local `b605c95`),
+the workflow was uploaded through the owner's browser as `734cf64`,
+and Draft PR #4 was opened for CI only (no merge).
+
+CI run `53318842183` on that head: Linux passed completely (329 app
+tests). Windows failed: App tests 3 failed / 324 passed / 2 skipped --
+`test_terminate_leader_exits_child_ignores_sigterm`,
+`test_terminate_parent_and_child_ignore_graceful` and
+`test_terminate_preserves_unrelated_process`, each at
+`assert not _pid_working(child_pid)` after `terminate_tree` had
+returned True. The Checkpoint C Windows termination therefore claimed
+verified success while the descendant kept working: the Job Object
+reported `ActiveProcesses == 0` without the descendant being killed.
+PyInstaller/Frontend/Rust/NSIS steps were skipped as a dependency
+chain and K3/K1 failed for missing binaries; those were not
+independent defects, but the workflow did hide independent gates
+behind the app-test failure, so Integration, Packaging, PyInstaller,
+Frontend, Rust fmt/check/clippy, Rust unit tests and the pinned
+tauri-cli install now run with `if: !cancelled()` (NSIS/K1 remain
+dependent on the sidecars/frontend they truly need). The updated
+workflow again needs owner-browser upload; it is not snapshot-pushed.
+
+Root fix in `app/execution.py` (no test weakened or skipped):
+assignment membership and limits are read back after
+`AssignProcessToJobObject` and fail closed; termination captures
+descendant identities first, then in the force phase terminates the
+union of job-list PIDs, parent-PID tree descendants (orphans still
+point at the dead leader on Windows) and previously observed
+identities, each through a handle whose creation time is verified
+against the captured identity (PID-reuse guard) and waited on until
+signalled, repeated until verified empty. Verification now requires
+the job empty AND no live member of that union; `containment_empty`
+uses the same union, so a leader-exit result can no longer publish
+while a descendant works. Without a verified job the tree is killed
+best-effort but termination still returns False (unknown quarantine).
+A new real-subprocess test covers an orphaned grandchild whose leader
+and intermediate both exited before termination.
+
+Verdict remains BLOCKED until a full Linux + Windows CI run passes on
+the exact new head (including the Windows termination tests, clippy,
+Rust exact count, K3/K2/K1). Nothing was merged; `main` untouched.

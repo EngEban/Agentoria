@@ -585,11 +585,22 @@ class _SupervisedProcess:
     work is dispatched to it (the runner blocks on its stdin envelope,
     which is only written after assignment), so descendants stay in
     the job even after the leader exits, and supervisor death closes
-    the handle and kills the job.  Verification is the job's
-    ``ActiveProcesses`` count reaching zero.  If the job cannot be
-    created/assigned, termination falls back to ``taskkill /T /F`` as
-    best effort but returns False: without the job, descendant death
-    cannot be proven (orphans are unfindable), so the caller must
+    the handle and kills the job.  Membership and limits are read back
+    after assignment.  Termination does not trust the job alone:
+    Windows CI run 53318842183 proved a descendant can still be
+    working while the job reports ``ActiveProcesses == 0`` (the
+    leader was counted, the descendant was not killed), so the force
+    phase terminates the union of (a) every PID in the job's process
+    list, (b) every descendant found by parent-PID tree enumeration
+    (which still finds orphans whose leader already exited), and
+    (c) every descendant identity observed earlier, each killed
+    through a handle whose creation time is verified against the
+    captured identity (PID-reuse guard) and waited on until signalled.
+    Verification requires the job empty AND no live member of that
+    union.  If the job cannot be created/assigned/verified,
+    termination still kills the enumerated tree best-effort but
+    returns False: without the job, an orphan whose parent chain
+    already broke cannot be proven absent, so the caller must
     quarantine as unknown rather than publish a successful cancel.
 
     ``terminate_tree`` returns True only when the containment is
@@ -599,9 +610,11 @@ class _SupervisedProcess:
     __slots__ = (
         "_floor_ticks",
         "_job_handle",
+        "_leader_creation_win",
         "_leader_start",
         "_lock",
         "_pgid",
+        "_seen_win",
         "_verified_empty",
         "proc",
     )
@@ -611,6 +624,11 @@ class _SupervisedProcess:
         self._lock = threading.Lock()
         self._verified_empty = False
         self._job_handle: int | None = None
+        self._leader_creation_win: int | None = None
+        # pid -> creation FILETIME for every Windows descendant/job
+        # member ever observed, so an orphan whose parent chain later
+        # breaks is still tracked by identity, not by lineage alone.
+        self._seen_win: dict[int, int] = {}
         self._pgid: int | None = None
         self._leader_start: int | None = None
         self._floor_ticks: int | None = None
@@ -737,12 +755,310 @@ class _SupervisedProcess:
             # Popen._handle is the process HANDLE on Windows.
             if ok:
                 ok = kernel32.AssignProcessToJobObject(job, int(self.proc._handle))  # noqa: SLF001
+            if ok:
+                # Read membership and limits back: an assignment that
+                # reports success but does not actually contain the
+                # leader (nested-job hierarchy rules) must fail
+                # closed, not become a false containment claim.
+                kernel32.IsProcessInJob.argtypes = [
+                    wintypes.HANDLE,
+                    wintypes.HANDLE,
+                    ctypes.POINTER(wintypes.BOOL),
+                ]
+                in_job = wintypes.BOOL(0)
+                ok = kernel32.IsProcessInJob(
+                    int(self.proc._handle),
+                    job,
+                    ctypes.byref(in_job),  # noqa: SLF001
+                ) and bool(in_job.value)
+            if ok:
+                kernel32.QueryInformationJobObject.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                readback = _ExtendedLimit()
+                ok = kernel32.QueryInformationJobObject(
+                    job, 9, ctypes.byref(readback), ctypes.sizeof(readback), None
+                )
+                flags = readback.BasicLimitInformation.LimitFlags if ok else 0
+                # KILL_ON_JOB_CLOSE present; neither breakaway flavour.
+                ok = bool(flags & 0x00002000) and not (flags & 0x00001800)
             if not ok:
                 kernel32.CloseHandle(job)
                 return
             self._job_handle = int(job)
+            self._leader_creation_win = self._win_creation_time(self.proc.pid)
         except Exception:
             self._job_handle = None
+
+    # -- Windows process identity / enumeration --
+    @staticmethod
+    def _win_kernel32():
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        return kernel32
+
+    @classmethod
+    def _win_creation_time(cls, pid: int) -> int | None:
+        """Process creation FILETIME, or None if it cannot be read."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = cls._win_kernel32()
+
+            class _FileTime(ctypes.Structure):
+                _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+            kernel32.GetProcessTimes.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+            ]
+            # PROCESS_QUERY_LIMITED_INFORMATION
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                creation, exit_t, kernel_t, user_t = (_FileTime() for _ in range(4))
+                if not kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_t),
+                    ctypes.byref(kernel_t),
+                    ctypes.byref(user_t),
+                ):
+                    return None
+                return (int(creation.high) << 32) | int(creation.low)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+
+    @classmethod
+    def _win_alive(cls, pid: int, creation: int | None) -> bool | None:
+        """True: that exact process identity is running.  False: it is
+        gone (or the pid now belongs to a different process).  None:
+        cannot tell (access denied / API failure) -- never guess."""
+        try:
+            import ctypes
+
+            kernel32 = cls._win_kernel32()
+            # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+            handle = kernel32.OpenProcess(0x00101000, False, pid)
+            if not handle:
+                # ERROR_INVALID_PARAMETER: no such pid.  Anything else
+                # (e.g. access denied) is unknown, not proof of death.
+                return False if ctypes.get_last_error() == 87 else None
+            try:
+                if creation is not None:
+                    actual = cls._win_creation_time(pid)
+                    if actual is not None and actual != creation:
+                        return False  # pid reused; our process is gone
+                result = kernel32.WaitForSingleObject(handle, 0)
+                if result == 0:  # WAIT_OBJECT_0: exited
+                    return False
+                if result == 258:  # WAIT_TIMEOUT: still running
+                    return True
+                return None
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+
+    def _win_tree_descendants(self) -> dict[int, int | None] | None:
+        """pid -> creation FILETIME for every descendant of the leader
+        by parent-PID lineage, or None if enumeration failed.
+
+        Windows does not reparent orphans, so a descendant whose
+        leader already exited still points at the leader's pid and is
+        found here.  A member created before the leader cannot be its
+        descendant (parent-pid coincidence after pid reuse) and is
+        excluded when both creation times are known.
+        """
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = self._win_kernel32()
+
+            class _ProcessEntry(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", wintypes.LONG),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            kernel32.Process32FirstW.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_ProcessEntry),
+            ]
+            kernel32.Process32NextW.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_ProcessEntry),
+            ]
+            snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # SNAPPROCESS
+            if not snapshot or int(snapshot) == -1:
+                return None
+            children: dict[int, list[int]] = {}
+            try:
+                entry = _ProcessEntry()
+                entry.dwSize = ctypes.sizeof(entry)
+                if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+                    return None
+                while True:
+                    children.setdefault(int(entry.th32ParentProcessID), []).append(
+                        int(entry.th32ProcessID)
+                    )
+                    entry.dwSize = ctypes.sizeof(entry)
+                    if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                        break
+            finally:
+                kernel32.CloseHandle(snapshot)
+            descendants: dict[int, int | None] = {}
+            queue = list(children.get(self.proc.pid, []))
+            while queue:
+                pid = queue.pop()
+                if pid == self.proc.pid or pid in descendants:
+                    continue
+                creation = self._win_creation_time(pid)
+                if (
+                    creation is not None
+                    and self._leader_creation_win is not None
+                    # 1s of FILETIME slack for clock granularity.
+                    and creation < self._leader_creation_win - 10_000_000
+                ):
+                    continue  # predates the leader: not its descendant
+                descendants[pid] = creation
+                queue.extend(children.get(pid, []))
+            return descendants
+        except Exception:
+            return None
+
+    def _win_job_pids(self) -> list[int] | None:
+        """PIDs currently assigned to the job, or None on failure."""
+        if self._job_handle is None:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = self._win_kernel32()
+            kernel32.QueryInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            capacity = 256
+            for _ in range(6):
+                # JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORDs, then
+                # ULONG_PTR ProcessIdList[capacity].
+                buffer = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+                ok = kernel32.QueryInformationJobObject(
+                    self._job_handle,
+                    3,  # JobObjectBasicProcessIdList
+                    buffer,
+                    ctypes.sizeof(buffer),
+                    None,
+                )
+                if not ok:
+                    return None
+                assigned = int.from_bytes(buffer.raw[0:4], "little")
+                in_list = int.from_bytes(buffer.raw[4:8], "little")
+                if assigned > capacity:
+                    capacity = assigned + 64
+                    continue
+                pids = []
+                offset = 8
+                for _i in range(min(in_list, capacity)):
+                    value = ctypes.c_size_t.from_buffer_copy(
+                        buffer.raw[offset : offset + ctypes.sizeof(ctypes.c_size_t)]
+                    ).value
+                    pids.append(int(value))
+                    offset += ctypes.sizeof(ctypes.c_size_t)
+                return pids
+            return None
+        except Exception:
+            return None
+
+    def _win_live_members(self) -> dict[int, int | None] | None:
+        """Union of live job members, tree descendants and previously
+        observed identities (leader excluded; it is reaped via Popen).
+        None when any enumeration fails: emptiness is then unproven."""
+        job_pids = self._win_job_pids() if self._job_handle is not None else []
+        tree = self._win_tree_descendants()
+        if job_pids is None or tree is None:
+            return None
+        candidates: dict[int, int | None] = dict(tree)
+        for pid in job_pids:
+            if pid != self.proc.pid and pid not in candidates:
+                candidates[pid] = self._win_creation_time(pid)
+        for pid, creation in self._seen_win.items():
+            candidates.setdefault(pid, creation)
+        live: dict[int, int | None] = {}
+        for pid, creation in candidates.items():
+            if creation is not None:
+                self._seen_win[pid] = creation
+            alive = self._win_alive(pid, creation)
+            if alive is None:
+                return None
+            if alive:
+                live[pid] = creation
+        return live
+
+    @classmethod
+    def _win_kill_identity(cls, pid: int, creation: int | None) -> bool:
+        """Terminate one exact process identity through its handle and
+        wait until signalled.  The handle pins the process object, and
+        the creation-time check on that same handle refuses to kill a
+        stranger that reused the pid.  True only when that identity is
+        verified dead."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = cls._win_kernel32()
+            kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            # PROCESS_TERMINATE | SYNCHRONIZE | QUERY_LIMITED
+            handle = kernel32.OpenProcess(0x00101001, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 87
+            try:
+                if creation is not None:
+                    actual = cls._win_creation_time(pid)
+                    if actual is not None and actual != creation:
+                        return True  # our identity is already gone
+                if kernel32.WaitForSingleObject(handle, 0) == 0:
+                    return True
+                if not kernel32.TerminateProcess(handle, 1):
+                    return kernel32.WaitForSingleObject(handle, 0) == 0
+                return kernel32.WaitForSingleObject(handle, 5000) == 0
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
 
     def _job_active_processes(self) -> int | None:
         if self._job_handle is None:
@@ -783,9 +1099,7 @@ class _SupervisedProcess:
         if self._job_handle is not None:
             handle, self._job_handle = self._job_handle, None
             try:
-                import ctypes
-
-                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(handle)
+                self._win_kernel32().CloseHandle(handle)
             except Exception:
                 pass
 
@@ -804,10 +1118,19 @@ class _SupervisedProcess:
         if self._verified_empty:
             return True
         if os.name == "nt":
+            if self._job_handle is None:
+                return None
             active = self._job_active_processes()
             if active is None:
                 return None
-            return active == 0
+            # The job count alone is not proof (CI run 53318842183:
+            # ActiveProcesses reached 0 while a descendant still
+            # worked).  Emptiness also requires no live job member,
+            # tree descendant or previously observed identity.
+            live = self._win_live_members()
+            if live is None:
+                return None
+            return active == 0 and not live
         if self._pgid is None:
             return None
         members = _posix_group_members(self._pgid)
@@ -930,10 +1253,28 @@ class _SupervisedProcess:
         self._reap_leader(timeout=0.2)
         return False
 
+    def _windows_verified_empty(self) -> bool:
+        """Job empty AND no live member of the job/tree/seen union,
+        with the leader reaped.  Any enumeration failure is unproven."""
+        if self._job_active_processes() != 0:
+            return False
+        live = self._win_live_members()
+        if live is None or live:
+            return False
+        return self._empty_containment_verdict()
+
     def _terminate_windows(self, grace_seconds: float, verify_seconds: float) -> bool:
+        # Capture descendant identities before anything dies, so an
+        # orphan whose parent chain breaks during termination stays
+        # tracked by (pid, creation time), not lineage alone.
+        self._win_live_members()
         if self._job_handle is None:
-            # No job: taskkill /T is best effort only.  Orphaned
-            # descendants are unfindable, so this never verifies.
+            # No verified job: kill the enumerated tree best-effort,
+            # but never claim verification -- an orphan whose parent
+            # chain already broke is unfindable without the job.
+            live = self._win_live_members() or {}
+            for pid, creation in live.items():
+                self._win_kill_identity(pid, creation)
             try:
                 subprocess.run(
                     ["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
@@ -948,13 +1289,10 @@ class _SupervisedProcess:
                 pass
             self._reap_leader()
             return False
-        active = self._job_active_processes()
-        if active == 0:
-            return self._empty_containment_verdict()
+        if self._windows_verified_empty():
+            return True
         # Graceful phase: end the leader and give descendants the
         # grace window to exit on their own (pipe EOF / leader exit).
-        # The job still holds any that remain, so this cannot orphan
-        # them out of verification.
         if self.proc.poll() is None:
             try:
                 self.proc.terminate()
@@ -962,28 +1300,40 @@ class _SupervisedProcess:
                 pass
         deadline = time.monotonic() + grace_seconds
         while time.monotonic() < deadline:
-            if self._job_active_processes() == 0:
-                return self._empty_containment_verdict()
+            if self._windows_verified_empty():
+                return True
             time.sleep(0.02)
-        # Force phase: terminate every process in the job, then verify
-        # the job is actually empty; leader death alone proves nothing.
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-            if not kernel32.TerminateJobObject(self._job_handle, 1):
-                return False
-        except Exception:
-            return False
+        # Force phase: TerminateJobObject plus an identity-verified
+        # kill of every live member of the union, repeated because a
+        # member may spawn between enumerations.  CI run 53318842183
+        # proved the job alone can report empty while a descendant
+        # still works, so neither mechanism is trusted by itself and
+        # leader death alone proves nothing.
         deadline = time.monotonic() + verify_seconds
-        while time.monotonic() < deadline:
-            if self._job_active_processes() == 0:
-                return self._empty_containment_verdict()
-            time.sleep(0.02)
-        self._reap_leader(timeout=0.2)
-        return self._job_active_processes() == 0 and self.proc.poll() is not None
+        while True:
+            try:
+                from ctypes import wintypes
+
+                kernel32 = self._win_kernel32()
+                kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+                kernel32.TerminateJobObject(self._job_handle, 1)
+            except Exception:
+                pass
+            live = self._win_live_members()
+            if live:
+                for pid, creation in live.items():
+                    self._win_kill_identity(pid, creation)
+            if self.proc.poll() is None:
+                try:
+                    self.proc.kill()
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            if self._windows_verified_empty():
+                return True
+            if time.monotonic() >= deadline:
+                self._reap_leader(timeout=0.2)
+                return self._windows_verified_empty()
+            time.sleep(0.05)
 
 
 def _spawn_supervised(argv: list[str], **kwargs) -> _SupervisedProcess:
