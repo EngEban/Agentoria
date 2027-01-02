@@ -548,3 +548,33 @@ and intermediate both exited before termination.
 Verdict remains BLOCKED until a full Linux + Windows CI run passes on
 the exact new head (including the Windows termination tests, clippy,
 Rust exact count, K3/K2/K1). Nothing was merged; `main` untouched.
+
+### Second CI run (2027-01-02): termination fix proven; clippy failure
+
+CI run `53324467720` on remote head `bf65687` (snapshot of the
+termination fix): Linux passed completely (330 app tests). On Windows
+the App tests passed (328 passed / 2 skipped), proving the Checkpoint C
+Windows process-tree termination fix on a real Windows runner;
+PyInstaller sidecars, Frontend/npm and K3/K2 also passed. The sole
+first failure was Rust `clippy -D warnings`: a redundant closure at
+`src/main.rs:1674` (`|text, decision| confirm_owner_action(text,
+decision)`), which skipped Rust unit tests and NSIS and failed
+K1/installer upload for the missing bundle -- a dependency chain, not
+independent defects.
+
+Root fix: pass the function item `confirm_owner_action` directly to
+`verify_owner_confirmation` (its `FnOnce(&str, &str) -> bool` bound is
+satisfied by the function item on both cfg branches; no behavior
+change, no lint allowance added). Verified locally before push:
+`cargo fmt --check` clean; `cargo clippy --locked --target
+x86_64-pc-windows-msvc --all-targets -- -D warnings` clean (all
+targets, so no latent clippy warning waits behind the first);
+`cargo check --locked --target x86_64-pc-windows-msvc --all-targets`
+clean. Rust test count from source unchanged: 54 `#[test]` fns
+(14 main + 32 approval_detail + 8 isolation, incl. the cfg(windows)
+adversarial matrix) minus the 1 skipped adversarial test = the CI
+exact-count expectation of 53 passed / 1 filtered remains correct.
+
+Verdict remains BLOCKED until a full Linux + Windows CI run passes on
+the exact new head (including clippy, Rust exact count, NSIS, K1).
+Nothing was merged; `main` untouched.

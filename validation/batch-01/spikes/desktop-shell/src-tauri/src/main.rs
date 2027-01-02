@@ -1671,7 +1671,7 @@ fn control_plane_request(
             verify_owner_confirmation(
                 &prompt,
                 decision,
-                |text, decision| confirm_owner_action(text, decision),
+                confirm_owner_action,
                 || {
                     let current = supervisor
                         .conn()
