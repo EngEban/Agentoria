@@ -291,32 +291,37 @@ jobs:
           # re-invokes itself as `-m app.runner_main`); runtime hook
           # dispatches that shape + the host runner serve protocol;
           # explicit uvicorn impls (no httptools/uvloop in the lock).
+          # Absolute paths only: PyInstaller resolves --add-data /
+          # --paths / entry relative to --specpath, not the cwd, so
+          # '../../alembic' pointed inside spikes/python-sidecars.
+          $repoRoot = (Resolve-Path ../..).Path
+          $batchRoot = (Resolve-Path .).Path
           $binaries = 'spikes/desktop-shell/src-tauri/binaries'
           New-Item -ItemType Directory -Force $binaries | Out-Null
           python -m PyInstaller --onefile --clean --noconfirm `
             --name agentoria-backend-x86_64-pc-windows-msvc `
-            --paths ../.. `
+            --paths "$repoRoot" `
             --hidden-import app.runner_main `
             --hidden-import uvicorn.protocols.http.h11_impl `
             --hidden-import uvicorn.protocols.websockets.websockets_impl `
             --hidden-import uvicorn.loops.asyncio `
-            --add-data "../../alembic;alembic" `
-            --runtime-hook scripts/sidecar_runtime_hook.py `
+            --add-data "$repoRoot/alembic;alembic" `
+            --runtime-hook "$batchRoot/scripts/sidecar_runtime_hook.py" `
             --distpath $binaries `
             --workpath spikes/python-sidecars/build/ci-backend `
             --specpath spikes/python-sidecars/build/ci-backend `
-            ../../app/backend_main.py 2>&1 |
+            "$repoRoot/app/backend_main.py" 2>&1 |
             Tee-Object -FilePath ../../ci-logs/windows/pyinstaller-backend.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m PyInstaller --onefile --clean --noconfirm `
             --name agentoria-runner-x86_64-pc-windows-msvc `
-            --paths ../.. `
+            --paths "$repoRoot" `
             --hidden-import app.runner_main `
-            --runtime-hook scripts/sidecar_runtime_hook.py `
+            --runtime-hook "$batchRoot/scripts/sidecar_runtime_hook.py" `
             --distpath $binaries `
             --workpath spikes/python-sidecars/build/ci-runner `
             --specpath spikes/python-sidecars/build/ci-runner `
-            ../../app/runner_main.py 2>&1 |
+            "$repoRoot/app/runner_main.py" 2>&1 |
             Tee-Object -FilePath ../../ci-logs/windows/pyinstaller-runner.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($exe in @(
@@ -339,6 +344,25 @@ jobs:
             exit 1
           }
           $selfTest | Tee-Object -FilePath ../../ci-logs/windows/runner-self-test.txt
+          # Frozen envelope smoke: the exact path the backend uses in
+          # production (backend exe re-invoked as -m app.runner_main
+          # with a JSON envelope on stdin) must work frozen, not only
+          # from source. Workspace must be <root>/<eid>/<attempt>.
+          $wsRoot = Join-Path $env:RUNNER_TEMP 'agentoria-envelope-smoke'
+          $ws = Join-Path $wsRoot 'exec-smoke/attempt-smoke'
+          New-Item -ItemType Directory -Force $ws | Out-Null
+          $envelope = @{
+            execution_id = 'exec-smoke'; attempt_id = 'attempt-smoke'
+            operation = 'echo'; input_text = 'frozen-envelope-ok'
+            workspace = $ws; timeout_seconds = 30
+          } | ConvertTo-Json -Compress
+          $env:AGENTORIA_WORKSPACE_ROOT = $wsRoot
+          $envelopeOut = $envelope | & "$binaries/agentoria-backend-x86_64-pc-windows-msvc.exe" -m app.runner_main
+          if ($LASTEXITCODE -ne 0 -or $envelopeOut -notmatch 'frozen-envelope-ok') {
+            Write-Error "frozen -m app.runner_main envelope smoke failed: $envelopeOut"
+            exit 1
+          }
+          $envelopeOut | Tee-Object -FilePath ../../ci-logs/windows/runner-envelope-smoke.txt
           'not-json' | & "$binaries/agentoria-backend-x86_64-pc-windows-msvc.exe" --stdio-config 2>&1 |
             Tee-Object -FilePath ../../ci-logs/windows/backend-malformed-config.txt
           if ($LASTEXITCODE -eq 0) {
@@ -399,8 +423,9 @@ jobs:
           # and require the precise passed/failed/filtered numbers,
           # never a substring match ('1 passed' also matches
           # '11 passed', and a filter matching nothing exits 0).
-          # EXPECTED: 18 #[test] fns on Windows (11 main + 7
-          # isolation) minus 1 skipped adversarial = 17 passed,
+          # EXPECTED: 19 #[test] fns on Windows (11 main + 8
+          # isolation, incl. the cfg(windows) adversarial matrix)
+          # minus 1 skipped adversarial = 18 passed,
           # 1 filtered out. Update this count when adding tests.
           cargo test --manifest-path validation/batch-01/spikes/desktop-shell/src-tauri/Cargo.toml --locked --bin agentoria-validation -- --skip isolation::tests::appcontainer_adversarial_matrix 2>&1 |
             Tee-Object -FilePath ci-logs/windows/cargo-unit-tests.log
@@ -416,8 +441,8 @@ jobs:
           $filtered = ($summaries | ForEach-Object { [int]$_.Groups[4].Value } | Measure-Object -Sum).Sum
           "rust unit tests: passed=$passed failed=$failed filtered=$filtered" |
             Tee-Object -FilePath ci-logs/windows/cargo-unit-tests-count.txt
-          if ($passed -ne 17 -or $failed -ne 0 -or $filtered -ne 1) {
-            Write-Error "Exact Rust unit-test count mismatch: passed=$passed (want 17) failed=$failed (want 0) filtered=$filtered (want 1)"
+          if ($passed -ne 18 -or $failed -ne 0 -or $filtered -ne 1) {
+            Write-Error "Exact Rust unit-test count mismatch: passed=$passed (want 18) failed=$failed (want 0) filtered=$filtered (want 1)"
             exit 1
           }
 
@@ -444,8 +469,8 @@ jobs:
             Tee-Object -FilePath ../../../../ci-logs/windows/tauri-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installers = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*.exe')
-          if ($installers.Count -eq 0) {
-            Write-Error 'NSIS installer not found under src-tauri/target/release/bundle/nsis/'
+          if ($installers.Count -ne 1) {
+            Write-Error "Expected exactly 1 NSIS installer, found $($installers.Count)"
             exit 1
           }
           $installers | ForEach-Object {
@@ -453,6 +478,7 @@ jobs:
           } | Tee-Object -FilePath ../../../../ci-logs/windows/installer.sha256.txt
 
       - name: AppContainer adversarial tests (K3)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -481,24 +507,35 @@ jobs:
           }
 
       - name: WebView2 runtime presence (K2)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $keys = @('HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
                     'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}')
           $found = $keys | Where-Object { Test-Path $_ }
           "webview2_registry=$found" | Tee-Object -FilePath ci-logs/windows/webview2.txt
-          if (-not $found) { Write-Warning 'WebView2 runtime not detected; downloadBootstrapper strategy configured in tauri.conf.json' }
+          if (-not $found) {
+            Write-Error 'K2: WebView2 runtime not detected on this runner; presence gate failed (missing-runtime clean-machine behavior remains UNVERIFIED)'
+            exit 1
+          }
 
       - name: Installer lifecycle test (K1)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $installer = (Get-ChildItem 'validation/batch-01/spikes/desktop-shell/src-tauri/target/release/bundle/nsis/*.exe' | Select-Object -First 1).FullName
+          $installers = @(Get-ChildItem 'validation/batch-01/spikes/desktop-shell/src-tauri/target/release/bundle/nsis/*.exe')
+          if ($installers.Count -ne 1) {
+            Write-Error "K1: expected exactly 1 NSIS installer, found $($installers.Count)"
+            exit 1
+          }
+          $installer = $installers[0].FullName
           ./validation/batch-01/scripts/windows_installer_lifecycle.ps1 -Installer $installer -EvidenceDir ci-logs/windows/installer-lifecycle 2>&1 |
             Tee-Object -FilePath ci-logs/windows/installer-lifecycle.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows NSIS installer
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-nsis-installer
