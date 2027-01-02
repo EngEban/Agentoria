@@ -2,8 +2,10 @@
 execution.run approvals), lease/fencing races, runner identity, runner
 process, workspace/artifacts, cancellation, recovery, security."""
 
+import contextlib
 import io
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -1349,3 +1351,405 @@ def test_timeline_orders_by_audit_seq(client, tmp_path):
     types = [item["event_type"] for item in timeline["items"]]
     assert types.index("ExecutionAuthorized") < types.index("ExecutionClaimed")
     assert types.index("ExecutionClaimed") < types.index("AttemptResultPublished")
+
+
+# ---- Checkpoint C: verified termination of the whole containment ----
+#
+# Adversarial real-subprocess tests.  The regression: POSIX sent
+# SIGTERM to the process group but verified only the leader, so a
+# leader that exited at once while a descendant ignored SIGTERM was
+# reported terminated while the descendant kept working.  Windows
+# equivalent: descendants must die with the Job Object even after the
+# leader exits (exercised in Windows CI; the same tests run there).
+# Every helper force-cleans its whole tree in finally, pass or fail.
+
+_CHILD_SCRIPT = """
+import os, signal, sys, time
+if sys.argv[3] == "1" and hasattr(signal, "SIGTERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], "w") as fh:
+    fh.write(str(os.getpid()))
+end = time.time() + 30
+while time.time() < end:
+    with open(sys.argv[2], "a") as fh:
+        fh.write("x")
+    time.sleep(0.05)
+"""
+
+_PARENT_SCRIPT = """
+import signal, subprocess, sys, time
+mode, ready, heartbeat, ignore_child = sys.argv[1:5]
+sys.stdin.readline()  # gate: containment is attached before any descendant exists
+if mode == "ignore_wait" and hasattr(signal, "SIGTERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if mode in ("exit", "wait", "ignore_wait"):
+    child = subprocess.Popen(
+        [sys.executable, "-c", CHILD, ready, heartbeat, ignore_child]
+    )
+    for _ in range(200):
+        try:
+            with open(ready) as fh:
+                print(fh.read().strip(), flush=True)
+            break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        raise SystemExit("child never became ready")
+    if mode == "exit":
+        raise SystemExit(0)
+    child.wait()
+elif mode == "sleep":
+    print("ready", flush=True)
+    time.sleep(30)
+elif mode == "exit_nochild":
+    print("ready", flush=True)
+""".replace("CHILD", repr(_CHILD_SCRIPT))
+
+
+def _pid_working(pid):
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            state = fh.read().rsplit(b")", 1)[1].split()[0].decode()
+        return state not in ("Z", "X", "x")
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        return True
+
+
+def _force_kill_pid(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
+    else:
+        for target in (pid,):
+            try:
+                os.killpg(target, 9)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                os.kill(target, 9)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+def _force_cleanup(proc, child_pid=None):
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            capture_output=True,
+            timeout=10,
+        )
+        if child_pid:
+            subprocess.run(
+                ["taskkill", "/PID", str(child_pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+            )
+    else:
+        for pid in (child_pid, proc.pid):
+            if pid:
+                try:
+                    os.killpg(pid, 9)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    os.kill(pid, 9)
+                except (ProcessLookupError, PermissionError):
+                    pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    proc.close()
+
+
+@contextlib.contextmanager
+def _supervised_parent(tmp_path, mode, ignore_child=True):
+    from app.execution import _spawn_supervised
+
+    ready = tmp_path / "child-ready.txt"
+    heartbeat = tmp_path / "child-heartbeat.txt"
+    proc = _spawn_supervised(
+        [
+            sys.executable,
+            "-c",
+            _PARENT_SCRIPT,
+            mode,
+            str(ready),
+            str(heartbeat),
+            "1" if ignore_child else "0",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    child_pid = None
+    try:
+        proc.stdin.write("go\n")
+        proc.stdin.flush()
+        line = {}
+
+        def _readline():
+            line["value"] = proc.stdout.readline().strip()
+
+        reader = threading.Thread(target=_readline, daemon=True)
+        reader.start()
+        reader.join(timeout=10)
+        assert line.get("value"), "supervised parent never reported readiness"
+        if line["value"].isdigit():
+            child_pid = int(line["value"])
+        yield proc, child_pid, heartbeat
+    finally:
+        _force_cleanup(proc, child_pid)
+
+
+def _assert_heartbeat_stopped(heartbeat):
+    size = heartbeat.stat().st_size if heartbeat.exists() else 0
+    time.sleep(0.4)
+    assert (heartbeat.stat().st_size if heartbeat.exists() else 0) == size
+
+
+def test_terminate_leader_exits_child_ignores_sigterm(tmp_path):
+    """The Checkpoint C regression, both platforms: leader exits at
+    once, descendant ignores the graceful signal (POSIX) / outlives
+    the leader (Windows job).  Success may return only after the
+    descendant is proven dead, and the descendant must not keep
+    working afterwards."""
+    with _supervised_parent(tmp_path, "exit") as (proc, child_pid, heartbeat):
+        proc.wait(timeout=10)  # leader gone before termination starts
+        assert _pid_working(child_pid), "descendant should still be working"
+        started = time.monotonic()
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+        # Grace was honoured before force: not an instant false success.
+        assert time.monotonic() - started >= 0.4
+        assert not _pid_working(child_pid)
+        _assert_heartbeat_stopped(heartbeat)
+
+
+def test_terminate_no_child_and_repeated(tmp_path):
+    with _supervised_parent(tmp_path, "sleep") as (proc, child_pid, _hb):
+        assert child_pid is None
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+        assert proc.poll() is not None
+        # Repeated termination is idempotent and stays verified.
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+        assert proc.terminate_tree() is True
+
+
+def test_terminate_parent_already_exited_no_child(tmp_path):
+    with _supervised_parent(tmp_path, "exit_nochild") as (proc, _pid, _hb):
+        proc.wait(timeout=10)
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+
+
+def test_terminate_parent_and_child_ignore_graceful(tmp_path):
+    with _supervised_parent(tmp_path, "ignore_wait") as (proc, child_pid, heartbeat):
+        assert _pid_working(proc.pid) and _pid_working(child_pid)
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+        assert proc.poll() is not None
+        assert not _pid_working(child_pid)
+        _assert_heartbeat_stopped(heartbeat)
+
+
+def test_terminate_race_with_natural_exit(tmp_path):
+    for _ in range(5):
+        with _supervised_parent(tmp_path, "exit_nochild") as (proc, _pid, _hb):
+            # Terminate possibly before, during, or after natural exit:
+            # never an exception, never a false claim.
+            assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+            assert proc.poll() is not None
+
+
+def test_terminate_preserves_unrelated_process(tmp_path):
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=(os.name != "nt"),
+    )
+    try:
+        with _supervised_parent(tmp_path, "wait") as (proc, child_pid, _hb):
+            assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+            assert not _pid_working(child_pid)
+            assert unrelated.poll() is None, "unrelated process must be preserved"
+    finally:
+        unrelated.kill()
+        unrelated.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal permission race")
+def test_terminate_permission_error_is_not_verified(tmp_path, monkeypatch):
+    """If the group cannot be signalled, termination must return
+    False (unknown quarantine upstream), never a false success --
+    and the descendant is honestly still working at that point."""
+    with _supervised_parent(tmp_path, "wait") as (proc, child_pid, _hb):
+
+        def denied(pgid, sig):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(os, "killpg", denied)
+        try:
+            assert proc.terminate_tree(grace_seconds=0.3, verify_seconds=0.6) is False
+            assert _pid_working(child_pid)
+        finally:
+            monkeypatch.undo()
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+        assert not _pid_working(child_pid)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pgid identity guard")
+def test_terminate_never_signals_reused_or_foreign_group(tmp_path, monkeypatch):
+    """A group whose leader start-time differs (reused pgid) or which
+    contains a member predating this execution is not ours: refuse
+    to signal it and return False instead of killing strangers."""
+    import app.execution as execution_module
+
+    with _supervised_parent(tmp_path, "sleep") as (proc, _pid, _hb):
+        if proc._leader_start is None or proc._floor_ticks is None:
+            pytest.skip("no /proc start-time identity on this platform")
+        signalled = []
+        monkeypatch.setattr(os, "killpg", lambda pgid, sig: signalled.append((pgid, sig)))
+        try:
+            monkeypatch.setattr(
+                execution_module,
+                "_posix_group_members",
+                lambda pgid: [(proc.pid, "S", proc._leader_start + 10**7)],
+            )
+            assert proc.terminate_tree(grace_seconds=0.2, verify_seconds=0.2) is False
+            monkeypatch.setattr(
+                execution_module,
+                "_posix_group_members",
+                lambda pgid: [(proc.pid + 10**6, "S", 1)],
+            )
+            assert proc.terminate_tree(grace_seconds=0.2, verify_seconds=0.2) is False
+            assert signalled == [], "foreign/reused group must never be signalled"
+        finally:
+            monkeypatch.undo()
+        assert proc.terminate_tree(grace_seconds=0.4, verify_seconds=5) is True
+
+
+def _descendant_runner_script(tmp_path, *, sleep_after):
+    ready = tmp_path / "runner-child-ready.txt"
+    heartbeat = tmp_path / "runner-child-heartbeat.txt"
+    script = f"""
+import json, subprocess, sys, time
+sys.stdin.read()  # envelope: containment attached before this returns
+child = subprocess.Popen(
+    [sys.executable, "-c", {_CHILD_SCRIPT!r}, {str(ready)!r}, {str(heartbeat)!r}, "1"]
+)
+for _ in range(200):
+    try:
+        open({str(ready)!r}).read()
+        break
+    except OSError:
+        time.sleep(0.05)
+{"time.sleep(60)" if sleep_after else "print(json.dumps({'ok': True, 'output': 'done'}), flush=True)"}
+"""
+    return script, ready, heartbeat
+
+
+def _patch_runner(monkeypatch, script):
+    import app.execution as execution_module
+
+    original_popen = execution_module.subprocess.Popen
+
+    def fake_popen(argv, **kwargs):
+        return original_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(execution_module.subprocess, "Popen", fake_popen)
+
+
+def test_run_does_not_publish_success_with_descendant_active(client, tmp_path, monkeypatch):
+    """Leader exits claiming success while its descendant keeps
+    working: no terminal success may publish; the descendant is
+    terminated and verified, and the attempt fails honestly."""
+    script, ready, heartbeat = _descendant_runner_script(tmp_path, sleep_after=False)
+    _patch_runner(monkeypatch, script)
+    t = ready_task(client)
+    e = make_execution(client, t["id"], op="noop", timeout_seconds=30)
+    child_pid = None
+    try:
+        r = client.post(f"/api/v1/executions/{e['id']}/run", json={}, headers=H)
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "failed"
+        detail = client.get(f"/api/v1/executions/{e['id']}", headers=H).json()
+        assert detail["attempts"][0]["status"] == "failed"
+        assert detail["attempts"][0]["error_class"] == "descendant_left_running"
+        child_pid = int(ready.read_text().strip())
+        assert not _pid_working(child_pid)
+        _assert_heartbeat_stopped(heartbeat)
+    finally:
+        if child_pid and _pid_working(child_pid):
+            _force_kill_pid(child_pid)
+
+
+def test_run_timeout_terminates_descendant(client, tmp_path, monkeypatch):
+    """Timeout while a descendant is active: timed_out publishes only
+    after the whole containment is verified empty."""
+    script, ready, heartbeat = _descendant_runner_script(tmp_path, sleep_after=True)
+    _patch_runner(monkeypatch, script)
+    t = ready_task(client)
+    e = make_execution(client, t["id"], op="sleep", timeout_seconds=1)
+    child_pid = None
+    try:
+        r = client.post(f"/api/v1/executions/{e['id']}/run", json={}, headers=H)
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "failed"
+        detail = client.get(f"/api/v1/executions/{e['id']}", headers=H).json()
+        assert detail["attempts"][0]["status"] == "timed_out"
+        child_pid = int(ready.read_text().strip())
+        assert not _pid_working(child_pid)
+        _assert_heartbeat_stopped(heartbeat)
+    finally:
+        if child_pid and _pid_working(child_pid):
+            _force_kill_pid(child_pid)
+
+
+def test_cancel_terminates_descendant_and_verifies(client, tmp_path, monkeypatch):
+    """Cancel with a SIGTERM-ignoring descendant: cancelled (not
+    unknown, not false-cancelled) only with the descendant proven
+    dead; repeated cancel stays cancelled."""
+    script, ready, heartbeat = _descendant_runner_script(tmp_path, sleep_after=True)
+    _patch_runner(monkeypatch, script)
+    t = ready_task(client)
+    e = make_execution(client, t["id"], op="sleep", timeout_seconds=60)
+    result = {}
+    child_pid = None
+    run_thread = threading.Thread(
+        target=lambda: result.setdefault(
+            "run", client.post(f"/api/v1/executions/{e['id']}/run", json={}, headers=H)
+        )
+    )
+    run_thread.start()
+    try:
+        for _ in range(200):
+            if ready.exists() and ready.read_text().strip():
+                break
+            time.sleep(0.05)
+        child_pid = int(ready.read_text().strip())
+        assert _pid_working(child_pid)
+        r = client.post(f"/api/v1/executions/{e['id']}/cancel", headers=H)
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "cancelled"
+        assert not _pid_working(child_pid)
+        _assert_heartbeat_stopped(heartbeat)
+        r2 = client.post(f"/api/v1/executions/{e['id']}/cancel", headers=H)
+        assert r2.json()["status"] == "cancelled"
+    finally:
+        run_thread.join(timeout=15)
+        if child_pid and _pid_working(child_pid):
+            _force_kill_pid(child_pid)
+    assert not run_thread.is_alive()

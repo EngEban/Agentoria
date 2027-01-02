@@ -450,35 +450,551 @@ def _publish_artifact_file(workspace: Path, attempt_id: str, text_value: str) ->
     return {"path": str(dest.resolve()), "sha256": digest, "size": len(data)}
 
 
-def _terminate_tree(proc: subprocess.Popen) -> bool:
-    """Terminate the process tree; True only when death is verified."""
-    if proc.poll() is not None:
-        return True
+TERMINATE_GRACE_SECONDS = 2.0
+TERMINATE_VERIFY_SECONDS = 5.0
+
+
+def _proc_stat(pid: int) -> tuple[str, int, int] | None:
+    """(state, pgrp, start_ticks) from /proc, or None if unavailable.
+
+    A vanished pid and an unreadable stat both yield None; callers that
+    need proof must treat that as unknown, never as death.
+    """
     try:
-        if os.name == "nt":
-            result = subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                timeout=10,
-            )
-            if result.returncode != 0 and proc.poll() is None:
-                proc.kill()
-        else:
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    # comm may contain spaces/parens; fields after the last ')' are
+    # state(3) ppid(4) pgrp(5) ... starttime(22).
+    try:
+        fields = raw.rsplit(b")", 1)[1].split()
+        return fields[0].decode(), int(fields[2]), int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+_HIDEPID: bool | None = None
+
+
+def _hidepid_enabled() -> bool:
+    global _HIDEPID
+    if _HIDEPID is None:
+        _HIDEPID = False
         try:
-            proc.kill()
-        except ProcessLookupError:
+            with open("/proc/mounts") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[2] == "proc" and "hidepid=" in parts[3]:
+                        _HIDEPID = not parts[3].split("hidepid=")[1].startswith("0")
+        except OSError:
             pass
+    return _HIDEPID
+
+
+def _posix_group_members(pgid: int) -> list[tuple[int, str, int]] | None:
+    """Live (non-zombie) members of a process group.
+
+    Returns a list of (pid, state, start_ticks), ``[]`` when the group
+    provably has no working member, or None when membership cannot be
+    enumerated reliably (permission/hidepid discrepancy, probe-only
+    platform with a live group).  Zombies are not working processes
+    and do not block verification.  Without /proc, existence is probed
+    with signal 0 and a live group is reported as a sentinel member
+    with pid -1 (identity checks are then impossible, so the caller
+    relies on the pgid captured at spawn).
+    """
+    if os.path.isdir("/proc"):
+        members: list[tuple[int, str, int]] = []
+        saw_any = False
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return None
+        for name in entries:
+            if not name.isdigit():
+                continue
+            stat = _proc_stat(int(name))
+            if stat is None:
+                continue  # vanished mid-scan: that process is gone
+            state, pgrp, start = stat
+            if pgrp != pgid:
+                continue
+            saw_any = True
+            if state not in ("Z", "X", "x"):
+                members.append((int(name), state, start))
+        if not members and (not saw_any or _hidepid_enabled()):
+            # Enumeration says empty; cross-check with a signal-0
+            # probe so a hidepid blind spot (a setuid descendant
+            # invisible in /proc) cannot fake proof.  A probe that
+            # still sees the group means unknown, not empty: it may
+            # be an unreaped zombie or a hidden working member.
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return []
+            except PermissionError:
+                return None
+            return None  # probe sees a group enumeration cannot prove empty
+        return members
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-    return proc.poll() is not None
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return []
+    except PermissionError:
+        return None
+    return [(-1, "?", 0)]
+
+
+class _SupervisedProcess:
+    """A spawned process plus the containment identity captured at spawn.
+
+    Termination is verified against the whole containment, never the
+    leader alone: a leader that exits quickly while a descendant
+    ignores the graceful signal must not produce a false "terminated".
+
+    POSIX: the child is a session/group leader (``start_new_session``),
+    so its pgid is captured at spawn and remains addressable after the
+    leader exits.  The leader's /proc start-time (and a spawn-time
+    floor) guard against signalling a reused pgid: a group whose
+    leader pid now has a different start-time, or which contains a
+    member older than this execution, is treated as compromised and
+    is never signalled.  LIMIT: a process group is not an OS sandbox.
+    A descendant that deliberately leaves the group (``setsid`` /
+    ``setpgid``) escapes this guarantee entirely; only a real sandbox
+    (cgroup/namespace/AppContainer) could contain it, and none is
+    claimed here.
+
+    Windows: the child is assigned to a dedicated Job Object with
+    ``KILL_ON_JOB_CLOSE`` and without breakaway permission before any
+    work is dispatched to it (the runner blocks on its stdin envelope,
+    which is only written after assignment), so descendants stay in
+    the job even after the leader exits, and supervisor death closes
+    the handle and kills the job.  Verification is the job's
+    ``ActiveProcesses`` count reaching zero.  If the job cannot be
+    created/assigned, termination falls back to ``taskkill /T /F`` as
+    best effort but returns False: without the job, descendant death
+    cannot be proven (orphans are unfindable), so the caller must
+    quarantine as unknown rather than publish a successful cancel.
+
+    ``terminate_tree`` returns True only when the containment is
+    verified empty of working processes and the leader is reaped.
+    """
+
+    __slots__ = (
+        "_floor_ticks",
+        "_job_handle",
+        "_leader_start",
+        "_lock",
+        "_pgid",
+        "_verified_empty",
+        "proc",
+    )
+
+    def __init__(self, proc: subprocess.Popen, *, trusted_group: bool = False) -> None:
+        self.proc = proc
+        self._lock = threading.Lock()
+        self._verified_empty = False
+        self._job_handle: int | None = None
+        self._pgid: int | None = None
+        self._leader_start: int | None = None
+        self._floor_ticks: int | None = None
+        if os.name == "nt":
+            self._attach_job()
+        else:
+            if trusted_group:
+                # Spawned with start_new_session: pgid == pid by
+                # construction, even if the leader already exited.
+                self._pgid = proc.pid
+            else:
+                try:
+                    if os.getpgid(proc.pid) == proc.pid:
+                        self._pgid = proc.pid
+                except (ProcessLookupError, PermissionError):
+                    self._pgid = None
+            stat = _proc_stat(proc.pid)
+            if stat is not None:
+                self._leader_start = stat[2]
+            try:
+                with open("/proc/uptime") as fh:
+                    uptime = float(fh.read().split()[0])
+                ticks = os.sysconf("SC_CLK_TCK")
+                # Members of this execution cannot predate spawn; allow
+                # a small epsilon for wrap-up delay after Popen.
+                self._floor_ticks = int(uptime * ticks) - 2 * ticks
+            except (OSError, ValueError, IndexError):
+                self._floor_ticks = None
+
+    # -- delegation to the wrapped Popen --
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self.proc.returncode
+
+    @property
+    def stdin(self):
+        return self.proc.stdin
+
+    @property
+    def stdout(self):
+        return self.proc.stdout
+
+    @property
+    def stderr(self):
+        return self.proc.stderr
+
+    def poll(self) -> int | None:
+        return self.proc.poll()
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.proc.wait(timeout=timeout)
+
+    # -- Windows Job Object --
+    def _attach_job(self) -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            class _BasicLimit(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    (name, ctypes.c_ulonglong)
+                    for name in (
+                        "ReadOperationCount",
+                        "WriteOperationCount",
+                        "OtherOperationCount",
+                        "ReadTransferCount",
+                        "WriteTransferCount",
+                        "OtherTransferCount",
+                    )
+                ]
+
+            class _ExtendedLimit(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimit),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _ExtendedLimit()
+            # KILL_ON_JOB_CLOSE; deliberately no BREAKAWAY_OK, so a
+            # descendant cannot leave the job by request.
+            info.BasicLimitInformation.LimitFlags = 0x00002000
+            ok = kernel32.SetInformationJobObject(
+                job,
+                9,
+                ctypes.byref(info),
+                ctypes.sizeof(info),  # ExtendedLimitInformation
+            )
+            # Popen._handle is the process HANDLE on Windows.
+            if ok:
+                ok = kernel32.AssignProcessToJobObject(job, int(self.proc._handle))  # noqa: SLF001
+            if not ok:
+                kernel32.CloseHandle(job)
+                return
+            self._job_handle = int(job)
+        except Exception:
+            self._job_handle = None
+
+    def _job_active_processes(self) -> int | None:
+        if self._job_handle is None:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _BasicAccounting(ctypes.Structure):
+                _fields_ = [
+                    ("TotalUserTime", ctypes.c_longlong),
+                    ("TotalKernelTime", ctypes.c_longlong),
+                    ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                    ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                    ("TotalPageFaultCount", wintypes.DWORD),
+                    ("TotalProcesses", wintypes.DWORD),
+                    ("ActiveProcesses", wintypes.DWORD),
+                    ("TotalTerminatedProcesses", wintypes.DWORD),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.QueryInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            info = _BasicAccounting()
+            ok = kernel32.QueryInformationJobObject(
+                self._job_handle, 1, ctypes.byref(info), ctypes.sizeof(info), None
+            )
+            return int(info.ActiveProcesses) if ok else None
+        except Exception:
+            return None
+
+    def _close_job(self) -> None:
+        if self._job_handle is not None:
+            handle, self._job_handle = self._job_handle, None
+            try:
+                import ctypes
+
+                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(handle)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Release containment.  On Windows closing the job handle
+        kills any still-active member (KILL_ON_JOB_CLOSE), which is
+        the safe abandonment path; it does not retroactively verify
+        termination, so a prior False stays False."""
+        with self._lock:
+            self._close_job()
+
+    # -- containment state --
+    def containment_empty(self) -> bool | None:
+        """True: provably no working descendant/leader.  False: some
+        working member remains.  None: cannot prove either way."""
+        if self._verified_empty:
+            return True
+        if os.name == "nt":
+            active = self._job_active_processes()
+            if active is None:
+                return None
+            return active == 0
+        if self._pgid is None:
+            return None
+        members = _posix_group_members(self._pgid)
+        if members is None:
+            return None
+        return not members
+
+    def _identity_compromised(self, members: list[tuple[int, str, int]]) -> bool:
+        for pid, _state, start in members:
+            if pid == -1:
+                continue  # probe-only platform: no identity evidence
+            if pid == self._pgid and self._leader_start is not None:
+                if start != self._leader_start:
+                    return True  # pgid reused by a new leader
+            elif self._floor_ticks is not None and start < self._floor_ticks:
+                return True  # member predates this execution
+        return False
+
+    def terminate_tree(
+        self,
+        grace_seconds: float = TERMINATE_GRACE_SECONDS,
+        verify_seconds: float = TERMINATE_VERIFY_SECONDS,
+    ) -> bool:
+        """Graceful first, then force; True only on verified emptiness
+        of the whole containment (leader reaped, no working member)."""
+        with self._lock:
+            if self._verified_empty and self.proc.poll() is not None:
+                return True
+            verified = (
+                self._terminate_windows(grace_seconds, verify_seconds)
+                if os.name == "nt"
+                else self._terminate_posix(grace_seconds, verify_seconds)
+            )
+            if verified:
+                self._verified_empty = True
+                self._close_job()
+            return verified
+
+    def _reap_leader(self, timeout: float = 1.0) -> bool:
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        return self.proc.poll() is not None
+
+    def _empty_containment_verdict(self) -> bool:
+        """Containment is empty; verified only if the leader is also
+        dead.  A live leader outside an empty containment escaped it
+        (deliberate setsid / job breakaway): kill it best-effort and
+        refuse verification, since its descendants are unaccounted."""
+        if self._reap_leader():
+            return True
+        try:
+            self.proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        self._reap_leader()
+        return False
+
+    def _terminate_posix(self, grace_seconds: float, verify_seconds: float) -> bool:
+        if self._pgid is None:
+            # No trustworthy group identity (not a group leader, or
+            # already gone before capture): signalling by pid could
+            # hit an unrelated group.  Kill only our direct child and
+            # refuse to claim descendant verification.
+            try:
+                self.proc.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+            self._reap_leader()
+            return False
+        pgid = self._pgid
+        for sig, budget in ((signal.SIGTERM, grace_seconds), (signal.SIGKILL, verify_seconds)):
+            members = _posix_group_members(pgid)
+            if members is not None and not members:
+                return self._empty_containment_verdict()
+            if members is not None and self._identity_compromised(members):
+                return False  # never signal a group that is not ours
+            permission_denied = False
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                members = _posix_group_members(pgid)
+                if members is not None and not members:
+                    return self._empty_containment_verdict()
+                if members is not None and self._identity_compromised(members):
+                    return False
+            except PermissionError:
+                # Some member cannot be signalled by us (e.g. setuid
+                # descendant).  Others may still exit; keep polling,
+                # but emptiness must be proven, not assumed.
+                permission_denied = True
+            deadline = time.monotonic() + budget
+            next_force = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                members = _posix_group_members(pgid)
+                if members is not None and not members:
+                    return self._empty_containment_verdict()
+                if members is not None and self._identity_compromised(members):
+                    return False
+                if sig == signal.SIGKILL and time.monotonic() >= next_force:
+                    # A member may have forked between signals; the
+                    # group signal reaches newcomers still in-group.
+                    next_force = time.monotonic() + 0.5
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        permission_denied = True
+                time.sleep(0.02)
+            if permission_denied:
+                members = _posix_group_members(pgid)
+                if members is None or members:
+                    # Cannot signal and cannot prove emptiness.
+                    if sig == signal.SIGKILL:
+                        self._reap_leader(timeout=0.2)
+                        return False
+        members = _posix_group_members(pgid)
+        if members is not None and not members:
+            return self._empty_containment_verdict()
+        self._reap_leader(timeout=0.2)
+        return False
+
+    def _terminate_windows(self, grace_seconds: float, verify_seconds: float) -> bool:
+        if self._job_handle is None:
+            # No job: taskkill /T is best effort only.  Orphaned
+            # descendants are unfindable, so this never verifies.
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                self.proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            self._reap_leader()
+            return False
+        active = self._job_active_processes()
+        if active == 0:
+            return self._empty_containment_verdict()
+        # Graceful phase: end the leader and give descendants the
+        # grace window to exit on their own (pipe EOF / leader exit).
+        # The job still holds any that remain, so this cannot orphan
+        # them out of verification.
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline:
+            if self._job_active_processes() == 0:
+                return self._empty_containment_verdict()
+            time.sleep(0.02)
+        # Force phase: terminate every process in the job, then verify
+        # the job is actually empty; leader death alone proves nothing.
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            if not kernel32.TerminateJobObject(self._job_handle, 1):
+                return False
+        except Exception:
+            return False
+        deadline = time.monotonic() + verify_seconds
+        while time.monotonic() < deadline:
+            if self._job_active_processes() == 0:
+                return self._empty_containment_verdict()
+            time.sleep(0.02)
+        self._reap_leader(timeout=0.2)
+        return self._job_active_processes() == 0 and self.proc.poll() is not None
+
+
+def _spawn_supervised(argv: list[str], **kwargs) -> _SupervisedProcess:
+    """Spawn with containment identity captured before work is sent.
+
+    POSIX forces a new session (pgid == pid).  Windows assigns the
+    Job Object inside the wrapper constructor; callers must not
+    dispatch work (the stdin envelope) until this returns.
+    """
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(argv, **kwargs)
+    return _SupervisedProcess(proc, trusted_group=True)
+
+
+def _terminate_tree(proc) -> bool:
+    """Terminate the whole containment; True only when verified empty.
+
+    A raw Popen not spawned via _spawn_supervised has no captured
+    containment identity: on POSIX it is only trusted if it is still
+    a group leader, and on Windows it has no Job Object, so
+    verification will refuse (False) rather than guess.
+    """
+    if isinstance(proc, _SupervisedProcess):
+        return proc.terminate_tree()
+    return _SupervisedProcess(proc).terminate_tree()
 
 
 def _conditional(db, model, conditions, values) -> int:
@@ -564,7 +1080,7 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
 
         def __init__(self) -> None:
             self.attempt_id: str | None = None
-            self.proc: subprocess.Popen | None = None
+            self.proc: _SupervisedProcess | None = None
             self.resolved = threading.Event()
 
     running: dict[str, set[_LocalRun]] = {}
@@ -1444,12 +1960,11 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                 proc = candidate.proc
                 if proc is None:
                     return True  # spawn aborted/failed: nothing ran
-                _terminate_tree(proc)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                return proc.poll() is not None
+                # Verified against the whole containment (process
+                # group / Job Object), not the leader alone: a leader
+                # that exited while a descendant ignores the graceful
+                # signal is not a verified termination.
+                return _terminate_tree(proc)
             pending = [
                 entry
                 for entry in entries
@@ -1647,14 +2162,16 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                 raise HTTPException(409, "execution_not_running")
             db.rollback()  # do not hold a read snapshot across spawn
             try:
-                proc = subprocess.Popen(
+                # Containment identity (POSIX process group / Windows
+                # Job Object) is captured inside _spawn_supervised,
+                # before the envelope below dispatches any work.
+                proc = _spawn_supervised(
                     [sys.executable, "-s", "-m", "app.runner_main"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     env=env,
                     cwd=str(Path(__file__).resolve().parent.parent),
-                    start_new_session=(os.name != "nt"),
                 )
             except OSError:
                 # Spawn failure is a published failure, never a stuck run.
@@ -1729,8 +2246,10 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                 # the process terminated before the envelope (the work
                 # itself) is ever dispatched to it.
                 cancelled = _cancel_landed()
+                termination_verified = True
+                descendant_left_running = False
                 if cancelled:
-                    _terminate_tree(proc)
+                    termination_verified = _terminate_tree(proc)
                 else:
                     try:
                         proc.stdin.write(json.dumps(envelope).encode())
@@ -1743,11 +2262,7 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                 while proc.poll() is None:
                     if time.monotonic() >= deadline:
                         timed_out = True
-                        _terminate_tree(proc)
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            pass
+                        termination_verified = _terminate_tree(proc)
                         break
                     if time.monotonic() >= next_cancel_check:
                         next_cancel_check = time.monotonic() + 0.25
@@ -1756,19 +2271,26 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                             # not verify/kill (e.g. placeholder wait
                             # timed out): the supervisor still stops it.
                             cancelled = True
-                            _terminate_tree(proc)
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                pass
+                            termination_verified = _terminate_tree(proc)
                             break
                     time.sleep(0.02)
+                # However the leader ended -- timeout, cancel, or its
+                # own exit -- no terminal result may publish while a
+                # descendant is still working.  A leader that exits
+                # leaving a descendant behind gets the same graceful-
+                # then-force termination, and that anomaly is recorded
+                # instead of a clean success.
+                if proc.containment_empty() is not True:
+                    left_running = not timed_out and not cancelled
+                    termination_verified = _terminate_tree(proc)
+                    descendant_left_running = left_running and termination_verified
                 exit_code = proc.returncode
-                if proc.poll() is None:
-                    # Kill could not be verified: the work may still be
-                    # live. Quarantine as unknown instead of publishing
-                    # a terminal timed_out/failed that invites a retry
-                    # alongside the still-running process.
+                if not termination_verified or proc.poll() is None:
+                    # Termination could not be verified for the whole
+                    # containment: work may still be live even if the
+                    # leader is dead. Quarantine as unknown instead of
+                    # publishing a terminal timed_out/cancelled/failed
+                    # that invites a retry alongside it.
                     stop_heartbeat.set()
                     heartbeat_thread.join(timeout=5)
                     db.expire_all()
@@ -1848,8 +2370,17 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                         # result (or artifact failure below): the exit
                         # code no longer describes the attempt outcome.
                         exit_code = None
+                    if descendant_left_running and outcome == "succeeded":
+                        # Leader claimed success but left a descendant
+                        # running that had to be terminated: not a
+                        # clean success, and no artifact publishes.
+                        outcome, error_class, exit_code = (
+                            "failed",
+                            "descendant_left_running",
+                            None,
+                        )
                     artifact_text = result.get("artifact_text")
-                    if ok and isinstance(artifact_text, str):
+                    if ok and outcome == "succeeded" and isinstance(artifact_text, str):
                         try:
                             artifact = _publish_artifact_file(
                                 Path(claimed["workspace"]),
@@ -1923,6 +2454,8 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
                 "duration_seconds": time.monotonic() - started,
             }
         finally:
+            if entry.proc is not None:
+                entry.proc.close()
             _pop_local(eid, entry)  # only our own entry, never a successor's
             run_semaphore.release()
 
