@@ -9,6 +9,23 @@ owner-registered/enabled provider with known cost, owner actor, a
 classification floor that permits it, and a pre-dispatch budget
 reservation. Default routing picks the cheapest eligible provider; an
 explicit provider_name pins routing with no fallback.
+
+Cancellation vs. dispatch: the synchronous HTTP transport cannot be
+interrupted safely (closing a socket from another thread neither proves
+the provider did not receive/bill the request nor reliably unblocks the
+reader), and changing a database row never cancels an HTTP request that
+may already have been sent. Cancellation is therefore a durable pending
+state (``cancelling``) whenever a model attempt holds a reservation:
+the attempt either proves it was never dispatched (the atomic
+``reserved -> dispatched`` claim is the gate; a claim that loses to
+cancellation sends nothing and releases the reservation) or it settles
+exactly once when the in-flight call returns, times out, or fails --
+known usage settles to the exact cost, a dispatched failure or an
+unknown outcome keeps the reservation and ``cost_actual=None``. Only
+then does the run become ``cancelled``, so a terminal cancelled run
+never claims an external request was not executed or not charged when
+that is not proven. A dispatched attempt is never silently retried or
+failed over to another provider.
 """
 
 from __future__ import annotations
@@ -81,6 +98,17 @@ MAX_USAGE_TOKENS = 1000000
 MAX_RESPONSE_BYTES = 262144
 MAX_PROMPT_CHARS = 12000
 TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
+# ``cancelling`` is not terminal: cancellation was requested while a
+# model attempt held a reservation, and the run only becomes
+# ``cancelled`` once that attempt is proven undispatched or settled.
+CANCELLING_STATUS = "cancelling"
+# Dispatch outcome taxonomy for one model attempt. ``not_dispatched`` is
+# proof nothing was sent (safe to release/retry/fall back);
+# ``dispatched_failed`` means the provider answered with a failure (the
+# request definitely reached it, billing is not proven zero);
+# ``dispatched_unknown`` means the request may have been sent and the
+# outcome/usage is unknown (timeout, connection loss, missing usage).
+DISPATCH_OUTCOMES = {"not_dispatched", "dispatched_failed", "dispatched_unknown"}
 CLASSIFICATION_ORDER = {"public": 0, "internal": 1, "private": 2}
 API_KEY_ENV_RE = re.compile(r"^AGENTORIA_PROVIDER_[A-Z0-9_]{2,80}$")
 EPSILON = 1e-9
@@ -138,7 +166,7 @@ class AgentRun(Base):
     __tablename__ = "agent_runs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('queued', 'running', 'awaiting_approval',"
+            "status IN ('queued', 'running', 'awaiting_approval', 'cancelling',"
             " 'succeeded', 'failed', 'cancelled', 'interrupted')",
             name="ck_agent_runs_status",
         ),
@@ -178,7 +206,7 @@ class AgentStep(Base):
         CheckConstraint("step_number >= 1", name="ck_agent_steps_number"),
         CheckConstraint("kind IN ('model', 'tool', 'system')", name="ck_agent_steps_kind"),
         CheckConstraint(
-            "status IN ('reserved', 'completed', 'failed',"
+            "status IN ('reserved', 'dispatched', 'completed', 'failed',"
             " 'awaiting_approval', 'approved_approval', 'rejected_approval',"
             " 'consumed_approval', 'cancelled_approval', 'cancelled',"
             " 'interrupted')",
@@ -215,15 +243,33 @@ class ExecutionSlot(Base):
 class ProviderError(Exception):
     """A provider/policy failure with a stable, non-sensitive error class.
 
-    ``dispatched`` means a request may have reached the provider, so a budget
-    reservation must not simply be released as though nothing could be billed.
+    ``outcome`` is the dispatch taxonomy in ``DISPATCH_OUTCOMES``. Only
+    ``not_dispatched`` proves nothing was sent, so only it may release a
+    budget reservation, retry, or fall back. ``dispatched`` is kept as a
+    derived convenience (``outcome != "not_dispatched"``); the legacy
+    ``dispatched=True`` constructor spelling maps to the conservative
+    ``dispatched_unknown``.
     """
 
-    def __init__(self, error_class: str, retryable: bool = False, dispatched: bool = False):
+    def __init__(
+        self,
+        error_class: str,
+        retryable: bool = False,
+        dispatched: bool = False,
+        outcome: str | None = None,
+    ):
         super().__init__(error_class)
+        if outcome is None:
+            outcome = "dispatched_unknown" if dispatched else "not_dispatched"
+        if outcome not in DISPATCH_OUTCOMES:
+            raise ValueError(f"unknown dispatch outcome: {outcome!r}")
         self.error_class = error_class
         self.retryable = retryable
-        self.dispatched = dispatched
+        self.outcome = outcome
+
+    @property
+    def dispatched(self) -> bool:
+        return self.outcome != "not_dispatched"
 
 
 class _RunCancelled(Exception):
@@ -944,27 +990,40 @@ def _http_transport(
             data = b"".join(chunks)
             response_headers = {k.lower(): v for k, v in response.getheaders()}
             return int(response.status), data, response_headers
+        except TimeoutError:
+            # The request may have been dispatched and billed; a timeout
+            # after dispatch is an unknown outcome, never a zero cost and
+            # never a silent retry against another address/provider.
+            raise ProviderError(
+                "provider_timeout", retryable=False, outcome="dispatched_unknown"
+            ) from None
         except (OSError, ssl.SSLError, http.client.HTTPException):
-            # The request may have been dispatched; do not silently retry it
-            # against another address and risk a duplicate paid call.
-            raise ProviderError("provider_unavailable", retryable=False, dispatched=True) from None
+            # Connection loss while sending/reading: dispatch is
+            # uncertain, so the outcome is unknown, not "not sent".
+            raise ProviderError(
+                "provider_unavailable", retryable=False, outcome="dispatched_unknown"
+            ) from None
         finally:
             conn.close()
-    raise ProviderError("provider_unavailable", retryable=True) from last_connect_error
+    # Every address failed at connect/handshake, before any request
+    # bytes were sent: provably not dispatched, safe to retry/fall back.
+    raise ProviderError(
+        "provider_unavailable", retryable=True, outcome="not_dispatched"
+    ) from last_connect_error
 
 
 def _valid_usage(value: object) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     if value < 0 or value > MAX_USAGE_TOKENS:
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     return value
 
 
 def _http_complete(
-    provider: ProviderConfig, prompt: str, timeout: float, pre_dispatch=None
+    provider: ProviderConfig, prompt: str, timeout: float, pre_dispatch=None, on_dispatch=None
 ) -> dict:
     try:
         validated = _validate_provider_url(provider.base_url or "", resolve=True, for_call=True)
@@ -1025,39 +1084,49 @@ def _http_complete(
         **({"Authorization": f"Bearer {key}"} if key else {}),
     }
     if pre_dispatch is not None:
-        # Last-moment state recheck after DNS/validation: a run cancelled
-        # or recovered while resolving must never dispatch afterwards.
+        # Last-moment state recheck after DNS/validation: a run whose
+        # cancellation was requested while resolving must never dispatch
+        # afterwards. This raises a provably-undispatched error so the
+        # reservation is settled/released, never left dangling.
         pre_dispatch()
+    if on_dispatch is not None:
+        # Atomic dispatch claim (reserved -> dispatched, only while the
+        # run is still running). Losing this claim to cancellation means
+        # nothing is sent; winning it means cancellation stays pending
+        # until this call settles. The claim is recorded before any
+        # request bytes leave, so a crash after it is honestly unknown.
+        on_dispatch()
     status, raw, response_headers = _http_transport(validated, path, payload, headers, timeout)
     if 300 <= status < 400:
         # Never follow a provider redirect, and never forward Authorization
-        # to a Location chosen by the first endpoint.
-        raise ProviderError("provider_redirect_refused", dispatched=True)
+        # to a Location chosen by the first endpoint. The provider did
+        # answer, so this is a dispatched failure, not "not sent".
+        raise ProviderError("provider_redirect_refused", outcome="dispatched_failed")
     if status == 429 or status >= 500:
-        raise ProviderError(f"provider_http_{status}", retryable=True, dispatched=True)
+        raise ProviderError(f"provider_http_{status}", retryable=True, outcome="dispatched_failed")
     if status < 200 or status >= 300:
-        raise ProviderError(f"provider_http_{status}", dispatched=True)
+        raise ProviderError(f"provider_http_{status}", outcome="dispatched_failed")
     if len(raw) > MAX_RESPONSE_BYTES:
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     encoding = response_headers.get("content-encoding", "identity").lower()
     if encoding not in ("", "identity"):
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     content_type = response_headers.get("content-type", "").lower()
     if "text/html" in content_type:
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise ProviderError("malformed_provider_response", dispatched=True) from None
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed") from None
     if not isinstance(data, dict) or "error" in data:
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
 
     if provider.kind == "ollama":
         if data.get("done_reason") == "length":
-            raise ProviderError("provider_truncated", dispatched=True)
+            raise ProviderError("provider_truncated", outcome="dispatched_failed")
         text = data.get("response")
         if not isinstance(text, str):
-            raise ProviderError("malformed_provider_response", dispatched=True)
+            raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
         eval_count = _valid_usage(data.get("eval_count"))
         prompt_count = _valid_usage(data.get("prompt_eval_count"))
         # Both input and output counts are required to know usage. A
@@ -1069,31 +1138,31 @@ def _http_complete(
     else:
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderError("malformed_provider_response", dispatched=True)
+            raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
         if choices[0].get("finish_reason") in ("length", "content_filter"):
-            raise ProviderError("provider_truncated", dispatched=True)
+            raise ProviderError("provider_truncated", outcome="dispatched_failed")
         message = choices[0].get("message")
         if not isinstance(message, dict):
-            raise ProviderError("malformed_provider_response", dispatched=True)
+            raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
         if message.get("tool_calls"):
             # Real-provider tool calling is not implemented yet; an empty
             # content + tool_calls response must not read as plain success.
-            raise ProviderError("tool_calls_unsupported", dispatched=True)
+            raise ProviderError("tool_calls_unsupported", outcome="dispatched_failed")
         content = message.get("content")
         if isinstance(content, list):
             parts: list[str] = []
             for part in content:
                 if not isinstance(part, dict) or part.get("type") != "text":
-                    raise ProviderError("malformed_provider_response", dispatched=True)
+                    raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
                 if not isinstance(part.get("text"), str):
-                    raise ProviderError("malformed_provider_response", dispatched=True)
+                    raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
                 parts.append(part["text"])
             content = "".join(parts)
         if not isinstance(content, str):
-            raise ProviderError("malformed_provider_response", dispatched=True)
+            raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
         usage_obj = data.get("usage")
         if usage_obj is not None and not isinstance(usage_obj, dict):
-            raise ProviderError("malformed_provider_response", dispatched=True)
+            raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
         usage_obj = usage_obj or {}
         # Input and output counts must both be reported (either naming
         # convention). A bare/zero total, or a missing/zero input count,
@@ -1108,26 +1177,26 @@ def _http_complete(
         if input_tokens and output_tokens is not None:
             usage = _valid_usage(input_tokens + output_tokens)
             if total_tokens is not None and total_tokens != usage:
-                raise ProviderError("malformed_provider_response", dispatched=True)
+                raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
         result = {"text": content[:8000], "tool": None, "usage_tokens": usage}
 
     if (cost > 0 or external) and not result["usage_tokens"]:
-        raise ProviderError("usage_unknown", dispatched=True)
+        raise ProviderError("usage_unknown", outcome="dispatched_unknown")
     return result
 
 
 def _validate_result(result: object) -> dict:
     if not isinstance(result, dict):
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     text = result.get("text")
     tool = result.get("tool")
     if not isinstance(text, str) or len(text) > 8000:
-        raise ProviderError("malformed_provider_response", dispatched=True)
+        raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     if tool is not None:
         if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-            raise ProviderError("malformed_provider_response", dispatched=True)
+            raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
         if not isinstance(tool.get("input", {}), dict):
-            raise ProviderError("malformed_provider_response", dispatched=True)
+            raise ProviderError("malformed_provider_response", outcome="dispatched_failed")
     return {
         "text": text,
         "tool": tool,
@@ -1136,15 +1205,28 @@ def _validate_result(result: object) -> dict:
 
 
 def call_provider(
-    provider: ProviderConfig, prompt: str, timeout: float = 30.0, pre_dispatch=None
+    provider: ProviderConfig,
+    prompt: str,
+    timeout: float = 30.0,
+    pre_dispatch=None,
+    on_dispatch=None,
 ) -> dict:
     timeout = min(max(float(timeout), 0.1), 120.0)
     if provider.kind == "mock":
         if provider.base_url or provider.api_key_env or provider.external:
             raise ProviderError("provider_not_configured")
+        # The local mock follows the same dispatch lifecycle: a pending
+        # cancellation blocks it before "dispatch", and the claim marks
+        # the attempt in flight so settlement is uniform.
+        if pre_dispatch is not None:
+            pre_dispatch()
+        if on_dispatch is not None:
+            on_dispatch()
         result = _mock_complete(provider, prompt)
     elif provider.kind in ("ollama", "openai_compatible"):
-        result = _http_complete(provider, prompt, timeout, pre_dispatch=pre_dispatch)
+        result = _http_complete(
+            provider, prompt, timeout, pre_dispatch=pre_dispatch, on_dispatch=on_dispatch
+        )
     else:
         raise ProviderError("provider_not_configured")
     result = _validate_result(result)
@@ -1159,7 +1241,7 @@ def call_provider(
     # a free call. Only a genuinely local zero-cost provider may settle
     # at a known zero.
     if (cost > 0 or external) and not result["usage_tokens"]:
-        raise ProviderError("usage_unknown", dispatched=True)
+        raise ProviderError("usage_unknown", outcome="dispatched_unknown")
     return result
 
 
@@ -1232,11 +1314,19 @@ def gateway_complete(
     before_call=None,
     after_call=None,
     pre_dispatch=None,
+    on_dispatch=None,
 ) -> tuple[ProviderConfig, dict, object]:
-    """Route by privacy then cost; retry retryable once; fall back in order.
+    """Route by privacy then cost; retry/fall back only if undispatched.
 
-    ``before_call`` reserves budget and records the attempt before dispatch;
-    ``after_call`` settles/records every attempt, including failures.
+    ``before_call`` reserves budget and records the attempt before
+    dispatch; ``on_dispatch`` atomically claims the attempt as dispatched
+    immediately before anything is sent; ``after_call`` settles/records
+    every attempt exactly once, including failures and attempts whose
+    cancellation was requested in flight. Retry and fallback are only
+    ever for provably undispatched failures: repeating a request that
+    may already have been sent could silently double a paid call, so a
+    dispatched failure (even a retryable 429/5xx) and an unknown outcome
+    are terminal for this gateway call.
     """
     providers = select_providers(db, classification, provider_name)
     last: ProviderError | None = None
@@ -1252,20 +1342,29 @@ def gateway_complete(
                     last = exc
                     break
                 raise
+            claimed = {"value": False}
+
+            def _claim(provider=provider, reservation=reservation, claimed=claimed) -> None:
+                if on_dispatch is not None:
+                    on_dispatch(provider, reservation)
+                claimed["value"] = True
+
             try:
-                result = call_provider(provider, prompt, timeout, pre_dispatch=pre_dispatch)
+                result = call_provider(
+                    provider,
+                    prompt,
+                    timeout,
+                    pre_dispatch=pre_dispatch,
+                    on_dispatch=_claim,
+                )
             except ProviderError as exc:
                 if after_call:
                     after_call(provider, reservation, None, exc)
                 last = exc
+                if exc.outcome != "not_dispatched":
+                    raise
                 if exc.retryable and attempt == 1:
                     continue
-                # Fallback only on provably undispatched failures. A
-                # dispatched failure (incl. retryable 429/5xx) may already
-                # be billed; sending the prompt to another provider would
-                # be an unexpected second external dispatch.
-                if exc.dispatched:
-                    raise
                 if exc.error_class not in (
                     "provider_not_available",
                     "provider_dns_failed",
@@ -1273,6 +1372,22 @@ def gateway_complete(
                 ):
                     raise
                 break
+            except _RunCancelled:
+                # Settlement already happened inside after_call (or no
+                # reservation existed); never retry/fall back past a
+                # cancellation.
+                raise
+            except Exception:
+                # An unexpected transport/code failure must still settle
+                # the reservation honestly: unknown if the dispatch claim
+                # was taken, provably undispatched otherwise.
+                exc = ProviderError(
+                    "provider_internal_error",
+                    outcome="dispatched_unknown" if claimed["value"] else "not_dispatched",
+                )
+                if after_call:
+                    after_call(provider, reservation, None, exc)
+                raise exc from None
             settlement = after_call(provider, reservation, result, None) if after_call else None
             return provider, result, settlement
     raise last or ProviderError("gateway_failed")
@@ -1329,6 +1444,18 @@ def run_out(r: AgentRun, pending_approval_id: str | None = None) -> dict:
         "steps_used": r.steps_used,
         "cost_reserved": r.cost_reserved,
         "cost_actual": r.cost_actual,
+        # Cancellation requested while an attempt is in flight: the run
+        # is not terminal and its cost is not final yet.
+        "cancellation_pending": r.status == CANCELLING_STATUS,
+        # Cost is only claimed complete for a finished run with a known
+        # actual and no retained reservation/exposure. A cancelled run
+        # with a possibly-billed unsettled attempt reports False, never
+        # a silent zero.
+        "cost_complete": (
+            r.status in TERMINAL_STATUSES | {"interrupted"}
+            and r.cost_actual is not None
+            and not (r.cost_reserved or 0)
+        ),
         "error_class": r.error_class,
         "pending_approval_id": pending_approval_id,
         "created_at": r.created_at.isoformat(),
@@ -1613,6 +1740,90 @@ def register_agents(app, factory, auth, get_db) -> None:
         )
         return int(current or 0) + 1
 
+    def _in_flight_steps(db: Session, run_id: str) -> list[AgentStep]:
+        """Model attempts holding a reservation: reserved (provably not
+        dispatched yet -- the claim has not been taken) or dispatched
+        (claim taken, outcome still pending)."""
+        return list(
+            db.scalars(
+                select(AgentStep)
+                .where(
+                    AgentStep.run_id == run_id,
+                    AgentStep.kind == "model",
+                    AgentStep.status.in_(("reserved", "dispatched")),
+                )
+                .order_by(AgentStep.step_number)
+            ).all()
+        )
+
+    def _latest_dispatch_state(db: Session, run_id: str) -> str:
+        step = db.scalar(
+            select(AgentStep)
+            .where(AgentStep.run_id == run_id, AgentStep.kind == "model")
+            .order_by(AgentStep.step_number.desc())
+        )
+        if step and isinstance(step.detail, dict):
+            value = step.detail.get("dispatch_state")
+            if isinstance(value, str) and value:
+                return value
+        return "not_dispatched"
+
+    def _finalize_cancelled(db: Session, state: dict, error_class: str = "") -> dict:
+        """Move ``cancelling`` to terminal ``cancelled`` after settlement.
+
+        Accounting is preserved exactly as settled: a known cost stays
+        known, an unsettled possibly-billed attempt (defensive path --
+        the executor normally settles before finalizing) keeps its
+        reservation and forces ``cost_actual=None`` so the cancelled run
+        never claims the external request was free or never happened.
+        Idempotent and CAS-guarded against concurrent cancel/recovery.
+        """
+        run_id = state["run_id"]
+        for _ in range(8):
+            run = _refresh(db, run_id)
+            if run.status == "cancelled":
+                return run_out(run)
+            if run.status != CANCELLING_STATUS:
+                return run_out(run, _pending_approval_id(db, run_id))
+            unsettled = _in_flight_steps(db, run_id)
+            values: dict = {
+                "status": "cancelled",
+                "ended_at": now(),
+                "steps_used": state.get("model_steps_used", run.steps_used),
+            }
+            if unsettled:
+                exposure = sum(
+                    float(step.detail.get("reserved") or 0.0)
+                    for step in unsettled
+                    if isinstance(step.detail, dict)
+                    and isinstance(step.detail.get("reserved"), (int, float))
+                    and not isinstance(step.detail.get("reserved"), bool)
+                )
+                values["cost_actual"] = None
+                values["cost_reserved"] = max(float(run.cost_reserved or 0.0), exposure)
+            if not _cas_run(db, run_id, (CANCELLING_STATUS,), values, expected_version=run.version):
+                db.rollback()
+                continue
+            final = _refresh(db, run_id)
+            _audit(
+                db,
+                "AgentRunCancelled",
+                "agent_run",
+                run_id,
+                state.get("actor", "owner"),
+                {
+                    "dispatch_state": _latest_dispatch_state(db, run_id),
+                    "unsettled_step_ids": [step.id for step in unsettled],
+                    "cost_reserved": final.cost_reserved,
+                    "cost_actual": final.cost_actual,
+                    "cost_complete": run_out(final)["cost_complete"],
+                    **({"error_class": error_class} if error_class else {}),
+                },
+            )
+            db.commit()
+            return run_out(_refresh(db, run_id))
+        return run_out(_refresh(db, run_id))
+
     def _pending_approval_id(db: Session, run_id: str) -> str | None:
         step = db.scalar(
             select(AgentStep)
@@ -1637,7 +1848,7 @@ def register_agents(app, factory, auth, get_db) -> None:
         query = (
             select(func.count())
             .select_from(AgentRun)
-            .where(AgentRun.status.in_(("queued", "running")))
+            .where(AgentRun.status.in_(("queued", "running", CANCELLING_STATUS)))
         )
         if exclude_run_id:
             query = query.where(AgentRun.id != exclude_run_id)
@@ -2173,6 +2384,12 @@ def register_agents(app, factory, auth, get_db) -> None:
         run = _refresh(db, state["run_id"])
         if run.status == "cancelled":
             return run_out(run)
+        if run.status == CANCELLING_STATUS:
+            # Cancellation was requested in flight and the attempt has
+            # settled (after_call ran before this failure surfaced):
+            # finalize as cancelled with the settled accounting, never
+            # overwrite it as a plain failure.
+            return _finalize_cancelled(db, state, error_class=exc.error_class)
         if run.status in TERMINAL_STATUSES:
             return run_out(run, _pending_approval_id(db, run.id))
         changed = _cas_run(
@@ -2192,6 +2409,8 @@ def register_agents(app, factory, auth, get_db) -> None:
         if not changed:
             db.rollback()
             run = _refresh(db, run.id)
+            if run.status == CANCELLING_STATUS:
+                return _finalize_cancelled(db, state, error_class=exc.error_class)
             return run_out(run, _pending_approval_id(db, run.id))
         db.add(
             AgentStep(
@@ -2239,6 +2458,8 @@ def register_agents(app, factory, auth, get_db) -> None:
             db.commit()
             run = _refresh(db, run.id)
             state["version"] = run.version
+        elif run.status == CANCELLING_STATUS:
+            return _finalize_cancelled(db, state)
         elif run.status != "running":
             return run_out(run, _pending_approval_id(db, run.id))
 
@@ -2248,20 +2469,27 @@ def register_agents(app, factory, auth, get_db) -> None:
                 run = _refresh(db, state["run_id"])
                 if run.status == "cancelled":
                     return run_out(run)
+                if run.status == CANCELLING_STATUS:
+                    return _finalize_cancelled(db, state)
                 if run.status != "running":
                     return run_out(run, _pending_approval_id(db, run.id))
                 agent = _refresh_agent(db, state)
                 if model_step > agent.max_steps:
                     break
                 if time.monotonic() > state.get("deadline", time.monotonic() + MAX_RUN_SECONDS):
-                    raise ProviderError("run_deadline_exceeded", dispatched=True)
+                    # Deadline is checked before reserving/dispatching
+                    # this step: provably not dispatched. Prior settled
+                    # or unknown accounting is already recorded.
+                    raise ProviderError("run_deadline_exceeded", outcome="not_dispatched")
                 state["version"] = run.version
                 state["current_model_step"] = model_step
                 prompt = build_prompt(agent.system_prompt, state["context"], state["history"])
 
                 def before_call(provider: ProviderConfig, attempt: int, prompt=prompt, agent=agent):
                     current = _refresh(db, state["run_id"])
-                    if current.status == "cancelled":
+                    if current.status in ("cancelled", CANCELLING_STATUS):
+                        # No reservation exists for this attempt yet, so
+                        # nothing can be dispatched past a cancellation.
                         raise _RunCancelled
                     if current.status != "running":
                         raise ProviderError("run_state_conflict")
@@ -2319,8 +2547,9 @@ def register_agents(app, factory, auth, get_db) -> None:
                                         "external": external,
                                         "classification": state["classification"],
                                         "reserved": reserve,
-                                        "cost": None,
+                                        "cost": 0.0,
                                         "cost_kind": "not_dispatched",
+                                        "dispatch_state": "not_dispatched",
                                         "error_class": "budget_exceeded",
                                     },
                                 )
@@ -2343,7 +2572,7 @@ def register_agents(app, factory, auth, get_db) -> None:
                     ):
                         db.rollback()
                         current = _refresh(db, state["run_id"])
-                        if current.status == "cancelled":
+                        if current.status in ("cancelled", CANCELLING_STATUS):
                             raise _RunCancelled
                         raise ProviderError("run_state_conflict")
                     step = AgentStep(
@@ -2361,6 +2590,9 @@ def register_agents(app, factory, auth, get_db) -> None:
                             "reserve_tokens": reserve_tokens,
                             "cost": None,
                             "cost_kind": "reserved",
+                            # Reserved means the dispatch claim has not
+                            # been taken: provably not dispatched yet.
+                            "dispatch_state": "not_dispatched",
                         },
                     )
                     db.add(step)
@@ -2380,34 +2612,52 @@ def register_agents(app, factory, auth, get_db) -> None:
                 def after_call(
                     provider, reservation, result, error, model_step=model_step, agent=agent
                 ):
+                    """Settle one attempt exactly once, whatever happened.
+
+                    Settlement is keyed by the step's own CAS
+                    (``reserved``/``dispatched`` -> final), so a duplicate
+                    or late settlement can never re-apply accounting or
+                    overwrite another attempt. Run totals are derived
+                    from the freshly read run row plus this attempt's
+                    delta inside the same transaction, retrying on a
+                    version race with a concurrent cancellation -- so a
+                    response that arrives after cancellation was
+                    requested still settles to its exact known cost (or
+                    stays explicitly unknown with its reservation
+                    retained) before the run is finalized as cancelled.
+                    """
                     if reservation is None:
                         return None
                     reserve = float(reservation["reserve"])
                     cost_per_1k = float(reservation["cost_per_1k"])
-                    step = db.get(AgentStep, reservation["step_id"])
-                    detail = dict(step.detail or {}) if step else {}
-                    new_outstanding = max(state["outstanding_reserved"] - reserve, 0.0)
-                    new_actual = state["actual_total"]
-                    cost_actual: float | None = new_actual
                     budget_exceeded = False
                     usage_unknown = False
+                    detail: dict = {}
                     if error is not None:
+                        dispatch_state = error.outcome
+                        if dispatch_state == "not_dispatched":
+                            # Proof nothing was sent: release the
+                            # reservation, known zero charge.
+                            step_cost: float | None = 0.0
+                            released = reserve
+                            cost_kind = "not_dispatched"
+                        else:
+                            # Dispatched failure / unknown outcome: the
+                            # attempt may be billable and no usage came
+                            # back. Keep the reservation in the budget
+                            # envelope; total cost stays unknown, never
+                            # a silent zero.
+                            step_cost = None
+                            released = 0.0
+                            cost_kind = "reserved_unsettled"
                         detail.update(
                             {
                                 "error_class": error.error_class,
-                                "cost": None,
-                                "cost_kind": "reserved_unsettled"
-                                if error.dispatched
-                                else "not_dispatched",
+                                "cost": step_cost,
+                                "cost_kind": cost_kind,
+                                "dispatch_state": dispatch_state,
                             }
                         )
-                        if error.dispatched:
-                            # A dispatched attempt may be billable even when
-                            # no usage came back. Keep the reservation in the
-                            # budget envelope and mark total cost unknown.
-                            new_outstanding = state["outstanding_reserved"]
-                            state["cost_unknown"] = True
-                            cost_actual = None
                         step_status = "failed"
                     else:
                         usage = result["usage_tokens"]
@@ -2417,18 +2667,16 @@ def register_agents(app, factory, auth, get_db) -> None:
                         usage_unknown = not usage and (
                             cost_per_1k > 0 or bool(reservation.get("external"))
                         )
-                        step_cost = (usage / 1000.0) * cost_per_1k if usage else 0.0
-                        if step_cost < 0 or not math.isfinite(step_cost):
-                            raise ProviderError("malformed_provider_response", dispatched=True)
                         if usage_unknown:
-                            new_outstanding = state["outstanding_reserved"]
-                            state["cost_unknown"] = True
-                            cost_actual = None
+                            dispatch_state = "dispatched_unknown"
+                            step_cost = None
+                            released = 0.0
                             detail.update(
                                 {
                                     "usage_tokens": usage,
                                     "cost": None,
                                     "cost_kind": "reserved_unsettled",
+                                    "dispatch_state": dispatch_state,
                                     "error_class": "usage_unknown",
                                     "text": redact(result["text"])[:1000],
                                     "tool": redact_value(result["tool"])
@@ -2438,14 +2686,23 @@ def register_agents(app, factory, auth, get_db) -> None:
                             )
                             step_status = "failed"
                         else:
-                            new_actual = state["actual_total"] + step_cost
-                            cost_actual = None if state.get("cost_unknown") else new_actual
-                            budget_exceeded = new_actual > agent.budget_units + EPSILON
+                            dispatch_state = "dispatched_settled"
+                            step_cost = (usage / 1000.0) * cost_per_1k if usage else 0.0
+                            if step_cost < 0 or not math.isfinite(step_cost):
+                                raise ProviderError(
+                                    "malformed_provider_response",
+                                    outcome="dispatched_failed",
+                                )
+                            released = reserve
+                            budget_exceeded = (
+                                state["actual_total"] + step_cost > agent.budget_units + EPSILON
+                            )
                             detail.update(
                                 {
                                     "usage_tokens": usage,
                                     "cost": step_cost,
                                     "cost_kind": "actual" if usage else "known_zero",
+                                    "dispatch_state": dispatch_state,
                                     "text": redact(result["text"])[:1000],
                                     "tool": redact_value(result["tool"])
                                     if result["tool"]
@@ -2455,64 +2712,217 @@ def register_agents(app, factory, auth, get_db) -> None:
                             if budget_exceeded:
                                 detail["error_class"] = "budget_exceeded"
                             step_status = "failed" if budget_exceeded else "completed"
+                    unknown = step_cost is None
 
-                    changed = _cas_run(
-                        db,
-                        state["run_id"],
-                        ("running",),
-                        {
-                            "provider_name": provider.name,
-                            "model": provider.model,
-                            "steps_used": model_step,
-                            "cost_reserved": new_outstanding,
-                            "cost_actual": cost_actual,
-                        },
-                        expected_version=state["version"],
-                    )
-                    if not changed:
-                        db.rollback()
-                        current = _refresh(db, state["run_id"])
-                        if current.status == "cancelled":
-                            # Historical step only; never overwrite cancellation.
-                            db.execute(
-                                update(AgentStep)
-                                .execution_options(synchronize_session=False)
-                                .where(
-                                    AgentStep.id == reservation["step_id"],
-                                    AgentStep.status == "reserved",
-                                )
-                                .values(
-                                    status="cancelled",
-                                    detail={**detail, "error_class": "run_cancelled"},
-                                )
+                    settled = None
+                    for _ in range(8):
+                        db.expire_all()
+                        run = db.get(AgentRun, state["run_id"])
+                        step = db.get(AgentStep, reservation["step_id"])
+                        if run is None or step is None:
+                            db.rollback()
+                            raise ProviderError("run_state_conflict", outcome="dispatched_unknown")
+                        if step.status not in ("reserved", "dispatched"):
+                            # Duplicate/late settlement (e.g. recovery
+                            # already interrupted this attempt): accounting
+                            # was applied exactly once and stays as
+                            # recorded; a late known cost is audited, not
+                            # silently merged or used to rewrite history.
+                            existing = step.detail if isinstance(step.detail, dict) else {}
+                            _audit(
+                                db,
+                                "AgentModelSettlementIgnored",
+                                "agent_run",
+                                run.id,
+                                state["actor"],
+                                {
+                                    "step_id": step.id,
+                                    "step_status": step.status,
+                                    "run_status": run.status,
+                                    "dispatch_state": dispatch_state,
+                                    "late_cost": step_cost,
+                                    "recorded_cost": existing.get("cost"),
+                                },
                             )
                             db.commit()
-                            raise _RunCancelled
-                        raise ProviderError("run_state_conflict")
-                    if step:
-                        db.execute(
+                            state["version"] = _refresh(db, run.id).version
+                            if run.status in ("cancelled", CANCELLING_STATUS):
+                                raise _RunCancelled
+                            return {
+                                "cost": existing.get("cost"),
+                                "usage_tokens": existing.get("usage_tokens"),
+                            }
+                        cancellation_requested = run.status in (
+                            "cancelled",
+                            CANCELLING_STATUS,
+                        )
+                        final_step_status = (
+                            "cancelled" if run.status == "cancelled" else step_status
+                        )
+                        base_detail = step.detail if isinstance(step.detail, dict) else {}
+                        final_detail = {
+                            **base_detail,
+                            **detail,
+                            "cancellation_requested": cancellation_requested,
+                            "settled_after_cancellation": cancellation_requested,
+                        }
+                        new_reserved = max(float(run.cost_reserved or 0.0) - released, 0.0)
+                        if unknown or run.cost_actual is None:
+                            # Unknown stays unknown: a prior unsettled
+                            # attempt is not erased by this settlement,
+                            # and this attempt's unknown charge is not
+                            # presented as a complete total.
+                            new_actual = None
+                        else:
+                            new_actual = float(run.cost_actual) + float(step_cost or 0.0)
+                        step_changed = db.execute(
                             update(AgentStep)
                             .execution_options(synchronize_session=False)
-                            .where(AgentStep.id == step.id, AgentStep.status == "reserved")
-                            .values(status=step_status, detail=redact_value(detail))
+                            .where(
+                                AgentStep.id == step.id,
+                                AgentStep.status.in_(("reserved", "dispatched")),
+                            )
+                            .values(
+                                status=final_step_status,
+                                detail=redact_value(final_detail),
+                            )
                         )
-                    db.commit()
-                    state["outstanding_reserved"] = new_outstanding
-                    state["actual_total"] = new_actual
+                        if step_changed.rowcount != 1:
+                            db.rollback()
+                            continue
+                        if not _cas_run(
+                            db,
+                            run.id,
+                            (run.status,),
+                            {
+                                "provider_name": provider.name,
+                                "model": provider.model,
+                                "steps_used": model_step,
+                                "cost_reserved": new_reserved,
+                                "cost_actual": new_actual,
+                            },
+                            expected_version=run.version,
+                        ):
+                            # Concurrent cancellation/settlement bumped
+                            # the version; roll the step CAS back too and
+                            # re-derive from fresh state.
+                            db.rollback()
+                            continue
+                        _audit(
+                            db,
+                            "AgentModelSettled",
+                            "agent_run",
+                            run.id,
+                            state["actor"],
+                            {
+                                "step_id": step.id,
+                                "provider": provider.name,
+                                "dispatch_state": dispatch_state,
+                                "cost_kind": detail.get("cost_kind"),
+                                "cost": step_cost,
+                                "reserved_released": released,
+                                "reserved_retained": reserve - released,
+                                "cost_reserved": new_reserved,
+                                "cost_actual": new_actual,
+                                "cancellation_requested": cancellation_requested,
+                            },
+                        )
+                        db.commit()
+                        settled = (new_reserved, new_actual, cancellation_requested)
+                        break
+                    if settled is None:
+                        # Settlement could not commit under contention;
+                        # the step remains reserved/dispatched and
+                        # recovery will record it as unknown -- never
+                        # claim it settled.
+                        raise ProviderError("settlement_conflict", outcome="dispatched_unknown")
+                    new_reserved, new_actual, cancellation_requested = settled
+                    state["outstanding_reserved"] = new_reserved
+                    if step_cost:
+                        state["actual_total"] += step_cost
+                    state["cost_unknown"] = new_actual is None
                     state["model_steps_used"] = model_step
                     state["version"] = _refresh(db, state["run_id"]).version
+                    if cancellation_requested:
+                        # The attempt is settled; discard any result/tool
+                        # and let the executor finalize the cancellation.
+                        raise _RunCancelled
                     if usage_unknown:
-                        raise ProviderError("usage_unknown", dispatched=True)
+                        raise ProviderError("usage_unknown", outcome="dispatched_unknown")
                     if budget_exceeded:
-                        raise ProviderError("budget_exceeded", dispatched=True)
+                        raise ProviderError("budget_exceeded", outcome="dispatched_unknown")
                     return {"cost": detail.get("cost"), "usage_tokens": detail.get("usage_tokens")}
 
                 def pre_dispatch():
                     current = _refresh(db, state["run_id"])
-                    if current.status == "cancelled":
-                        raise _RunCancelled
+                    if current.status in ("cancelled", CANCELLING_STATUS):
+                        # Cancelled during DNS/preparation: provably not
+                        # dispatched, so gateway settlement releases the
+                        # reservation instead of leaving it dangling.
+                        raise ProviderError("run_cancelled", outcome="not_dispatched")
                     if current.status != "running":
-                        raise ProviderError("run_state_conflict")
+                        raise ProviderError("run_state_conflict", outcome="not_dispatched")
+
+                def claim_dispatch(provider, reservation):
+                    """Atomically claim ``reserved -> dispatched``.
+
+                    The claim only succeeds while the run is still
+                    ``running``; if cancellation won the race, nothing is
+                    sent and the attempt settles as not dispatched. If
+                    the claim wins, cancellation stays pending until
+                    settlement. A second claim never dispatches twice.
+                    """
+                    if reservation is None:
+                        return
+                    for _ in range(8):
+                        db.expire_all()
+                        step = db.get(AgentStep, reservation["step_id"])
+                        if step is None:
+                            db.rollback()
+                            raise ProviderError("run_state_conflict", outcome="not_dispatched")
+                        if step.status == "dispatched":
+                            db.rollback()
+                            raise ProviderError(
+                                "dispatch_already_claimed", outcome="dispatched_unknown"
+                            )
+                        if step.status != "reserved":
+                            db.rollback()
+                            raise ProviderError("run_state_conflict", outcome="not_dispatched")
+                        base_detail = step.detail if isinstance(step.detail, dict) else {}
+                        changed = db.execute(
+                            update(AgentStep)
+                            .execution_options(synchronize_session=False)
+                            .where(
+                                AgentStep.id == step.id,
+                                AgentStep.status == "reserved",
+                                AgentStep.run_id.in_(
+                                    select(AgentRun.id).where(
+                                        AgentRun.id == state["run_id"],
+                                        AgentRun.status == "running",
+                                    )
+                                ),
+                            )
+                            .values(
+                                status="dispatched",
+                                detail={
+                                    **base_detail,
+                                    "dispatch_state": "dispatch_in_progress",
+                                    "dispatched_at": now().isoformat(),
+                                },
+                            )
+                        )
+                        if changed.rowcount == 1:
+                            db.commit()
+                            reservation["dispatched"] = True
+                            state["version"] = _refresh(db, state["run_id"]).version
+                            return
+                        db.rollback()
+                        current = _refresh(db, state["run_id"])
+                        if current.status in ("cancelled", CANCELLING_STATUS):
+                            raise ProviderError("run_cancelled", outcome="not_dispatched")
+                        if current.status != "running":
+                            raise ProviderError("run_state_conflict", outcome="not_dispatched")
+                    raise ProviderError("run_state_conflict", outcome="not_dispatched")
 
                 remaining = (
                     state.get("deadline", time.monotonic() + MAX_RUN_SECONDS) - time.monotonic()
@@ -2526,11 +2936,14 @@ def register_agents(app, factory, auth, get_db) -> None:
                     before_call=before_call,
                     after_call=after_call,
                     pre_dispatch=pre_dispatch,
+                    on_dispatch=claim_dispatch,
                 )
 
                 run = _refresh(db, state["run_id"])
                 if run.status == "cancelled":
                     return run_out(run)
+                if run.status == CANCELLING_STATUS:
+                    return _finalize_cancelled(db, state)
                 if run.status != "running":
                     return run_out(run, _pending_approval_id(db, run.id))
                 state["version"] = run.version
@@ -2559,6 +2972,8 @@ def register_agents(app, factory, auth, get_db) -> None:
                     if not changed:
                         db.rollback()
                         run = _refresh(db, run.id)
+                        if run.status == CANCELLING_STATUS:
+                            return _finalize_cancelled(db, state)
                         return run_out(run, _pending_approval_id(db, run.id))
                     _audit(
                         db,
@@ -2573,11 +2988,16 @@ def register_agents(app, factory, auth, get_db) -> None:
 
                 outcome = _handle_tool(db, state, tool, model_step)
                 if outcome is not None:
+                    if outcome.get("status") == CANCELLING_STATUS:
+                        return _finalize_cancelled(db, state)
                     return outcome
                 model_step += 1
-            raise ProviderError("max_steps_exceeded")
+            raise ProviderError("max_steps_exceeded", outcome="not_dispatched")
         except _RunCancelled:
-            return run_out(_refresh(db, state["run_id"]))
+            run = _refresh(db, state["run_id"])
+            if run.status == CANCELLING_STATUS:
+                return _finalize_cancelled(db, state)
+            return run_out(run)
         except ProviderError as exc:
             return _record_failure(db, state, exc)
 
@@ -3053,6 +3473,8 @@ def register_agents(app, factory, auth, get_db) -> None:
                 },
             ):
                 current = _refresh(db, rid)
+                if current.status == CANCELLING_STATUS:
+                    return _finalize_cancelled(db, state)
                 return run_out(current, _pending_approval_id(db, rid))
             state["history"].append(f"Tool result ({tool_name}): {safe_output}")
         except ProviderError as exc:
@@ -3134,6 +3556,18 @@ def register_agents(app, factory, auth, get_db) -> None:
 
     @app.post("/api/v1/agent-runs/{rid}/cancel")
     def cancel_run(rid: str, actor: str = Depends(auth), db: Session = Depends(get_db)):
+        """Request cancellation; pending while an attempt is in flight.
+
+        A database transition cannot cancel an HTTP request that may
+        already have been sent, and the synchronous transport cannot be
+        interrupted safely. So when a model attempt holds a reservation
+        (``reserved`` = not yet dispatched, ``dispatched`` = in flight),
+        cancellation is recorded as the durable pending state
+        ``cancelling`` and the executor finalizes it to ``cancelled``
+        only after that attempt proves undispatched or settles. With no
+        in-flight attempt the run cancels immediately. Idempotent:
+        cancelling/cancelled runs return their current state unchanged.
+        """
         run = db.get(AgentRun, rid)
         if not run:
             raise HTTPException(404, "run_not_found")
@@ -3142,50 +3576,105 @@ def register_agents(app, factory, auth, get_db) -> None:
         # for a service-created run whose routing changed meanwhile.
         if actor != "owner" and _run_may_spend_external(db, run):
             raise HTTPException(403, "owner_required_for_external_provider")
-        if run.status in TERMINAL_STATUSES:
-            return run_out(run, _pending_approval_id(db, rid))
-        approval_id = _pending_approval_id(db, rid)
-        changed = _cas_run(
-            db,
-            rid,
-            ("queued", "running", "awaiting_approval", "interrupted"),
-            {"status": "cancelled", "ended_at": now()},
-            expected_version=run.version,
-        )
-        if not changed:
-            db.rollback()
-            run = _refresh(db, rid)
-            return run_out(run, _pending_approval_id(db, rid))
-        if approval_id:
-            db.execute(
-                update(AgentStep)
-                .execution_options(synchronize_session=False)
-                .where(
-                    AgentStep.id == approval_id,
-                    AgentStep.run_id == rid,
-                    AgentStep.status.in_(("awaiting_approval", "approved_approval")),
-                )
-                .values(status="cancelled_approval")
+        for _ in range(8):
+            db.expire_all()
+            run = db.get(AgentRun, rid)
+            if run is None:
+                raise HTTPException(404, "run_not_found")
+            if run.status in TERMINAL_STATUSES or run.status == CANCELLING_STATUS:
+                return run_out(run, _pending_approval_id(db, rid))
+            in_flight = _in_flight_steps(db, rid)
+            approval_id = _pending_approval_id(db, rid)
+            if in_flight:
+                values: dict = {"status": CANCELLING_STATUS}
+            else:
+                values = {"status": "cancelled", "ended_at": now()}
+            changed = _cas_run(
+                db,
+                rid,
+                ("queued", "running", "awaiting_approval", "interrupted"),
+                values,
+                expected_version=run.version,
             )
-        _audit(db, "AgentRunCancelled", "agent_run", rid, actor)
-        db.commit()
-        return run_out(_refresh(db, rid))
+            if not changed:
+                # A concurrent reservation/settlement bumped the version;
+                # re-read and re-decide (an attempt may now be in flight,
+                # which must turn this into a pending cancellation).
+                db.rollback()
+                continue
+            if in_flight:
+                _audit(
+                    db,
+                    "AgentRunCancellationRequested",
+                    "agent_run",
+                    rid,
+                    actor,
+                    {
+                        "in_flight_step_ids": [step.id for step in in_flight],
+                        "in_flight_step_statuses": [step.status for step in in_flight],
+                        "dispatch_state": _latest_dispatch_state(db, rid),
+                        "cost_reserved": run.cost_reserved,
+                        "cost_actual": run.cost_actual,
+                    },
+                )
+            else:
+                if approval_id:
+                    db.execute(
+                        update(AgentStep)
+                        .execution_options(synchronize_session=False)
+                        .where(
+                            AgentStep.id == approval_id,
+                            AgentStep.run_id == rid,
+                            AgentStep.status.in_(("awaiting_approval", "approved_approval")),
+                        )
+                        .values(status="cancelled_approval")
+                    )
+                final = _refresh(db, rid)
+                _audit(
+                    db,
+                    "AgentRunCancelled",
+                    "agent_run",
+                    rid,
+                    actor,
+                    {
+                        "dispatch_state": _latest_dispatch_state(db, rid),
+                        "unsettled_step_ids": [],
+                        "cost_reserved": final.cost_reserved,
+                        "cost_actual": final.cost_actual,
+                        "cost_complete": run_out(final)["cost_complete"],
+                    },
+                )
+            db.commit()
+            return run_out(_refresh(db, rid), _pending_approval_id(db, rid))
+        run = _refresh(db, rid)
+        return run_out(run, _pending_approval_id(db, rid))
 
     @app.post("/api/v1/agent-runs/recover")
     def recover_runs(actor: str = Depends(auth), db: Session = Depends(get_db)):
-        """Stale queued/running runs become interrupted; never auto-resumed.
+        """Stale queued/running/cancelling runs become interrupted.
 
-        Only runs with no activity (creation or latest step) for
-        ``STALE_RUN_SECONDS`` are recovered, so a live run executing in
-        another request/process is never interrupted underneath itself.
-        Accounting is preserved honestly: an unsettled reservation means
-        the dispatched attempt may be billable, so cost becomes unknown
-        (``cost_actual=None``) and the reservation is retained, not
-        released as though nothing could have been charged.
+        Never auto-resumed and never finalized as cancelled: a stale
+        ``cancelling`` run means the executor died before settlement, so
+        a dispatched attempt's outcome is unknown. Only runs with no
+        activity (creation or latest step) for ``STALE_RUN_SECONDS`` are
+        recovered, so a live run executing in another request/process is
+        never interrupted underneath itself (a single dispatch is capped
+        far below the stale bound).
+
+        Accounting is preserved honestly per attempt: a ``dispatched``
+        step (or a legacy ``reserved`` step with no explicit
+        not-dispatched proof) may be billable, so cost becomes unknown
+        (``cost_actual=None``) and its reservation is retained. A
+        ``reserved`` step recorded as ``not_dispatched`` provably never
+        took the dispatch claim -- and the claim gate (run must be
+        ``running``) proves it never will after recovery -- so its
+        reservation is released and known accounting is preserved.
         """
         if actor != "owner":
             raise HTTPException(403, "owner_required")
-        rows = db.scalars(select(AgentRun).where(AgentRun.status.in_(("queued", "running")))).all()
+        rows = db.scalars(
+            select(AgentRun).where(AgentRun.status.in_(("queued", "running", CANCELLING_STATUS)))
+        ).all()
         recovered: list[str] = []
         cutoff = now() - timedelta(seconds=STALE_RUN_SECONDS)
         for run in rows:
@@ -3199,21 +3688,29 @@ def register_agents(app, factory, auth, get_db) -> None:
                 activity = latest_step_at
             if activity is None or _aware(activity) > cutoff:
                 continue
-            reserved_steps = db.scalars(
-                select(AgentStep).where(AgentStep.run_id == run.id, AgentStep.status == "reserved")
-            ).all()
+            in_flight = _in_flight_steps(db, run.id)
             unsettled = 0.0
-            for step in reserved_steps:
+            released = 0.0
+            has_unknown = False
+            for step in in_flight:
                 detail = step.detail if isinstance(step.detail, dict) else {}
                 amount = detail.get("reserved")
-                if isinstance(amount, (int, float)) and not isinstance(amount, bool):
-                    unsettled += float(amount)
-            cost_reserved = max(float(run.cost_reserved or 0.0), unsettled)
-            cost_unknown = bool(reserved_steps) or run.cost_actual is None
+                amount = (
+                    float(amount)
+                    if isinstance(amount, (int, float)) and not isinstance(amount, bool)
+                    else 0.0
+                )
+                if step.status == "reserved" and detail.get("dispatch_state") == "not_dispatched":
+                    released += amount
+                else:
+                    unsettled += amount
+                    has_unknown = True
+            cost_reserved = max(float(run.cost_reserved or 0.0) - released, unsettled)
+            cost_unknown = has_unknown or run.cost_actual is None
             changed = _cas_run(
                 db,
                 run.id,
-                ("queued", "running"),
+                ("queued", "running", CANCELLING_STATUS),
                 {
                     "status": "interrupted",
                     "error_class": "recovered",
@@ -3226,19 +3723,33 @@ def register_agents(app, factory, auth, get_db) -> None:
             if not changed:
                 db.rollback()
                 continue
-            for step in reserved_steps:
+            for step in in_flight:
                 detail = dict(step.detail) if isinstance(step.detail, dict) else {}
-                detail.update(
-                    {
-                        "cost": None,
-                        "cost_kind": "reserved_unsettled",
-                        "error_class": "recovered",
-                    }
-                )
+                if step.status == "reserved" and detail.get("dispatch_state") == "not_dispatched":
+                    detail.update(
+                        {
+                            "cost": 0.0,
+                            "cost_kind": "not_dispatched",
+                            "dispatch_state": "not_dispatched",
+                            "error_class": "recovered",
+                        }
+                    )
+                else:
+                    detail.update(
+                        {
+                            "cost": None,
+                            "cost_kind": "reserved_unsettled",
+                            "dispatch_state": "dispatched_unknown",
+                            "error_class": "recovered",
+                        }
+                    )
                 db.execute(
                     update(AgentStep)
                     .execution_options(synchronize_session=False)
-                    .where(AgentStep.id == step.id, AgentStep.status == "reserved")
+                    .where(
+                        AgentStep.id == step.id,
+                        AgentStep.status.in_(("reserved", "dispatched")),
+                    )
                     .values(status="interrupted", detail=redact_value(detail))
                 )
             _audit(
@@ -3249,8 +3760,10 @@ def register_agents(app, factory, auth, get_db) -> None:
                 actor,
                 {
                     "stale_seconds": int((now() - _aware(activity)).total_seconds()),
+                    "was_cancelling": run.status == CANCELLING_STATUS,
                     "cost_unknown": cost_unknown,
                     "cost_reserved": cost_reserved,
+                    "reserved_released": released,
                 },
             )
             recovered.append(run.id)

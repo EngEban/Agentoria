@@ -7,6 +7,8 @@ validated address, and with which headers.
 
 import json
 import socket
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
@@ -17,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 import app.agent_runtime as ar
+from app.control_plane import Audit
 
 SECRET = "session-secret-0123456789"
 OWNER = "owner-secret-0123456789"
@@ -810,8 +813,15 @@ def test_cancel_cas_during_model_call_and_awaiting_approval(client, monkeypatch)
     ).json()
     assert run["status"] == "cancelled"  # final CAS did not overwrite cancel
     assert run["output_text"] == ""
+    # Even when cancellation landed first, the dispatched attempt settles
+    # exactly (mock known-zero) instead of diverging from run accounting.
+    assert run["cost_actual"] == 0.0 and run["cost_reserved"] == 0.0
+    assert run["cost_complete"] is True
     detail = client.get(f"/api/v1/agent-runs/{run['id']}", headers=H).json()
     assert detail["steps"][0]["status"] == "cancelled"
+    assert detail["steps"][0]["detail"]["dispatch_state"] == "dispatched_settled"
+    assert detail["steps"][0]["detail"]["settled_after_cancellation"] is True
+    assert detail["steps"][0]["detail"]["cost"] == 0.0
     monkeypatch.setattr(ar, "_mock_complete", original)
 
     awaiting = client.post(
@@ -1041,7 +1051,10 @@ def test_terminal_provider_failure_does_not_fallback(client, monkeypatch):
     assert len(transport.calls) == 1
 
 
-def test_retry_success_keeps_dispatched_cost_unknown(client, monkeypatch):
+def test_dispatched_failure_never_retried_and_cost_unknown(client, monkeypatch):
+    # Checkpoint A: a dispatched failure (even retryable 500) may already
+    # be billable, so it is never silently retried -- repeating it could
+    # double a paid external request. Cost stays explicitly unknown.
     create_external(client, cost=1.0)
     disable_mock(client)
     transport = install_transport(
@@ -1056,14 +1069,19 @@ def test_retry_success_keeps_dispatched_cost_unknown(client, monkeypatch):
         json={"role": "ceo", "input_text": "plan", "classification": "internal"},
         headers=HO,
     )
-    assert run.json()["status"] == "succeeded"
-    assert len(transport.calls) == 2
-    # First dispatched attempt may be billable and returned no usage.
+    assert run.json()["status"] == "failed"
+    assert run.json()["error_class"] == "provider_http_500"
+    assert len(transport.calls) == 1  # no retry of a dispatched attempt
     assert run.json()["cost_actual"] is None
     assert run.json()["cost_reserved"] > 0
+    assert run.json()["cost_complete"] is False
     detail = client.get(f"/api/v1/agent-runs/{run.json()['id']}", headers=HO).json()
     model_steps = [s for s in detail["steps"] if s["kind"] == "model"]
-    assert [s["status"] for s in model_steps] == ["failed", "completed"]
+    assert [s["status"] for s in model_steps] == ["failed"]
+    assert model_steps[0]["detail"]["dispatch_state"] == "dispatched_failed"
+    assert model_steps[0]["detail"]["cost_kind"] == "reserved_unsettled"
+    assert model_steps[0]["detail"]["cost"] is None
+    assert detail["cost_reserved"] == model_steps[0]["detail"]["reserved"]
 
 
 def test_resume_does_not_consume_approval_when_provider_disabled(client):
@@ -1108,9 +1126,12 @@ def test_reservation_is_persisted_before_provider_dispatch(client, monkeypatch):
     def transport(validated, path, payload, headers, timeout):
         with db_session(client) as db:
             run = db.scalar(ar.select(ar.AgentRun).where(ar.AgentRun.status == "running"))
-            step = db.scalar(ar.select(ar.AgentStep).where(ar.AgentStep.status == "reserved"))
+            # By the time bytes would leave, the attempt has taken the
+            # atomic dispatch claim: reserved -> dispatched, durably.
+            step = db.scalar(ar.select(ar.AgentStep).where(ar.AgentStep.status == "dispatched"))
             observed["cost_reserved"] = run.cost_reserved
             observed["step_reserved"] = step.detail["reserved"]
+            observed["dispatch_state"] = step.detail["dispatch_state"]
         return 200, openai_body(), {"content-type": "application/json"}
 
     monkeypatch.setattr(ar, "_http_transport", transport)
@@ -1123,7 +1144,9 @@ def test_reservation_is_persisted_before_provider_dispatch(client, monkeypatch):
     assert run.json()["status"] == "succeeded"
     assert observed["cost_reserved"] > 0
     assert observed["step_reserved"] == observed["cost_reserved"]
+    assert observed["dispatch_state"] == "dispatch_in_progress"
     assert run.json()["cost_reserved"] == 0.0  # settled after usage
+    assert run.json()["cost_complete"] is True
 
 
 def test_approval_expiry_and_resume_context(client, monkeypatch):
@@ -1924,10 +1947,13 @@ def test_audit3_dispatched_failure_never_falls_back_to_second_provider(client, m
         headers=HO,
     )
     assert run.json()["status"] == "failed"
-    # Two attempts on ext-a (retryable), zero dispatches to ext-b: the
-    # prompt must not be silently sent to a second external provider.
-    assert len(transport.calls) == 2
+    # Exactly one dispatch total: a dispatched failure is neither retried
+    # on ext-a nor failed over to ext-b, because the prompt may already
+    # have been billed once and must not be silently sent again.
+    assert len(transport.calls) == 1
     assert run.json()["provider"] == "ext-a"
+    assert run.json()["cost_actual"] is None
+    assert run.json()["cost_reserved"] > 0
 
 
 def test_audit3_dns_resolution_is_bounded(monkeypatch):
@@ -2098,3 +2124,748 @@ def test_audit3_truncated_provider_response_not_success(client, monkeypatch):
     )
     assert run.json()["status"] == "failed"
     assert run.json()["error_class"] == "provider_truncated"
+
+
+# ---- Checkpoint A: cancellation vs in-flight dispatch -----------------------
+#
+# Adversarial, deterministic scenarios with a controlled fake HTTP
+# transport / fake DNS. The create-run request executes synchronously, so
+# it runs on a thread while the test cancels from another request and
+# only then releases the blocked provider. Every scenario asserts run
+# state, step state, reservation, actual cost, and audit -- not just
+# HTTP status codes.
+
+
+def _wait_for(predicate, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("condition not met within timeout")
+
+
+def _run_ids(client):
+    with db_session(client) as db:
+        return {row.id for row in db.scalars(ar.select(ar.AgentRun)).all()}
+
+
+def _new_run_id(client, before):
+    return _wait_for(lambda: (_run_ids(client) - before) or None).pop()
+
+
+def _audit_events(client, run_id):
+    with db_session(client) as db:
+        rows = db.scalars(
+            ar.select(Audit).where(Audit.entity_id == run_id).order_by(Audit.seq)
+        ).all()
+        return [(row.event_type, row.detail or {}) for row in rows]
+
+
+def _event_names(client, run_id):
+    return [name for name, _detail in _audit_events(client, run_id)]
+
+
+def _start_run(client, body, headers):
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(client.post, "/api/v1/agent-runs", json=body, headers=headers)
+    return pool, future
+
+
+def _blocking_transport(entered, release, outcome):
+    calls = []
+
+    def transport(validated, path, payload, headers, timeout):
+        calls.append({"validated": validated, "path": path, "payload": payload})
+        entered.set()
+        assert release.wait(15), "transport never released by test"
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    return transport, calls
+
+
+def _public_dns(hostname, port, *args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port))]
+
+
+def _model_steps(detail):
+    return [s for s in detail["steps"] if s["kind"] == "model"]
+
+
+def test_checkpoint_a_cancel_before_dns_completes_never_dispatches(client, monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _public_dns)
+    create_external(client, cost=1.0, base_url="https://provider.example/v1")
+    disable_mock(client)
+    dns_entered, dns_release = threading.Event(), threading.Event()
+
+    def blocking_dns(hostname, port, *args, **kwargs):
+        dns_entered.set()
+        assert dns_release.wait(15)
+        return _public_dns(hostname, port)
+
+    monkeypatch.setattr(socket, "getaddrinfo", blocking_dns)
+    transport = install_transport(monkeypatch)
+    before = _run_ids(client)
+    pool, future = _start_run(
+        client, {"role": "ceo", "input_text": "plan", "classification": "internal"}, HO
+    )
+    try:
+        assert dns_entered.wait(15)
+        rid = _new_run_id(client, before)
+        cancelled = client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()
+        # Pending, not terminal: the attempt holds a reservation and DNS
+        # has not finished, so cancellation cannot claim completion yet.
+        assert cancelled["status"] == "cancelling"
+        assert cancelled["cancellation_pending"] is True
+        assert cancelled["cost_reserved"] > 0
+        assert cancelled["cost_complete"] is False
+        again = client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()
+        assert again["status"] == "cancelling"  # idempotent, no duplicate audit
+    finally:
+        dns_release.set()
+    run = future.result(timeout=15).json()
+    pool.shutdown()
+    assert run["status"] == "cancelled"
+    assert run["output_text"] == ""
+    assert run["cost_actual"] == 0.0 and run["cost_reserved"] == 0.0
+    assert run["cost_complete"] is True
+    assert transport.calls == []  # provably never dispatched
+    detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["status"] == "failed"
+    assert step["detail"]["dispatch_state"] == "not_dispatched"
+    assert step["detail"]["cost_kind"] == "not_dispatched"
+    assert step["detail"]["cost"] == 0.0
+    assert step["detail"]["cancellation_requested"] is True
+    events = _audit_events(client, rid)
+    names = [name for name, _ in events]
+    assert names.count("AgentRunCancellationRequested") == 1
+    assert names.count("AgentRunCancelled") == 1
+    assert names.index("AgentRunCancellationRequested") < names.index("AgentModelSettled")
+    assert names.index("AgentModelSettled") < names.index("AgentRunCancelled")
+    settled = dict(events)["AgentModelSettled"]
+    assert settled["dispatch_state"] == "not_dispatched"
+    assert float(settled["reserved_released"]) > 0
+    assert float(settled["reserved_retained"]) == 0.0
+    assert dict(events)["AgentRunCancelled"]["cost_complete"] == "True"
+
+
+def test_checkpoint_a_cancel_after_dns_before_dispatch_never_dispatches(client, monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _public_dns)
+    create_external(client, cost=1.0, base_url="https://provider.example/v1")
+    disable_mock(client)
+    dns_done = threading.Event()
+
+    def dns(hostname, port, *args, **kwargs):
+        dns_done.set()
+        return _public_dns(hostname, port)
+
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    # Block after DNS/validation, before the dispatch claim: the first
+    # kind-validation that observes a reserved step is the call-time one.
+    entered, release = threading.Event(), threading.Event()
+    original_validate_kind = ar._validate_provider_kind
+    blocked = {"done": False}
+
+    def blocking_validate_kind(kind, validated, api_key_env, external_flag):
+        if not blocked["done"]:
+            with db_session(client) as db:
+                reserved = db.scalar(
+                    ar.select(ar.AgentStep).where(ar.AgentStep.status == "reserved")
+                )
+            if reserved is not None:
+                blocked["done"] = True
+                entered.set()
+                assert release.wait(15)
+        return original_validate_kind(kind, validated, api_key_env, external_flag)
+
+    monkeypatch.setattr(ar, "_validate_provider_kind", blocking_validate_kind)
+    transport = install_transport(monkeypatch)
+    before = _run_ids(client)
+    pool, future = _start_run(
+        client, {"role": "ceo", "input_text": "plan", "classification": "internal"}, HO
+    )
+    try:
+        assert entered.wait(15)
+        assert dns_done.is_set()  # DNS completed; dispatch has not happened
+        rid = _new_run_id(client, before)
+        cancelled = client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()
+        assert cancelled["status"] == "cancelling"
+        assert cancelled["cost_reserved"] > 0
+    finally:
+        release.set()
+    run = future.result(timeout=15).json()
+    pool.shutdown()
+    assert run["status"] == "cancelled"
+    assert run["cost_actual"] == 0.0 and run["cost_reserved"] == 0.0
+    assert run["cost_complete"] is True
+    assert transport.calls == []
+    detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["status"] == "failed"
+    assert step["detail"]["dispatch_state"] == "not_dispatched"
+    assert step["detail"]["cost"] == 0.0
+    assert _event_names(client, rid).count("AgentRunCancelled") == 1
+
+
+def test_checkpoint_a_cancel_in_flight_success_settles_exact_cost(client, monkeypatch):
+    create_external(client, cost=2.0)
+    disable_mock(client)
+    entered, release = threading.Event(), threading.Event()
+    transport, calls = _blocking_transport(
+        entered, release, (200, openai_body(usage=10), {"content-type": "application/json"})
+    )
+    monkeypatch.setattr(ar, "_http_transport", transport)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    before = _run_ids(client)
+    pool, future = _start_run(
+        client, {"role": "ceo", "input_text": "plan", "classification": "internal"}, HO
+    )
+    try:
+        assert entered.wait(15)
+        rid = _new_run_id(client, before)
+        with db_session(client) as db:
+            step = db.scalar(ar.select(ar.AgentStep).where(ar.AgentStep.run_id == rid))
+            assert step.status == "dispatched"
+            assert step.detail["dispatch_state"] == "dispatch_in_progress"
+            reserve = step.detail["reserved"]
+        cancelled = client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()
+        assert cancelled["status"] == "cancelling"
+        assert cancelled["cancellation_pending"] is True
+        assert cancelled["cost_reserved"] == reserve
+        assert cancelled["cost_complete"] is False
+    finally:
+        release.set()
+    run = future.result(timeout=15).json()
+    pool.shutdown()
+    # The response arrived after cancellation: it settles exactly
+    # (10 tokens at 2.0/1k = 0.02) and only then is the run cancelled.
+    assert run["status"] == "cancelled"
+    assert run["output_text"] == ""  # result discarded, cost not discarded
+    assert run["cost_actual"] == pytest.approx(0.02)
+    assert run["cost_reserved"] == 0.0
+    assert run["cost_complete"] is True
+    assert len(calls) == 1
+    detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["status"] == "completed"
+    assert step["detail"]["dispatch_state"] == "dispatched_settled"
+    assert step["detail"]["cost_kind"] == "actual"
+    assert step["detail"]["cost"] == pytest.approx(0.02)
+    assert step["detail"]["settled_after_cancellation"] is True
+    events = _audit_events(client, rid)
+    names = [name for name, _ in events]
+    assert names.index("AgentRunCancellationRequested") < names.index("AgentModelSettled")
+    assert names.index("AgentModelSettled") < names.index("AgentRunCancelled")
+    settled = dict(events)["AgentModelSettled"]
+    assert float(settled["cost"]) == pytest.approx(0.02)
+    assert settled["cancellation_requested"] == "True"
+    assert float(dict(events)["AgentRunCancelled"]["cost_actual"]) == pytest.approx(0.02)
+    # Terminal cancel is idempotent and adds no second cancellation audit.
+    again = client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()
+    assert again["status"] == "cancelled"
+    assert _event_names(client, rid).count("AgentRunCancelled") == 1
+
+
+@pytest.mark.parametrize(
+    "outcome,dispatch_state,error_class",
+    [
+        (
+            (500, b"{}", {"content-type": "application/json"}),
+            "dispatched_failed",
+            "provider_http_500",
+        ),
+        (
+            ar.ProviderError("provider_unavailable", outcome="dispatched_unknown"),
+            "dispatched_unknown",
+            "provider_unavailable",
+        ),
+        (
+            (
+                200,
+                json.dumps({"choices": [{"message": {"content": "hi"}}]}).encode(),
+                {"content-type": "application/json"},
+            ),
+            "dispatched_unknown",
+            "usage_unknown",
+        ),
+    ],
+    ids=["dispatched_failure", "connection_loss_unknown", "missing_usage_paid"],
+)
+def test_checkpoint_a_cancel_in_flight_unsettled_cost_stays_unknown(
+    client, monkeypatch, outcome, dispatch_state, error_class
+):
+    create_external(client, cost=1.0)
+    disable_mock(client)
+    entered, release = threading.Event(), threading.Event()
+    transport, calls = _blocking_transport(entered, release, outcome)
+    monkeypatch.setattr(ar, "_http_transport", transport)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    before = _run_ids(client)
+    pool, future = _start_run(
+        client, {"role": "ceo", "input_text": "plan", "classification": "internal"}, HO
+    )
+    try:
+        assert entered.wait(15)
+        rid = _new_run_id(client, before)
+        cancelled = client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()
+        assert cancelled["status"] == "cancelling"
+    finally:
+        release.set()
+    run = future.result(timeout=15).json()
+    pool.shutdown()
+    # Cancelled, but never claiming the dispatched attempt was free:
+    # actual stays unknown and the reservation exposure is retained.
+    assert run["status"] == "cancelled"
+    assert run["cost_actual"] is None
+    assert run["cost_reserved"] > 0
+    assert run["cost_complete"] is False
+    assert len(calls) == 1  # no retry/fallback repeats a dispatched request
+    detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["status"] == "failed"
+    assert step["detail"]["dispatch_state"] == dispatch_state
+    assert step["detail"]["cost_kind"] == "reserved_unsettled"
+    assert step["detail"]["cost"] is None
+    assert step["detail"]["error_class"] == error_class
+    assert step["detail"]["settled_after_cancellation"] is True
+    assert detail["cost_reserved"] == step["detail"]["reserved"]
+    events = _audit_events(client, rid)
+    settled = dict(events)["AgentModelSettled"]
+    assert settled["dispatch_state"] == dispatch_state
+    assert float(settled["reserved_retained"]) == step["detail"]["reserved"]
+    assert settled["cost_actual"] == "None"
+    final = dict(events)["AgentRunCancelled"]
+    assert final["cost_actual"] == "None" and final["cost_complete"] == "False"
+
+
+def test_checkpoint_a_late_settlement_after_recovery_is_idempotent(client, monkeypatch):
+    create_external(client, cost=1.0)
+    disable_mock(client)
+    entered, release = threading.Event(), threading.Event()
+    transport, _calls = _blocking_transport(
+        entered, release, (200, openai_body(usage=10), {"content-type": "application/json"})
+    )
+    monkeypatch.setattr(ar, "_http_transport", transport)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    before = _run_ids(client)
+    pool, future = _start_run(
+        client, {"role": "ceo", "input_text": "plan", "classification": "internal"}, HO
+    )
+    try:
+        assert entered.wait(15)
+        rid = _new_run_id(client, before)
+        assert client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()["status"] == (
+            "cancelling"
+        )
+        # Executor is presumed dead (shutdown): stale cancelling run is
+        # recovered as interrupted/unknown, never finalized as cancelled.
+        stale = datetime.now(UTC) - timedelta(seconds=ar.STALE_RUN_SECONDS + 60)
+        with db_session(client) as db:
+            db.execute(update(ar.AgentRun).where(ar.AgentRun.id == rid).values(created_at=stale))
+            db.execute(
+                update(ar.AgentStep).where(ar.AgentStep.run_id == rid).values(created_at=stale)
+            )
+            db.commit()
+        recovered = client.post("/api/v1/agent-runs/recover", headers=HO).json()
+        assert recovered["recovered"] == [rid]
+        detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+        assert detail["status"] == "interrupted"
+        assert detail["cost_actual"] is None and detail["cost_reserved"] > 0
+        assert detail["cost_complete"] is False
+        step = _model_steps(detail)[0]
+        assert step["status"] == "interrupted"
+        assert step["detail"]["dispatch_state"] == "dispatched_unknown"
+        reserved_before = detail["cost_reserved"]
+    finally:
+        release.set()
+    run = future.result(timeout=15).json()
+    pool.shutdown()
+    # The late known response must not rewrite the recovered attempt or
+    # re-apply accounting; it is audited as an ignored late settlement.
+    assert run["status"] == "interrupted"
+    assert run["cost_actual"] is None
+    assert run["cost_reserved"] == reserved_before
+    detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["status"] == "interrupted" and step["detail"]["cost"] is None
+    events = _audit_events(client, rid)
+    names = [name for name, _ in events]
+    assert "AgentModelSettled" not in names
+    assert names.count("AgentRunRecovered") == 1
+    assert dict(events)["AgentRunRecovered"]["was_cancelling"] == "True"
+    ignored = dict(events)["AgentModelSettlementIgnored"]
+    assert float(ignored["late_cost"]) == pytest.approx(0.01)
+    assert ignored["recorded_cost"] == "None"
+
+
+def test_checkpoint_a_concurrent_cancel_and_completion_never_diverges(client, monkeypatch):
+    create_external(client, cost=1.0)
+    disable_mock(client)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    for _ in range(5):
+        entered, release = threading.Event(), threading.Event()
+        transport, calls = _blocking_transport(
+            entered, release, (200, openai_body(usage=10), {"content-type": "application/json"})
+        )
+        monkeypatch.setattr(ar, "_http_transport", transport)
+        before = _run_ids(client)
+        pool, future = _start_run(
+            client, {"role": "ceo", "input_text": "plan", "classification": "internal"}, HO
+        )
+        assert entered.wait(15)
+        rid = _new_run_id(client, before)
+        barrier = threading.Barrier(2)
+        cancel_pool = ThreadPoolExecutor(max_workers=1)
+
+        def cancel():
+            barrier.wait(15)
+            return client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()
+
+        cancel_future = cancel_pool.submit(cancel)
+        barrier.wait(15)
+        release.set()  # completion and cancellation race from here
+        cancel_future.result(timeout=15)
+        cancel_pool.shutdown()
+        run = future.result(timeout=15).json()
+        pool.shutdown()
+        assert len(calls) == 1
+        assert run["status"] in ("succeeded", "cancelled")
+        # Whichever side won, step cost and run accounting agree exactly.
+        assert run["cost_actual"] == pytest.approx(0.01)
+        assert run["cost_reserved"] == 0.0
+        assert run["cost_complete"] is True
+        detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+        step = _model_steps(detail)[0]
+        assert step["detail"]["dispatch_state"] == "dispatched_settled"
+        assert step["detail"]["cost"] == pytest.approx(run["cost_actual"])
+        names = _event_names(client, rid)
+        assert names.count("AgentModelSettled") == 1
+        assert names.count("AgentRunSucceeded") + names.count("AgentRunCancelled") == 1
+        if run["status"] == "cancelled":
+            assert run["output_text"] == ""
+        else:
+            assert run["output_text"] == "external answer"
+
+
+def test_checkpoint_a_not_dispatched_retry_releases_first_reservation(client, monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _public_dns)
+    create_external(client, cost=1.0, base_url="https://provider.example/v1")
+    disable_mock(client)
+    dns_calls = {"n": 0}
+    lock = threading.Lock()
+
+    def flaky_dns(hostname, port, *args, **kwargs):
+        with lock:
+            dns_calls["n"] += 1
+            first = dns_calls["n"] == 1
+        if first:
+            raise socket.gaierror("temporary failure")
+        return _public_dns(hostname, port)
+
+    monkeypatch.setattr(socket, "getaddrinfo", flaky_dns)
+    transport = install_transport(
+        monkeypatch, [(200, openai_body(usage=10), {"content-type": "application/json"})]
+    )
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "plan", "classification": "internal"},
+        headers=HO,
+    ).json()
+    # DNS failure is provably undispatched: retry is safe, its reservation
+    # is released, and the second attempt settles exactly.
+    assert run["status"] == "succeeded"
+    assert len(transport.calls) == 1
+    assert run["cost_actual"] == pytest.approx(0.01)
+    assert run["cost_reserved"] == 0.0 and run["cost_complete"] is True
+    detail = client.get(f"/api/v1/agent-runs/{run['id']}", headers=HO).json()
+    steps = _model_steps(detail)
+    assert [s["status"] for s in steps] == ["failed", "completed"]
+    assert steps[0]["detail"]["dispatch_state"] == "not_dispatched"
+    assert steps[0]["detail"]["cost"] == 0.0
+    assert steps[1]["detail"]["dispatch_state"] == "dispatched_settled"
+    settled = [d for n, d in _audit_events(client, run["id"]) if n == "AgentModelSettled"]
+    assert [s["dispatch_state"] for s in settled] == ["not_dispatched", "dispatched_settled"]
+
+
+def test_checkpoint_a_real_transport_dispatch_classification(monkeypatch):
+    validated = ar.ValidatedURL(
+        scheme="https",
+        hostname="provider.example",
+        port=443,
+        path="/v1",
+        external=True,
+        loopback=False,
+        addresses=(PUBLIC_IP,),
+    )
+
+    class FakeSock:
+        def settimeout(self, _value):
+            pass
+
+    def make_conn(connect_error=None, response_error=None):
+        class FakeConn:
+            def __init__(self, *args, **kwargs):
+                self.sock = None
+
+            def connect(self):
+                if connect_error is not None:
+                    raise connect_error
+                self.sock = FakeSock()
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                raise response_error
+
+            def close(self):
+                pass
+
+        return FakeConn
+
+    # Connect failure before any request bytes: provably not dispatched.
+    monkeypatch.setattr(ar, "_PinnedHTTPSConnection", make_conn(connect_error=OSError("refused")))
+    with pytest.raises(ar.ProviderError) as exc:
+        ar._http_transport(validated, "/v1/chat/completions", {}, {}, 5.0)
+    assert exc.value.outcome == "not_dispatched" and exc.value.retryable is True
+    assert exc.value.dispatched is False
+    # Timeout after dispatch: unknown outcome, never zero/not-sent.
+    monkeypatch.setattr(ar, "_PinnedHTTPSConnection", make_conn(response_error=TimeoutError()))
+    with pytest.raises(ar.ProviderError) as exc:
+        ar._http_transport(validated, "/v1/chat/completions", {}, {}, 5.0)
+    assert exc.value.error_class == "provider_timeout"
+    assert exc.value.outcome == "dispatched_unknown" and exc.value.dispatched is True
+    # Connection loss while reading: dispatch uncertain => unknown.
+    monkeypatch.setattr(
+        ar, "_PinnedHTTPSConnection", make_conn(response_error=ConnectionResetError())
+    )
+    with pytest.raises(ar.ProviderError) as exc:
+        ar._http_transport(validated, "/v1/chat/completions", {}, {}, 5.0)
+    assert exc.value.outcome == "dispatched_unknown"
+
+
+def test_checkpoint_a_timeout_after_dispatch_cancel_stays_unknown(client, monkeypatch):
+    create_external(client, cost=1.0)
+    disable_mock(client)
+    entered, release = threading.Event(), threading.Event()
+
+    class FakeSock:
+        def settimeout(self, _value):
+            pass
+
+    class BlockingTimeoutConn:
+        def __init__(self, *args, **kwargs):
+            self.sock = None
+
+        def connect(self):
+            self.sock = FakeSock()
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            entered.set()
+            assert release.wait(15)
+            raise TimeoutError()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ar, "_PinnedHTTPSConnection", BlockingTimeoutConn)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    before = _run_ids(client)
+    pool, future = _start_run(
+        client, {"role": "ceo", "input_text": "plan", "classification": "internal"}, HO
+    )
+    try:
+        assert entered.wait(15)
+        rid = _new_run_id(client, before)
+        assert client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=HO).json()["status"] == (
+            "cancelling"
+        )
+    finally:
+        release.set()
+    run = future.result(timeout=15).json()
+    pool.shutdown()
+    assert run["status"] == "cancelled"
+    assert run["cost_actual"] is None and run["cost_reserved"] > 0
+    assert run["cost_complete"] is False
+    detail = client.get(f"/api/v1/agent-runs/{rid}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["detail"]["dispatch_state"] == "dispatched_unknown"
+    assert step["detail"]["error_class"] == "provider_timeout"
+    assert detail["cost_reserved"] == step["detail"]["reserved"]
+
+
+def test_checkpoint_a_recover_reserved_not_dispatched_releases(client):
+    run = client.post(
+        "/api/v1/agent-runs", json={"role": "qa_engineer", "input_text": "verify"}, headers=H
+    ).json()
+    stale = datetime.now(UTC) - timedelta(seconds=ar.STALE_RUN_SECONDS + 60)
+    with db_session(client) as db:
+        db.execute(
+            update(ar.AgentRun)
+            .where(ar.AgentRun.id == run["id"])
+            .values(
+                status="running",
+                version=ar.AgentRun.version + 1,
+                cost_actual=0.5,
+                cost_reserved=1.25,
+                created_at=stale,
+            )
+        )
+        db.add(
+            ar.AgentStep(
+                run_id=run["id"],
+                step_number=99,
+                kind="model",
+                name="ext",
+                status="reserved",
+                detail={
+                    "reserved": 1.25,
+                    "dispatch_state": "not_dispatched",
+                    "cost_kind": "reserved",
+                    "cost": None,
+                },
+                created_at=stale,
+            )
+        )
+        db.execute(
+            update(ar.AgentStep).where(ar.AgentStep.run_id == run["id"]).values(created_at=stale)
+        )
+        db.commit()
+    assert client.post("/api/v1/agent-runs/recover", headers=HO).json()["recovered"] == [run["id"]]
+    detail = client.get(f"/api/v1/agent-runs/{run['id']}", headers=H).json()
+    # Shutdown before the dispatch claim: provably never dispatched (and
+    # the claim gate proves it never will be), so the reservation is
+    # released and the known actual is preserved, not nulled.
+    assert detail["status"] == "interrupted"
+    assert detail["cost_actual"] == 0.5
+    assert detail["cost_reserved"] == 0.0
+    assert detail["cost_complete"] is True
+    step = [s for s in detail["steps"] if s["step_number"] == 99][0]
+    assert step["status"] == "interrupted"
+    assert step["detail"]["dispatch_state"] == "not_dispatched"
+    assert step["detail"]["cost"] == 0.0
+    recovered = dict(_audit_events(client, run["id"]))["AgentRunRecovered"]
+    assert float(recovered["reserved_released"]) == 1.25
+    assert recovered["cost_unknown"] == "False"
+
+
+def test_checkpoint_a_cancel_after_settled_step_preserves_accounting(client, monkeypatch):
+    original = ar._mock_complete
+    entered, release = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def blocking_second(provider_config, prompt):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            entered.set()
+            assert release.wait(15)
+        return original(provider_config, prompt)
+
+    monkeypatch.setattr(ar, "_mock_complete", blocking_second)
+    before = _run_ids(client)
+    pool, future = _start_run(
+        client, {"role": "backend_developer", "input_text": "TOOL:echo now"}, H
+    )
+    try:
+        assert entered.wait(15)
+        rid = _new_run_id(client, before)
+        cancelled = client.post(f"/api/v1/agent-runs/{rid}/cancel", headers=H).json()
+        assert cancelled["status"] == "cancelling"
+    finally:
+        release.set()
+    run = future.result(timeout=15).json()
+    pool.shutdown()
+    assert run["status"] == "cancelled"
+    assert run["output_text"] == ""
+    assert run["cost_actual"] == 0.0 and run["cost_reserved"] == 0.0
+    assert run["cost_complete"] is True
+    detail = client.get(f"/api/v1/agent-runs/{rid}", headers=H).json()
+    steps = _model_steps(detail)
+    assert [s["status"] for s in steps] == ["completed", "completed"]
+    assert steps[0]["detail"]["settled_after_cancellation"] is False
+    assert steps[1]["detail"]["settled_after_cancellation"] is True
+    assert steps[1]["detail"]["dispatch_state"] == "dispatched_settled"
+    assert [s for s in detail["steps"] if s["kind"] == "tool"][0]["status"] == "completed"
+
+
+def test_checkpoint_a_unexpected_transport_error_settles_unknown(client, monkeypatch):
+    create_external(client, cost=1.0)
+    disable_mock(client)
+
+    def exploding_transport(validated, path, payload, headers, timeout):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ar, "_http_transport", exploding_transport)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "plan", "classification": "internal"},
+        headers=HO,
+    ).json()
+    # Claim was taken before the failure: unknown, reservation retained,
+    # never a dangling dispatched step or a silent zero.
+    assert run["status"] == "failed"
+    assert run["error_class"] == "provider_internal_error"
+    assert run["cost_actual"] is None and run["cost_reserved"] > 0
+    detail = client.get(f"/api/v1/agent-runs/{run['id']}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["status"] == "failed"
+    assert step["detail"]["dispatch_state"] == "dispatched_unknown"
+
+
+def test_checkpoint_a_migration_0008_cancelling_and_dispatched(tmp_path):
+    import sqlite3
+
+    from alembic.config import Config
+
+    from alembic import command
+
+    url = f"sqlite:///{tmp_path}/mig8.db"
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "head")
+    conn = sqlite3.connect(tmp_path / "mig8.db")
+    assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
+        "0008_cancelling_dispatch"
+    )
+    conn.execute(
+        "INSERT INTO agent_profiles (id, role, system_prompt, allowed_tools,"
+        " max_steps, budget_units, enabled, created_at) VALUES"
+        " ('a1', 'ceo', 'plan', '[]', 8, 100.0, 1, '2027-01-01 00:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO agent_runs (id, agent_id, task_id, status, classification,"
+        " provider_name, model, input_text, output_text, steps_used,"
+        " cost_reserved, cost_actual, error_class, idempotency_key, version,"
+        " created_at, ended_at) VALUES ('r1', 'a1', NULL, 'cancelling',"
+        " 'internal', 'ext', 'ext-1', 'plan', '', 1, 1.5, 0.0, '', NULL, 3,"
+        " '2027-01-01 00:00:00', NULL)"
+    )
+    conn.execute(
+        "INSERT INTO agent_steps (id, run_id, step_number, kind, name, status,"
+        " detail, created_at) VALUES ('s1', 'r1', 1, 'model', 'ext',"
+        " 'dispatched', '{}', '2027-01-01 00:00:00')"
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE agent_runs SET status = 'bogus' WHERE id = 'r1'")
+    conn.rollback()
+    conn.close()
+    # Downgrade records unproven rows honestly as interrupted/unknown.
+    command.downgrade(cfg, "0007_agent_invariants_slots")
+    conn = sqlite3.connect(tmp_path / "mig8.db")
+    assert conn.execute(
+        "SELECT status, cost_actual FROM agent_runs WHERE id = 'r1'"
+    ).fetchone() == ("interrupted", None)
+    assert conn.execute("SELECT status FROM agent_steps WHERE id = 's1'").fetchone()[0] == (
+        "interrupted"
+    )
+    conn.close()
+    command.upgrade(cfg, "head")

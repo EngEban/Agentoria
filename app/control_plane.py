@@ -317,7 +317,7 @@ def _startup_lock(key: str) -> threading.Lock:
         return _startup_locks.setdefault(key, threading.Lock())
 
 
-_ALEMBIC_HEAD = "0007_agent_invariants_slots"
+_ALEMBIC_HEAD = "0008_cancelling_dispatch"
 _CORE_TABLES = {"company", "projects", "tasks", "approvals", "audit_records"}
 _EXECUTION_TABLES = {
     "execution_authorizations",
@@ -366,9 +366,13 @@ def _legacy_stamp_revision(insp, tables: set[str]) -> str | None:
         if {"target_version", "target_status"} <= approval_cols and (
             "uq_approvals_pending_action_target" in approval_indexes
         ):
-            # 0006 shape without slots: let 0007 finish the job.
+            # 0006 shape without slots: let 0007 finish the job. With
+            # slots the shape is 0007; stamp that (not head) so 0008
+            # still runs and widens the agent status checks.
             return (
-                _ALEMBIC_HEAD if "execution_slots" in tables else "0006_approval_snapshot_binding"
+                "0007_agent_invariants_slots"
+                if "execution_slots" in tables
+                else "0006_approval_snapshot_binding"
             )
         # 0005 shape (or a partially-applied 0006): let the 0006
         # migration finish the job instead of stamping head.
