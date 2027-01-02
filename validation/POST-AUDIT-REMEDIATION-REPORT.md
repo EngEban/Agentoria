@@ -578,3 +578,86 @@ exact-count expectation of 53 passed / 1 filtered remains correct.
 Verdict remains BLOCKED until a full Linux + Windows CI run passes on
 the exact new head (including clippy, Rust exact count, NSIS, K1).
 Nothing was merged; `main` untouched.
+
+## 21. Final appendix (2027-01-02): full CI green — READY FOR OWNER REVIEW
+
+History above is preserved as written, including the two failed CI runs
+and their root fixes (§20). This appendix records the final evidence.
+
+### Final CI evidence
+
+CI run `53328453035` (validation #32) on Draft PR #4 (CI only, base
+`main`, head `remediation/batches-01-04-post-audit`), code head
+`e9a28f7abaf05375eb0af6342b5358a95e1942f0`: **Success in 23m 5s, no
+failed step.**
+
+- Linux-validation, success in 4m 1s: App tests 330 passed;
+  Batch 01 unit, integration and packaging tests passed; Frontend
+  install/build/test passed with `npm test` 5/5.
+- Windows-validation, success in 23m 1s: App tests 328 passed /
+  2 skipped (POSIX-only); PyInstaller sidecars built and smoked;
+  Frontend install/build/test passed with `npm test` 5/5; Rust
+  fmt/check/clippy (`-D warnings`) passed; Rust unit tests exact
+  count 53 passed / 1 filtered; Tauri NSIS bundle built; K3
+  AppContainer adversarial matrix passed; K2 WebView2 presence
+  passed; K1 installer lifecycle passed; installer artifact uploaded
+  (31.8 MB) together with the Linux and Windows log artifacts.
+
+### Failure chain that led here (both root-fixed, no gate weakened)
+
+1. Run `53318842183`: Windows process-tree termination claimed
+   verified success while a descendant kept working (Job Object
+   `ActiveProcesses == 0` was not proof). Root fix: verified union
+   termination and containment (§20), proven by run `53324467720`
+   Windows App tests 328 passed / 2 skipped.
+2. Run `53324467720`: Rust clippy `-D warnings` rejected a redundant
+   closure in the native owner-confirmation path. Root fix: pass the
+   function item directly, verified locally with clippy on all targets
+   (§20), proven by the green run above.
+
+### Verdict
+
+**READY FOR OWNER REVIEW.** No CRITICAL or HIGH finding remains open:
+the three independent reviews and the comprehensive adversarial
+enemy-of-the-project review are closed (§10–§12), local gates passed
+(§13), and full Linux + Windows CI is now green on the code head
+`e9a28f7` as recorded above.
+
+### Honesty boundaries that remain (unchanged by the green CI)
+
+- AppContainer is proven only as the K3 spike on Windows CI; it is
+  **not** integrated into the production execution path, and no
+  production OS-sandbox claim is made.
+- Live providers (real credentials/connectivity), real tool-calling,
+  WebView2 missing-runtime behavior on a clean machine,
+  `artifact_write` as an actual write (still proposal/record only),
+  and exactly-once external execution remain **UNVERIFIED /
+  unclaimed**.
+- M5 (desktop provider keys / workspace cwd) remains out of
+  remediation scope and open for an explicit owner decision (§12).
+- The local workflow variant that makes independent gates run with
+  `if: !cancelled()` (§20) has not been uploaded; uploading it later
+  is optional hardening of failure visibility, not a condition of
+  this verdict, because the current uploaded workflow just produced a
+  complete green run with every gate executed.
+- Nothing was merged; `main` is unchanged
+  (`15b467b67be4f2fc628d63e12a1d56d1b282a51f`); Draft PR #4 remains a
+  draft for CI only. Batch 05 is not authorized and has not started.
+
+### Head relationship
+
+The commit that adds this appendix changes the branch head after the
+green CI run. That is a documentation-only change: CI run
+`53328453035` proves the code head `e9a28f7`; this report commit does
+not alter code, tests, or the workflow, and no claim is made that CI
+ran on the report commit itself. Any future code change needs its own
+CI run on its exact head.
+
+### Owner decisions remaining
+
+1. Accept or reject this remediation (READY FOR OWNER REVIEW is a
+   recommendation, not acceptance).
+2. Separately: whether to approve an organized merge/closure of the
+   batch and remediation branches, or keep them unmerged.
+3. Separately: whether to commission Batch 05, decide M5, or upload
+   the optional independent-gates workflow variant.
