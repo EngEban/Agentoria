@@ -291,6 +291,7 @@ _SENSITIVE_CORE = (
     rf"master{_SEP}key|session{_SEP}key|auth{_SEP}key|client{_SEP}secret|"
     rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:key|signature)|"
     rf"secrets?(?:{_SEP}key)?|token|passwords?|passwd|pwd|passphrase|"
+    rf"one{_SEP}time{_SEP}(?:password|code|pin)|otp|pin|"
     rf"authorization|cookie|session(?:{_SEP}id)?|credentials?|auth|key|"
     rf"ssn|social{_SEP}security(?:{_SEP}number)?|"
     rf"(?:credit{_SEP})?card(?:{_SEP}number)?|cvv|cvc|iban|"
@@ -306,12 +307,23 @@ _CAMEL_CORE = (
     r"ApiKey|AccessKey|AccountKey|SshKey|SSHKey|PrivateKey|PublicKey|"
     r"EncryptionKey|SigningKey|MasterKey|SessionKey|AuthKey|ClientSecret|"
     r"AppSecret|ApiSecret|SharedAccessKey|SecretKey|Secret|Token|Password|"
-    r"Passwd|Passphrase|Credentials?|Authorization|Cookie|SessionId|SessionID"
+    r"Passwd|Passphrase|Credentials?|Authorization|Cookie|SessionId|SessionID|"
+    r"Otp|OTP|Pin"
 )
+# Label detection is explicitly bounded so it stays linear (H-01): at
+# most 4 prefix segments and 4 suffix segments of at most 64 chars
+# each around a bounded core, so the work per start position is a
+# small constant no matter how long the input is. The previous
+# unbounded ``(?:segment[_-])*`` / ``(?:[_-]segment)*`` stars
+# backtracked catastrophically on separator-dense text ("a-"*4000
+# took tens of seconds), and every sink (run input, provider text,
+# artifact text, run listing) paid it. A label longer than these
+# bounds is not a plausible credential label; the core inside it
+# still matches at its own start where a boundary exists.
+_LABEL_PREFIX = r"(?:[A-Za-z0-9]{1,64}[_-]){0,4}"
+_LABEL_SUFFIX = r"(?:[_-][A-Za-z0-9]{1,64}|[0-9]{1,12}){0,4}"
 _SENSITIVE_KEY = (
-    rf"(?:[A-Za-z0-9]+[_-])*(?:{_SENSITIVE_CORE})(?:[_-][A-Za-z0-9]+|[0-9]+)*"
-    # Bounded segment lengths: an unbounded prefix star backtracks
-    # catastrophically on long lowercase runs (e.g. a 3000-char artifact).
+    rf"{_LABEL_PREFIX}(?:{_SENSITIVE_CORE}){_LABEL_SUFFIX}"
     rf"|(?-i:(?:[a-z]{{1,24}}|[A-Z][a-z]{{1,24}})?(?:{_CAMEL_CORE})"
     r"(?:[A-Z][A-Za-z0-9]{0,24}|[0-9]{1,6})?)"
     # Concatenated compounds with no separator at all.
@@ -320,6 +332,55 @@ _SENSITIVE_KEY = (
     r"|(?:aws|client|app|api)secret"
     r"|(?:access|refresh|auth|session)token"
 )
+# Strong credential labels whose unquoted value may be a multi-word
+# phrase: the whole phrase (to end of line) is the secret, not only
+# its first word. Personal-identifier labels (ssn/card/phone/iban)
+# are excluded: their values are numeric shapes handled below, and
+# eating the rest of the line after them would destroy benign text.
+# Password-family labels are handled by their own full-line rule.
+_STRONG_CORE = (
+    rf"api{_SEP}key|access{_SEP}key|account{_SEP}key|ssh{_SEP}key|"
+    rf"private{_SEP}key|encryption{_SEP}key|signing{_SEP}key|"
+    rf"master{_SEP}key|session{_SEP}key|auth{_SEP}key|client{_SEP}secret|"
+    rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:key|signature)|"
+    rf"secrets?(?:{_SEP}key)?|token|credentials?|auth|key|"
+    rf"one{_SEP}time{_SEP}(?:code|pin)|otp|pin|session(?:{_SEP}id)?"
+)
+_STRONG_KEY = (
+    rf"{_LABEL_PREFIX}(?:{_STRONG_CORE}){_LABEL_SUFFIX}"
+    rf"|(?-i:(?:[a-z]{{1,24}}|[A-Z][a-z]{{1,24}})?(?:{_CAMEL_CORE})"
+    r"(?:[A-Z][A-Za-z0-9]{0,24}|[0-9]{1,6})?)"
+    r"|(?:aws|azure|gcp|account|ssh|api|access|private|public|client|"
+    r"encryption|signing|master|session|auth|sharedaccess)key"
+    r"|(?:aws|client|app|api)secret"
+    r"|(?:access|refresh|auth|session)token"
+)
+# A multi-word secret phrase after a strong label: the first token,
+# then further words of at most 64 chars each. The word bound (with
+# the following-delimiter lookahead, so a longer token is never
+# partially eaten) keeps a long benign tail on the same line -- e.g.
+# a 3000-char artifact body after ``api_key=<value> `` -- intact,
+# while ordinary phrase words are all consumed. A following
+# ``name=value`` assignment stops the phrase: it is a new field,
+# redacted on its own if sensitive.
+_PHRASE_VALUE = (
+    r"[^\s,;}\]]++"
+    r"(?:[ \t]+[^\s,;}\]=]{1,64}(?=[ \t]|$|[,;}\]]))*+"
+)
+# Already-redacted values are left alone (idempotence): stored
+# approval inputs are re-normalized on decide/resume/detail, and
+# mangling them would break the hash binding. The possessive
+# delimiter whitespace in the rules below prevents the engine from
+# giving a space back so this lookahead sees `` [redacted]`` and
+# wrongly proceeds to eat the rest of the line.
+_NOT_REDACTED = r"(?![\"']?\[redacted\][\"']?(?:[ \t]|$|[,;}\]]))"
+# A label starts where the previous character is not part of a
+# longer separated label: not alnum/underscore, and not an
+# alnum-hyphen pair (``a-a-a-...`` would otherwise offer a fresh
+# label start at every segment). A leading hyphen run (CLI style
+# ``--api_key=``) or a hyphen after punctuation still allows the
+# label, and a compound label matches from its first segment.
+_LABEL_START = r"(?<![A-Za-z0-9_])(?<![A-Za-z0-9]-)"
 
 # Cyrillic/Greek look-alikes that NFKC does not fold to Latin.
 _CONFUSABLES = str.maketrans(
@@ -409,15 +470,26 @@ def _normalize_for_redaction(value: str) -> str:
 
 def _redact_plain(value: str) -> str:
     value = re.sub(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        r"-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----.*?-----END [A-Z ]{0,32}PRIVATE KEY-----",
         "[redacted-private-key]",
         value,
         flags=re.I | re.S,
     )
-    # URL userinfo and sensitive query parameters.
-    value = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1[redacted]@", value)
+    # A BEGIN with no END (truncated paste) still carries key
+    # material: everything from the header to end of text goes.
     value = re.sub(
-        rf"(?i)([?&#](?:{_SENSITIVE_KEY}|signature|sig)=)[^&\s#]+",
+        r"-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----.*\Z",
+        "[redacted-private-key]",
+        value,
+        flags=re.I | re.S,
+    )
+    # URL userinfo and sensitive query parameters. Possessive value
+    # runs: their charsets exclude the terminator, so backtracking
+    # could never turn a failure into a match; possessive keeps the
+    # scan linear on long separator-free runs.
+    value = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,31}+://)[^/@\s]++@", r"\1[redacted]@", value)
+    value = re.sub(
+        rf"(?i)([?&#](?:{_SENSITIVE_KEY}|signature|sig)=)[^&\s#]++",
         r"\1[redacted]",
         value,
     )
@@ -425,44 +497,61 @@ def _redact_plain(value: str) -> str:
     # cookie headers. Schemes run before assignments so the credential
     # itself, not just the scheme word, is removed.
     value = re.sub(
-        r"(?i)\b(Bearer|Basic|Token|ApiKey|API-Key)\s+[A-Za-z0-9._~+/=-]+",
+        r"(?i)\b(Bearer|Basic|Token|ApiKey|API-Key)(?![ \t]+is(?:[ \t]|$))"
+        r"\s++[A-Za-z0-9._~+/=-]++",
         r"\1 [redacted]",
         value,
     )
     # Whole header value, wherever it appears: Digest parameters and
     # cookie pairs carry credentials beyond the first token.
     value = re.sub(
-        r"(?i)\b(authorization|cookie|set-cookie)(\s*:)[^\n]*", r"\1\2 [redacted]", value
+        r"(?i)\b(authorization|cookie|set-cookie)(\s*:)[^\n]*+", r"\1\2 [redacted]", value
     )
     # Quoted JSON / assignments first, then unquoted assignments.
     # Redaction is idempotent (already-[redacted] values are left
     # alone): stored approval inputs are re-normalized on decide/
     # resume/detail, and mangling them would break the hash binding.
     value = re.sub(
-        rf"""(?i)(["']?(?:{_SENSITIVE_KEY})["']?\s*[:=]\s*")([^"]*)(")""",
+        rf"""(?i){_LABEL_START}(["']?(?:{_SENSITIVE_KEY})["']?\s*[:=]\s*")([^"]*+)(")""",
         r"\1[redacted]\3",
         value,
     )
     value = re.sub(
-        rf"(?i)(['\"]?(?:{_SENSITIVE_KEY})['\"]?\s*[:=]\s*')([^']*)(')",
+        rf"(?i){_LABEL_START}(['\"]?(?:{_SENSITIVE_KEY})['\"]?\s*[:=]\s*')([^']*+)(')",
         r"\1[redacted]\3",
         value,
     )
+    # Unquoted password/passphrase values may contain spaces; redact
+    # to end of line rather than only the first word. This runs
+    # before the single-token rule: afterwards the value would
+    # already read [redacted] and the phrase tail would survive.
     value = re.sub(
-        rf"(?i)\b({_SENSITIVE_KEY})\b(\s*[:=]\s*)(?!\[redacted\])[^\s,;}}\]]+",
+        rf"(?i)\b(passwords?|passwd|passphrase)(\s*[:=]\s*+){_NOT_REDACTED}[^\n]++",
         r"\1\2[redacted]",
         value,
     )
-    # Unquoted password/passphrase values may contain spaces; redact to
-    # end of line rather than only the first word.
+    # Strong credential labels likewise take a multi-word phrase
+    # value (``token: correct horse battery``), bounded as
+    # _PHRASE_VALUE describes so a long benign tail survives.
     value = re.sub(
-        r"(?i)\b(passwords?|passwd|passphrase)(\s*[:=]\s*)(?!\[redacted\](?:\s|$))[^\n]+",
+        rf"(?i){_LABEL_START}({_STRONG_KEY})\b(\s*[:=]\s*+){_NOT_REDACTED}{_PHRASE_VALUE}",
         r"\1\2[redacted]",
         value,
     )
-    # ``label is <value>`` phrasing for the strongest credential labels.
     value = re.sub(
-        rf"(?i)\b({_SENSITIVE_KEY})\b(\s+is\s+)(?!\[redacted\])[^\s,;}}\]]+",
+        rf"(?i){_LABEL_START}({_SENSITIVE_KEY})\b(\s*[:=]\s*+){_NOT_REDACTED}[^\s,;}}\]]++",
+        r"\1\2[redacted]",
+        value,
+    )
+    # ``label is <value>`` phrasing: a phrase for strong labels,
+    # a single token for the remaining sensitive labels.
+    value = re.sub(
+        rf"(?i){_LABEL_START}({_STRONG_KEY})\b(\s+is\s++){_NOT_REDACTED}{_PHRASE_VALUE}",
+        r"\1\2[redacted]",
+        value,
+    )
+    value = re.sub(
+        rf"(?i){_LABEL_START}({_SENSITIVE_KEY})\b(\s+is\s++)(?!\[redacted\])[^\s,;}}\]]++",
         r"\1\2[redacted]",
         value,
     )
@@ -524,8 +613,18 @@ def _redact_plain(value: str) -> str:
         "[redacted]",
         value,
     )
-    # Email addresses are personal data and do not belong in prompts/logs.
-    value = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[redacted-email]", value)
+    # Email addresses are personal data and do not belong in
+    # prompts/logs. Local part and domain labels are bounded (RFC
+    # limits) and possessive: the unbounded ``+`` runs backtracked
+    # quadratically on long hyphen/letter runs with no ``@`` (H-01).
+    value = re.sub(
+        r"\b[A-Za-z0-9._%+-]{1,64}+@"
+        r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?){0,8}"
+        r"\.[A-Za-z]{2,63}\b",
+        "[redacted-email]",
+        value,
+    )
     return sanitize(value)
 
 
@@ -571,6 +670,22 @@ def redact_value(value: object, _depth: int = 0) -> object:
     return redact(str(value))[:2000]
 
 
+def _approval_not_expired_clause():
+    """SQL condition: the persisted approval expiry is still future.
+
+    Expiry lives in the step detail JSON, so the final decide/resume
+    CAS evaluates it in the database (M-04) instead of trusting a
+    Python-side check made moments earlier: an approval that expires
+    between the check and the conditional update must not be decided
+    or consumed. ``strftime`` normalizes the stored ISO offset to
+    UTC with millisecond precision; a missing/unparseable expiry
+    yields NULL and the row does not match (fail closed).
+    """
+    return func.strftime(
+        "%Y-%m-%d %H:%M:%f", func.json_extract(AgentStep.detail, "$.expires_at")
+    ) > func.strftime("%Y-%m-%d %H:%M:%f", now().isoformat())
+
+
 def _audit(db: Session, event: str, entity_type: str, entity_id: str, actor: str, detail=None):
     safe = redact_value(detail or {})
     audit(db, event, entity_type, entity_id, actor, safe if isinstance(safe, dict) else {})
@@ -596,7 +711,8 @@ def _contains_sensitive(text: object) -> bool:
         re.search(
             r"(?i)\b(confidential|private|secret|password|passwd|passphrase|"
             r"credentials?|api[ ._-]?key|access[ ._-]?key|accountkey|ssh[ ._-]?key|"
-            r"aws[ ._-]?secret|token|ssn|social[ -]security|credit[ -]card|"
+            r"aws[ ._-]?secret|token|otp|one[ ._-]?time[ ._-]?(?:code|pin)|"
+            r"ssn|social[ -]security|credit[ -]card|"
             r"card[ -]number|phone[ -]number)\b"
             r"|(?-i:(?:[a-z]{1,24})?(?:" + _CAMEL_CORE + r")(?![a-z]))",
             normalized,
@@ -3329,6 +3445,9 @@ def register_agents(app, factory, auth, get_db) -> None:
                 AgentStep.id == aid,
                 AgentStep.run_id == rid,
                 AgentStep.status == "awaiting_approval",
+                # Expiry re-evaluated inside the CAS (M-04), not only
+                # by the Python check above.
+                _approval_not_expired_clause(),
                 AgentStep.run_id.in_(
                     select(AgentRun.id).where(
                         AgentRun.id == rid, AgentRun.status == "awaiting_approval"
@@ -3342,6 +3461,8 @@ def register_agents(app, factory, auth, get_db) -> None:
         )
         if changed.rowcount != 1:
             db.rollback()
+            if expires_at <= now():
+                raise HTTPException(409, "approval_expired")
             raise HTTPException(409, "already_decided")
         _audit(
             db,
@@ -3482,6 +3603,8 @@ def register_agents(app, factory, auth, get_db) -> None:
                 AgentStep.id == step.id,
                 AgentStep.run_id == rid,
                 AgentStep.status == "approved_approval",
+                # Expiry re-evaluated inside the consume CAS (M-04).
+                _approval_not_expired_clause(),
             )
             .values(
                 status="consumed_approval", detail=_redact_detail_preserving_input(consumed_detail)
@@ -3489,6 +3612,9 @@ def register_agents(app, factory, auth, get_db) -> None:
         )
         if consumed.rowcount != 1:
             db.rollback()
+            expiry = _approval_expiry(detail)
+            if expiry is None or expiry <= now():
+                raise HTTPException(409, "approval_expired")
             raise HTTPException(409, "approval_already_consumed")
         if not _cas_run(
             db, rid, ("awaiting_approval",), {"status": "running"}, expected_version=run.version

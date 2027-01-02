@@ -1933,6 +1933,108 @@ def test_audit3_redaction_long_input_not_catastrophic():
     assert _time.monotonic() - start < 5
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "a-" * 4000,  # 8000 chars, hyphen-dense (was ~38s)
+        "a_" * 4000,  # 8000 chars, underscore-dense
+        "token-" * 1333,
+        "api_key-" * 1000,
+        "x" * 8000,
+        "aB" * 4000,  # camel-case dense
+        "word " * 1600,
+    ],
+)
+def test_redact_separator_dense_input_is_linear(raw):
+    # H-01: label detection is bounded (segment count/length), so
+    # separator-dense input at the largest sink size (8000 chars)
+    # redacts in well under a second. The bound is generous against
+    # CI jitter but orders of magnitude below the old exponential.
+    start = time.monotonic()
+    assert ar.redact(raw) == raw
+    assert time.monotonic() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "token: correct horse supersecret123 staple",
+        "secret: my supersecret123 phrase here",
+        "api_key=correct horse supersecret123",
+        "the token is correct horse supersecret123",
+        "otp: 123456",
+        "pin: 9876",
+        "otp_code=123456",
+        "myOtp=123456",
+        "one-time code: 123456",
+        "-----BEGIN PRIVATE KEY-----\nsupersecret123\nmore key material",
+        "-----BEGIN RSA PRIVATE KEY-----\nsupersecret123",
+    ],
+)
+def test_redact_strong_label_phrase_and_variants(raw):
+    redacted = ar.redact(raw)
+    assert "supersecret123" not in redacted, (raw, redacted)
+    assert "123456" not in redacted, (raw, redacted)
+    assert "9876" not in redacted, (raw, redacted)
+    assert ar.redact(redacted) == redacted  # idempotent
+
+
+def test_approval_expiry_clause_evaluated_in_cas(client):
+    # M-04: the decide/resume CAS itself must refuse an expired
+    # approval, evaluated in SQL against the persisted detail, so
+    # expiry between the Python pre-check and the update cannot be
+    # decided/consumed. Missing expiry fails closed (NULL).
+    run, approval_id = _awaiting_approval(client)
+    with db_session(client) as db:
+        step = db.get(ar.AgentStep, approval_id)
+        original = dict(step.detail)
+        for expires, expected in (
+            ("2000-01-01T00:00:00+00:00", 0),
+            ("2999-01-01T00:00:00+00:00", 1),
+            (None, 0),
+            ("not-a-date", 0),
+        ):
+            detail = dict(original)
+            if expires is None:
+                detail.pop("expires_at", None)
+            else:
+                detail["expires_at"] = expires
+            step.detail = detail
+            db.commit()
+            changed = db.execute(
+                update(ar.AgentStep)
+                .execution_options(synchronize_session=False)
+                .where(
+                    ar.AgentStep.id == approval_id,
+                    ar._approval_not_expired_clause(),
+                )
+                .values(status="awaiting_approval")
+            )
+            assert changed.rowcount == expected, expires
+            db.rollback()
+        step.detail = original
+        db.commit()
+    assert run["status"] == "awaiting_approval"
+
+
+def test_redact_idempotent_and_long_tail_preserved():
+    # Already-redacted values plus a benign tail are left alone, and
+    # a long benign tail after a strong label survives phrase
+    # redaction (only phrase-sized words are consumed).
+    for raw in (
+        "api_key=[redacted] and then benign text",
+        "password: [redacted] benign tail",
+        'api_key="[redacted]" other=1',
+        "monkey=banana tokenizer=bert shipping=fast",
+    ):
+        assert ar.redact(raw) == raw
+    tail = "y" * 3000
+    redacted = ar.redact(f"api_key=supersecret123 {tail}")
+    assert "supersecret123" not in redacted
+    assert tail in redacted
+    assert ar.redact(redacted) == redacted
+
+
 def test_audit3_dispatched_failure_never_falls_back_to_second_provider(client, monkeypatch):
     create_external(client, name="ext-a", cost=1.0)
     create_external(client, name="ext-b", cost=2.0)

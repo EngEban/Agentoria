@@ -14,9 +14,12 @@ mod approval_detail;
 #[allow(dead_code)]
 mod isolation;
 
+#[cfg(windows)]
+use approval_detail::dialog_pages;
 use approval_detail::{
-    is_native_approval_detail_fetch, now_epoch, render_agent_approval_detail, valid_id,
-    validate_agent_approval_detail, AgentApprovalDetail,
+    escape_dialog_text, full_field, is_native_approval_detail_fetch, now_epoch,
+    parse_owner_action_body, render_agent_approval_detail, valid_id,
+    validate_agent_approval_detail, AgentApprovalDetail, OwnerActionBody,
 };
 use serde::Serialize;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1470,9 +1473,12 @@ fn should_attach_owner_secret(method: &str, path: &str, owner_confirmed: bool) -
 }
 
 #[cfg(windows)]
-fn confirm_owner_action(approval_id: &str, decision: &str) -> bool {
+fn confirm_owner_action(prompt: &str, decision: &str) -> bool {
     // MessageBoxW via direct user32 link: no extra plugin/capability
     // is granted to the WebView for this; only native code can show it.
+    // The full prompt is shown across sequential pages (H-02): a long
+    // exact action is paged, never truncated, and every page must be
+    // acknowledged before the final confirmation page.
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(
@@ -1488,25 +1494,45 @@ fn confirm_owner_action(approval_id: &str, decision: &str) -> bool {
     const MB_TOPMOST: u32 = 0x0004_0000;
     const MB_SETFOREGROUND: u32 = 0x0001_0000;
     const IDYES: i32 = 6;
-    let text: Vec<u16> = format!(
-        "Agentoria owner confirmation\n\n{decision} {approval_id}?\n\nOnly confirm if you personally requested this decision."
-    )
-    .encode_utf16()
-    .chain(Some(0))
-    .collect();
-    let caption: Vec<u16> = "Agentoria — owner confirmation"
+    const PAGE_CHARS: usize = 1200;
+    let pages = dialog_pages(prompt, PAGE_CHARS);
+    let total = pages.len();
+    for (index, page) in pages.iter().enumerate() {
+        let last = index + 1 == total;
+        let instruction = if last {
+            format!(
+                "Confirm this exact decision ({decision})? Only confirm if you \
+                 personally requested it."
+            )
+        } else {
+            "Choose Yes to continue reading the exact action. Choosing No \
+             cancels; nothing is sent."
+                .to_string()
+        };
+        let text: Vec<u16> = format!(
+            "Agentoria owner confirmation (page {} of {total})\n\n{page}\n\n{instruction}",
+            index + 1
+        )
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let result = unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    result == IDYES
+        let caption: Vec<u16> = "Agentoria \u{2014} owner confirmation"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let result = unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        };
+        if result != IDYES {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(not(windows))]
@@ -1676,8 +1702,18 @@ struct OwnerPrompt {
 /// Human-readable detail for the native owner dialog, fetched natively
 /// so the owner confirms an informed decision -- for agent tool
 /// approvals the exact persisted action (see approval_detail), for
-/// other owner actions the named target/requester -- not a bare UUID.
-/// Any fetch or validation failure refuses the decision (fail closed).
+/// other owner actions the named target/requester and the exact
+/// request body being sent -- not a bare UUID. The body is parsed
+/// natively first (H-02): a review decision, retry risk flag, or
+/// decision reason that the dialog does not show is never forwarded,
+/// and a body of any other shape is refused before any dialog.
+/// Fields are shown in full (the dialog pages long text); a field
+/// longer than the backend's own bound refuses the confirmation
+/// instead of being truncated. Any fetch or validation failure
+/// refuses the decision (fail closed). The rendered text is
+/// deterministic, so the caller re-renders after the dialog and
+/// requires an identical prompt: a status or field that changed
+/// while the dialog was open is never sent.
 fn owner_prompt(
     conn: &BackendConn,
     method: &str,
@@ -1685,18 +1721,25 @@ fn owner_prompt(
     body: Option<&serde_json::Value>,
 ) -> Option<OwnerPrompt> {
     let (subject, decision) = approval_decision(method, path)?;
+    let parsed_body = parse_owner_action_body(decision, body)?;
     let path_only = path.split('?').next()?;
     let parts: Vec<&str> = path_only.split('/').collect();
     let plain = |text: String| OwnerPrompt {
         text,
         agent_approval: None,
     };
+    let reason_line = match &parsed_body {
+        OwnerActionBody::Reason { reason } => {
+            format!("\nDecision reason sent: {}", escape_dialog_text(reason))
+        }
+        _ => String::new(),
+    };
     // Agent tool approve/reject: exact persisted action or nothing.
     if parts.len() == 8 && parts[3] == "agent-runs" && matches!(decision, "approve" | "reject") {
         let expected = vec!["awaiting_approval"];
         let detail = fetch_agent_approval_detail(conn, parts[4], parts[6], &expected)?;
         let context = format!(
-            "{subject}\nDecision: {decision} this exact tool action. Nothing executes until the run is also resumed."
+            "{subject}\nDecision: {decision} this exact tool action. Nothing executes until the run is also resumed.{reason_line}"
         );
         return Some(OwnerPrompt {
             text: render_agent_approval_detail(&detail, &context),
@@ -1709,10 +1752,9 @@ fn owner_prompt(
     // consumed, cancelled, expired-approved, or mismatched approval
     // never reaches the dialog.
     if parts.len() == 6 && parts[3] == "agent-runs" && decision == "resume" {
-        let approval_id = body?.get("approval_id")?.as_str()?;
-        if !valid_id(approval_id) {
+        let OwnerActionBody::Resume { approval_id } = &parsed_body else {
             return None;
-        }
+        };
         let expected = vec!["approved_approval", "rejected_approval"];
         let detail = fetch_agent_approval_detail(conn, parts[4], approval_id, &expected)?;
         let context = if detail.approval_status == "approved_approval" {
@@ -1729,14 +1771,9 @@ fn owner_prompt(
             agent_approval: Some((detail, expected)),
         });
     }
-    let clean = |v: &serde_json::Value| -> String {
-        v.as_str()
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(300)
-            .collect()
-    };
+    // Control-plane approval approve/reject: the pending item exactly
+    // as persisted, including the full execution input and both the
+    // stored reason and the decision reason being sent.
     if parts.len() == 6 && parts[3] == "approvals" {
         let list = cp_forward(
             conn,
@@ -1751,27 +1788,40 @@ fn owner_prompt(
             .as_array()?
             .iter()
             .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(parts[4]))?;
+        if item.get("status").and_then(|v| v.as_str()) != Some("pending") {
+            return None;
+        }
+        let target_name = match item.get("target_name") {
+            Some(serde_json::Value::Null) | None => String::new(),
+            Some(value) => format!(" {}", escape_dialog_text(&full_field(value, 300)?)),
+        };
         let mut detail = format!(
-            "{subject}\nAction: {}\nTarget: {} {} ({})\nRequested by: {}",
-            clean(item.get("action")?),
-            clean(item.get("target_type")?),
-            clean(item.get("target_name").unwrap_or(&serde_json::Value::Null)),
-            clean(item.get("target_id")?),
-            clean(item.get("requested_by")?),
+            "{subject}\nDecision: {decision} this approval.\nAction: {}\nTarget: {}{target_name} ({})\nRequested by: {}",
+            escape_dialog_text(&full_field(item.get("action")?, 200)?),
+            escape_dialog_text(&full_field(item.get("target_type")?, 50)?),
+            escape_dialog_text(&full_field(item.get("target_id")?, 128)?),
+            escape_dialog_text(&full_field(item.get("requested_by")?, 100)?),
         );
         if let Some(exec) = item.get("execution").filter(|e| !e.is_null()) {
             detail.push_str(&format!(
-                "\nExecution: operation={} timeout={}s input={:?}",
-                clean(exec.get("operation")?),
-                exec.get("timeout_seconds")?,
-                clean(exec.get("input_text")?),
+                "\nExecution: operation={} timeout={}s input={}",
+                escape_dialog_text(&full_field(exec.get("operation")?, 50)?),
+                exec.get("timeout_seconds")?.as_u64()?,
+                escape_dialog_text(&full_field(exec.get("input_text")?, 2000)?),
             ));
         }
         if let Some(reason) = item.get("reason").filter(|r| !r.is_null()) {
-            detail.push_str(&format!("\nReason: {}", clean(reason)));
+            detail.push_str(&format!(
+                "\nStored reason: {}",
+                escape_dialog_text(&full_field(reason, 1000)?)
+            ));
         }
+        detail.push_str(&reason_line);
         return Some(plain(detail));
     }
+    // Execution review/retry: the exact body decision/risk flag and
+    // the execution's current status, which must be a status the
+    // backend transition actually allows from.
     if parts.len() == 6 && parts[3] == "executions" {
         let exec = cp_forward(
             conn,
@@ -1781,15 +1831,46 @@ fn owner_prompt(
             false,
         )
         .ok()?;
+        let status = full_field(exec.get("status")?, 50)?;
+        let decision_line = match &parsed_body {
+            OwnerActionBody::Review { decision: review } => {
+                if status != "awaiting_review" {
+                    return None;
+                }
+                format!(
+                    "Decision: review this execution as \"{review}\" (the exact decision sent)."
+                )
+            }
+            OwnerActionBody::Retry {
+                confirm_unknown_risk,
+            } => {
+                if !matches!(status.as_str(), "failed" | "interrupted" | "unknown") {
+                    return None;
+                }
+                if status == "unknown" && !confirm_unknown_risk {
+                    return None;
+                }
+                format!(
+                    "Decision: retry this execution. confirm_unknown_risk sent: {confirm_unknown_risk}{}",
+                    if status == "unknown" {
+                        " -- the previous outcome is UNKNOWN and may already have taken effect; retrying can duplicate it."
+                    } else {
+                        ""
+                    }
+                )
+            }
+            _ => return None,
+        };
         return Some(plain(format!(
-            "{subject}\nOperation: {} status: {} requested by: {} timeout: {}s",
-            clean(exec.get("operation")?),
-            clean(exec.get("status")?),
-            clean(exec.get("requested_by")?),
-            exec.get("timeout_seconds")?,
+            "{subject}\n{decision_line}\nOperation: {} status: {} requested by: {} timeout: {}s input hash: {}",
+            escape_dialog_text(&full_field(exec.get("operation")?, 50)?),
+            escape_dialog_text(&status),
+            escape_dialog_text(&full_field(exec.get("requested_by")?, 100)?),
+            exec.get("timeout_seconds")?.as_u64()?,
+            escape_dialog_text(&full_field(exec.get("input_hash")?, 128)?),
         )));
     }
-    if parts.len() == 6 && parts[3] == "agent-runs" {
+    if parts.len() == 6 && parts[3] == "agent-runs" && decision == "cancel" {
         // Cancel: generic run detail is proportionate; no tool executes.
         let run = cp_forward(
             conn,
@@ -1800,13 +1881,18 @@ fn owner_prompt(
         )
         .ok()?;
         return Some(plain(format!(
-            "{subject}\nRun status: {} classification: {} provider: {}",
-            clean(run.get("status")?),
-            clean(run.get("classification")?),
-            clean(run.get("provider")?),
+            "{subject}\nDecision: cancel this agent run.\nRun status: {} classification: {} provider: {}",
+            escape_dialog_text(&full_field(run.get("status")?, 50)?),
+            escape_dialog_text(&full_field(run.get("classification")?, 50)?),
+            escape_dialog_text(&full_field(run.get("provider")?, 100)?),
         )));
     }
-    Some(plain(subject))
+    if decision == "recover" {
+        return Some(plain(format!(
+            "{subject}\nDecision: recover stale agent runs (mark interrupted/cancelled per backend rules; nothing is resumed or executed)."
+        )));
+    }
+    None
 }
 
 #[tauri::command]
@@ -1833,13 +1919,19 @@ fn control_plane_request(
     // Explicit owner action gate: approval decisions need native
     // confirmation outside the WebView before the owner secret is
     // attached. Declined/unavailable confirmation refuses the request.
-    // Single-flight: stacked dialogs from concurrent invokes are refused.
+    // Single-flight: stacked dialogs from concurrent invokes are
+    // refused. The guard is held until cp_forward below completes
+    // (M-09), not only until the dialog closes: a second owner
+    // action must not interleave between confirmation and sending.
     static OWNER_DIALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let mut _dialog_guard = None;
     let owner_confirmed = match approval_decision(&method, &path) {
         Some((_subject, decision)) => {
-            let _guard = OWNER_DIALOG
-                .try_lock()
-                .map_err(|_| "another owner confirmation is already open".to_string())?;
+            _dialog_guard = Some(
+                OWNER_DIALOG
+                    .try_lock()
+                    .map_err(|_| "another owner confirmation is already open".to_string())?,
+            );
             let prompt = owner_prompt(&conn, &method, &path, body.as_ref()).ok_or_else(|| {
                 "could not load decision details; refusing blind confirmation".to_string()
             })?;
@@ -1855,11 +1947,29 @@ fn control_plane_request(
                         "backend restarted during confirmation; decision not sent".to_string()
                     );
                 }
-                // The exact action must still be the persisted one:
-                // re-fetch and require byte-identical validated detail
-                // (same run/approval/tool/input/hash/status/expiry).
-                // A decision made, consumed, cancelled, expired, or
-                // altered while the dialog was open is never sent.
+                // Re-render the prompt from fresh backend state and
+                // require it identical to what was shown (H-02):
+                // execution status, approval fields, run status, or
+                // the parsed body changing during the dialog refuses
+                // the send. Agent approvals additionally require the
+                // byte-identical validated detail below.
+                let fresh_prompt =
+                    owner_prompt(&conn, &method, &path, body.as_ref()).ok_or_else(|| {
+                        "decision details changed during confirmation; decision not sent"
+                            .to_string()
+                    })?;
+                if fresh_prompt.text != prompt.text {
+                    return Err(
+                        "decision details changed during confirmation; decision not sent"
+                            .to_string(),
+                    );
+                }
+                // The exact agent action must still be the persisted
+                // one: re-fetch and require byte-identical validated
+                // detail (same run/approval/tool/input/hash/status/
+                // expiry). A decision made, consumed, cancelled,
+                // expired, or altered while the dialog was open is
+                // never sent.
                 if let Some((shown, expected)) = &prompt.agent_approval {
                     let fresh = fetch_agent_approval_detail(
                         &conn,

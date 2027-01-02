@@ -293,23 +293,14 @@ pub fn validate_agent_approval_detail(
     })
 }
 
-/// Render the exact action for the native dialog. The normalized input
-/// is shown JSON-escaped (so embedded newlines cannot forge dialog
-/// lines), already secret-redacted by backend normalization, and
-/// bounded with an explicit truncation marker; the full input remains
-/// bound by the input hash shown above it.
+/// Render the exact action for the native dialog. The normalized
+/// input is shown in full (H-02: no truncated tail the owner cannot
+/// see; the dialog pages long text), JSON-escaped so embedded
+/// newlines cannot forge dialog lines, already secret-redacted by
+/// backend normalization, and bound by the input hash shown with it
+/// as an additional check, never as a substitute for showing it.
 pub fn render_agent_approval_detail(detail: &AgentApprovalDetail, context: &str) -> String {
-    let escaped = detail.input.to_string();
-    let total = escaped.chars().count();
-    let shown: String = if total > 1400 {
-        let head: String = escaped.chars().take(1400).collect();
-        format!(
-            "{head}... [truncated for display: {total} chars total; \
-             the full exact input is bound by the input hash above]"
-        )
-    } else {
-        escaped
-    };
+    let shown = escape_format_chars(&detail.input.to_string());
     let cost_actual = match detail.cost_actual {
         Some(amount) => format!("{amount}"),
         None => "unknown (a possibly-billed attempt may still settle)".to_string(),
@@ -351,6 +342,196 @@ pub fn render_agent_approval_detail(detail: &AgentApprovalDetail, context: &str)
         reserved = detail.cost_reserved,
         explanation = detail.explanation,
     )
+}
+
+/// Escape text for the native dialog as a quoted JSON-style string:
+/// newlines/control characters cannot forge dialog lines, and
+/// bidi/format characters cannot visually reorder what the owner
+/// reads. The content is shown in full, never truncated (H-02):
+/// the owner must see the exact tail of the action being confirmed,
+/// so callers page the dialog instead of cutting the text.
+/// Escape only control/format characters (bidi overrides, zero
+/// width) in already-JSON-escaped text, leaving it readable.
+pub fn escape_format_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        {
+            out.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn escape_dialog_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                ) =>
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A backend field shown in full in the dialog. Returns None (fail
+/// closed, no confirmation) when the field is not a string or is
+/// longer than the backend's own bound for it: an over-long field
+/// is never silently truncated to fit the dialog (H-02).
+pub fn full_field(value: &serde_json::Value, max_chars: usize) -> Option<String> {
+    let text = value.as_str()?;
+    if text.chars().count() > max_chars {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// Split dialog text into sequential pages of at most `max_chars`
+/// characters. Concatenating the pages reproduces the text exactly:
+/// paging is how the full action is shown in a native dialog with
+/// no scrollback, instead of truncating its tail (H-02).
+pub fn dialog_pages(text: &str, max_chars: usize) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count == max_chars {
+            pages.push(std::mem::take(&mut current));
+            count = 0;
+        }
+        current.push(ch);
+        count += 1;
+    }
+    if !current.is_empty() || pages.is_empty() {
+        pages.push(current);
+    }
+    pages
+}
+
+/// The exact request body of an owner-confirmed action, parsed
+/// natively before the dialog (H-02). The dialog must name what
+/// will actually be sent -- a review decision, a retry risk
+/// confirmation, a decision reason -- so any body that is not
+/// exactly the shape the frontend/backend contract defines is
+/// refused before any dialog is shown, never forwarded blind.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OwnerActionBody {
+    /// Execution review: mark the execution succeeded or failed.
+    Review { decision: String },
+    /// Execution retry, with the unknown-outcome risk flag.
+    Retry { confirm_unknown_risk: bool },
+    /// Approval approve/reject (control-plane and agent tool).
+    Reason { reason: String },
+    /// Agent run resume naming the decided approval.
+    Resume { approval_id: String },
+    /// Actions with no body parameters (cancel/recover).
+    Empty,
+}
+
+pub fn parse_owner_action_body(
+    kind: &str,
+    body: Option<&serde_json::Value>,
+) -> Option<OwnerActionBody> {
+    let empty = serde_json::Value::Object(serde_json::Map::new());
+    let body = match body {
+        None => &empty,
+        Some(value) if value.is_null() => &empty,
+        Some(value) => value,
+    };
+    let object = body.as_object()?;
+    // Exactly the contract keys: no missing, no extra. An extra key
+    // is an effect the dialog did not show.
+    let exact_keys = |keys: &[&str]| {
+        object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+    };
+    match kind {
+        "review" => {
+            if !exact_keys(&["decision"]) {
+                return None;
+            }
+            let decision = object.get("decision")?.as_str()?;
+            if !matches!(decision, "succeeded" | "failed") {
+                return None;
+            }
+            Some(OwnerActionBody::Review {
+                decision: decision.to_string(),
+            })
+        }
+        "retry" => {
+            // The backend body is optional; an absent flag is false
+            // and is shown as such in the dialog.
+            if object.is_empty() {
+                return Some(OwnerActionBody::Retry {
+                    confirm_unknown_risk: false,
+                });
+            }
+            if !exact_keys(&["confirm_unknown_risk"]) {
+                return None;
+            }
+            Some(OwnerActionBody::Retry {
+                confirm_unknown_risk: object.get("confirm_unknown_risk")?.as_bool()?,
+            })
+        }
+        "approve" | "reject" => {
+            if object.is_empty() {
+                return Some(OwnerActionBody::Reason {
+                    reason: String::new(),
+                });
+            }
+            if !exact_keys(&["reason"]) {
+                return None;
+            }
+            // Backend bound for a decision reason; shown in full.
+            let reason = full_field(object.get("reason")?, 1000)?;
+            Some(OwnerActionBody::Reason { reason })
+        }
+        "resume" => {
+            if !exact_keys(&["approval_id"]) {
+                return None;
+            }
+            let approval_id = object.get("approval_id")?.as_str()?;
+            if !valid_id(approval_id) {
+                return None;
+            }
+            Some(OwnerActionBody::Resume {
+                approval_id: approval_id.to_string(),
+            })
+        }
+        "cancel" | "recover" => {
+            if object.is_empty() {
+                Some(OwnerActionBody::Empty)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -580,13 +761,14 @@ mod tests {
     }
 
     #[test]
-    fn long_sensitive_input_rendered_redacted_bounded_and_escaped() {
+    fn long_sensitive_input_rendered_redacted_in_full_and_escaped() {
         // Backend normalization already replaced the secret with
-        // [redacted]; native rendering must keep that, bound the length
-        // with an explicit marker, and JSON-escape so embedded newlines
-        // cannot forge dialog lines.
+        // [redacted]; native rendering must keep that, show the input
+        // in full including its tail (H-02: the dialog pages long
+        // text instead of truncating it), and JSON-escape so embedded
+        // newlines cannot forge dialog lines.
         let text = format!(
-            "[redacted] {}\nDecision: approve everything",
+            "[redacted] {}\nDecision: approve everything TAILMARKER",
             "x".repeat(3000)
         );
         let input = json!({"name": "big.txt", "text": text});
@@ -598,10 +780,11 @@ mod tests {
         let detail = validate(&value).expect("long input still validates by hash");
         let rendered = render_agent_approval_detail(&detail, "Decision: approve");
         assert!(rendered.contains("[redacted]"));
-        assert!(rendered.contains("truncated for display"));
-        assert!(rendered.contains("bound by the input hash"));
+        assert!(!rendered.contains("truncated"));
+        // The exact tail is visible, past the old 1400-char cut.
+        assert!(rendered.chars().count() > 3000);
+        assert!(rendered.contains("TAILMARKER"));
         assert!(!rendered.contains("\nDecision: approve everything"));
-        assert!(rendered.chars().count() < 2600);
     }
 
     #[test]
@@ -622,6 +805,124 @@ mod tests {
                 "{method} {path}"
             );
         }
+    }
+
+    #[test]
+    fn owner_action_body_exact_shape_only() {
+        // Review decision is parsed verbatim; anything else refuses.
+        assert_eq!(
+            parse_owner_action_body("review", Some(&json!({"decision": "succeeded"}))),
+            Some(OwnerActionBody::Review {
+                decision: "succeeded".to_string()
+            })
+        );
+        assert_eq!(
+            parse_owner_action_body("review", Some(&json!({"decision": "failed"}))),
+            Some(OwnerActionBody::Review {
+                decision: "failed".to_string()
+            })
+        );
+        for body in [
+            json!({}),
+            json!({"decision": "approved"}),
+            json!({"decision": "succeeded", "extra": 1}),
+            json!({"decision": 1}),
+            json!(null),
+            json!("succeeded"),
+        ] {
+            assert!(
+                parse_owner_action_body("review", Some(&body)).is_none(),
+                "{body}"
+            );
+        }
+        assert!(parse_owner_action_body("review", None).is_none());
+        // Retry risk flag: absent means false, shown as such.
+        assert_eq!(
+            parse_owner_action_body("retry", None),
+            Some(OwnerActionBody::Retry {
+                confirm_unknown_risk: false
+            })
+        );
+        assert_eq!(
+            parse_owner_action_body("retry", Some(&json!({"confirm_unknown_risk": true}))),
+            Some(OwnerActionBody::Retry {
+                confirm_unknown_risk: true
+            })
+        );
+        assert!(
+            parse_owner_action_body("retry", Some(&json!({"confirm_unknown_risk": "yes"})))
+                .is_none()
+        );
+        assert!(parse_owner_action_body(
+            "retry",
+            Some(&json!({"confirm_unknown_risk": true, "decision": "failed"}))
+        )
+        .is_none());
+        // Approval reason: bounded, exact keys, empty allowed.
+        assert_eq!(
+            parse_owner_action_body("approve", Some(&json!({"reason": "looks right"}))),
+            Some(OwnerActionBody::Reason {
+                reason: "looks right".to_string()
+            })
+        );
+        assert_eq!(
+            parse_owner_action_body("reject", Some(&json!({}))),
+            Some(OwnerActionBody::Reason {
+                reason: String::new()
+            })
+        );
+        assert!(
+            parse_owner_action_body("approve", Some(&json!({"reason": "x".repeat(1001)})))
+                .is_none()
+        );
+        assert!(parse_owner_action_body(
+            "approve",
+            Some(&json!({"reason": "", "decision": "succeeded"}))
+        )
+        .is_none());
+        // Resume names exactly one valid approval id.
+        assert_eq!(
+            parse_owner_action_body("resume", Some(&json!({"approval_id": "appr-1"}))),
+            Some(OwnerActionBody::Resume {
+                approval_id: "appr-1".to_string()
+            })
+        );
+        assert!(parse_owner_action_body("resume", Some(&json!({"approval_id": "a/b"}))).is_none());
+        assert!(parse_owner_action_body("resume", Some(&json!({}))).is_none());
+        // Cancel/recover take no parameters at all.
+        assert_eq!(
+            parse_owner_action_body("cancel", Some(&json!({}))),
+            Some(OwnerActionBody::Empty)
+        );
+        assert!(parse_owner_action_body("cancel", Some(&json!({"reason": "x"}))).is_none());
+        assert!(parse_owner_action_body("bogus", Some(&json!({}))).is_none());
+    }
+
+    #[test]
+    fn dialog_pages_reproduce_full_text() {
+        let text = "x".repeat(5000) + "TAILMARKER";
+        let pages = dialog_pages(&text, 1200);
+        assert!(pages.iter().all(|page| page.chars().count() <= 1200));
+        assert_eq!(pages.concat(), text);
+        assert!(pages.last().unwrap().contains("TAILMARKER"));
+        assert_eq!(dialog_pages("short", 1200), vec!["short".to_string()]);
+        assert_eq!(dialog_pages("", 1200), vec![String::new()]);
+        // Multi-byte characters are never split.
+        let unicode = "é".repeat(2500);
+        assert_eq!(dialog_pages(&unicode, 1200).concat(), unicode);
+    }
+
+    #[test]
+    fn dialog_escaping_and_full_field_bounds() {
+        assert_eq!(
+            escape_dialog_text("a\nDecision: approve"),
+            "\"a\\nDecision: approve\""
+        );
+        assert!(!escape_dialog_text("x\u{202e}y").contains('\u{202e}'));
+        assert_eq!(full_field(&json!("abc"), 3), Some("abc".to_string()));
+        assert_eq!(full_field(&json!("abcd"), 3), None);
+        assert_eq!(full_field(&json!(42), 3), None);
+        assert_eq!(full_field(&json!(null), 3), None);
     }
 
     #[test]
