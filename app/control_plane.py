@@ -474,10 +474,24 @@ def audit(
     actor: str,
     detail: dict | None = None,
 ) -> None:
+    # Central audit-value sanitization (L3): every audit detail value
+    # is credential-redacted here, at the single write sink, so a
+    # free-text value (a decision reason, a project name) carrying
+    # ``api_key=...`` cannot persist a secret into audit_records --
+    # callers no longer each have to remember to redact. The import
+    # is lazy because agent_runtime imports this module; by the time
+    # any audit row is written both modules are loaded, and redaction
+    # is idempotent for callers that already redacted.
+    from app.agent_runtime import redact
+
     safe = {
-        k: re.sub(r"[\x00-\x1f\x7f]", " ", str(v))[:500]
+        k: re.sub(r"[\x00-\x1f\x7f]", " ", redact(str(v)))[:500]
         for k, v in (detail or {}).items()
-        if not re.search(r"secret|token|password|key", k, re.I)
+        if not re.search(
+            r"secret|token|password|passwd|passcode|credential|api[_-]?key|private[_-]?key",
+            k,
+            re.I,
+        )
     }
     db.add(
         Audit(

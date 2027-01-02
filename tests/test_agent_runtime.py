@@ -2035,6 +2035,139 @@ def test_redact_idempotent_and_long_tail_preserved():
     assert ar.redact(redacted) == redacted
 
 
+# MEDIUM-1 (security re-review): the bounded label regexes (at most 4
+# prefix/suffix segments of at most 64 chars) must not become a coverage
+# bound. A sensitive core inside a longer separated label redacts on
+# every surface, while benign compounds stay byte-for-byte intact.
+_LONG_LABELS = [
+    "a_b_c_d_e_api_key",  # 5 prefix segments
+    "api_key_a_b_c_d_e",  # 5 suffix segments
+    "prod_eu_west_1_service_api_key",  # realistic 5-segment prefix
+    "api_key_for_prod_service_eu_west",  # realistic 5-segment suffix
+    "x" * 65 + "_api_key",  # 65-char prefix segment
+    "api_key_" + "x" * 65,  # 65-char suffix segment
+    "a_b_c_d_e_token_value",  # core is not the last segment
+    "a-b-c-d-e-api-key",  # hyphen-separated 5-segment prefix
+]
+
+
+@pytest.mark.parametrize("label", _LONG_LABELS)
+def test_redact_long_label_every_surface(label):
+    surfaces = [
+        f"{label}=supersecret123",
+        f'{{"{label}": "supersecret123"}}',
+        f"'{label}'='supersecret123'",
+        f"the {label} is supersecret123",
+        f"https://x.test/a?{label}=supersecret123&ok=1",
+        f"{label}=correct horse supersecret123 staple",
+    ]
+    for raw in surfaces:
+        redacted = ar.redact(raw)
+        assert "supersecret123" not in redacted, (raw, redacted)
+        assert "[redacted]" in redacted, (raw, redacted)
+        assert ar.redact(redacted) == redacted, (raw, redacted)  # idempotent
+    # Query redaction stops at the next parameter.
+    assert ar.redact(f"https://x.test/a?{label}=supersecret123&ok=1").endswith("&ok=1")
+    # Dict keys: anchored fullmatch must not leak long labels either.
+    assert ar.redact_value({label: "supersecret123"}) == {label: "[redacted]"}
+    # Already-redacted long labels are left alone (hash-binding inputs).
+    assert ar.redact(f"{label}=[redacted] benign tail") == f"{label}=[redacted] benign tail"
+    assert ar._contains_sensitive(f"the {label} for prod")
+
+
+def test_redact_long_label_password_and_header_phrases():
+    # Password-family values are phrases to end of line even when the
+    # label carries more than 4 prefix segments.
+    redacted = ar.redact("a_b_c_d_e_password=correct horse supersecret123")
+    assert "supersecret123" not in redacted
+    assert "correct" not in redacted
+    redacted = ar.redact("the a_b_c_d_e_password is correct horse supersecret123")
+    assert "supersecret123" not in redacted
+    # Authorization/cookie headers redact the whole line even with a
+    # long separated prefix.
+    redacted = ar.redact("a_b_c_d_e_cookie: session=supersecret123; theme=dark")
+    assert "supersecret123" not in redacted
+    assert "theme" not in redacted
+    redacted = ar.redact("a_b_c_d_e_authorization: Digest response=supersecret123")
+    assert "supersecret123" not in redacted
+    # Dot-separated segments and a trailing separator before the
+    # delimiter are the same label shape; so is a non-English
+    # password segment behind a long prefix.
+    for raw in (
+        "a.b.c.d.e.token.value=supersecret123",
+        "prod.eu.west.1.service.api.key=supersecret123",
+        "a_b_c_d_e_api_key-=supersecret123",
+        "a_b_c_d_e_пароль=supersecret123",
+    ):
+        redacted = ar.redact(raw)
+        assert "supersecret123" not in redacted, (raw, redacted)
+
+
+def test_redact_long_camel_label_and_benign_compounds():
+    for raw in (
+        "a" * 65 + "ApiKey=supersecret123",  # 65-char camel prefix segment
+        "apiKey" + "A" + "b" * 64 + "=supersecret123",  # 65-char camel suffix
+        "myKey=supersecret123",
+        "mySession=supersecret123",
+    ):
+        redacted = ar.redact(raw)
+        assert "supersecret123" not in redacted, (raw, redacted)
+    benign = (
+        "monkey=banana tokenizer=bert reserve_tokens=12 secretary=ann "
+        "keynote=talk author=eban shipping=fast passwordless=enabled"
+    )
+    assert ar.redact(benign) == benign
+    assert not ar._contains_sensitive(benign)
+    assert ar.redact_value({"reserve_tokens": 12, "monkey": "banana", "tokenizer": "bert"}) == {
+        "reserve_tokens": 12,
+        "monkey": "banana",
+        "tokenizer": "bert",
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "a-" * 20000,  # 40000 chars, hyphen-dense
+        "a_" * 20000,  # 40000 chars, underscore-dense
+        "token-" * 6666,  # core-segment-dense, no delimiter
+        "api_key-" * 5000,
+        "a_b_c_d_e_api_key-" * 2222,  # long-label-dense, no delimiter
+        "a." * 20000,  # 40000 chars, dot-dense
+    ],
+)
+def test_redact_separator_dense_40k_is_linear(raw):
+    # Same linearity guard as the 8000-char cases at 40000 chars.
+    # sanitize() truncates the output, so assert on the prefix.
+    start = time.monotonic()
+    redacted = ar.redact(raw)
+    assert time.monotonic() - start < 1.0
+    assert redacted == raw[: len(redacted)]
+    assert "[redacted]" not in redacted
+
+
+def test_redact_repeated_begin_private_key_is_linear():
+    # LOW-1: many BEGIN headers with no END must not rescan the tail
+    # per header (was quadratic: ~0.39s at 41k chars, seconds here).
+    raw = "-----BEGIN PRIVATE KEY-----\n" * 4000
+    start = time.monotonic()
+    assert ar.redact(raw) == "[redacted-private-key]"
+    assert time.monotonic() - start < 1.0
+    # Complete block, benign text, then a truncated block.
+    raw = (
+        "-----BEGIN RSA PRIVATE KEY-----\nsupersecret123\n"
+        "-----END RSA PRIVATE KEY-----\nkeep me\n"
+        "-----BEGIN PRIVATE KEY-----\nsupersecret123"
+    )
+    redacted = ar.redact(raw)
+    assert "supersecret123" not in redacted
+    assert "keep me" in redacted
+    assert ar.redact(redacted) == redacted
+    # Non-private-key PEM blocks are not key material.
+    cert = "-----BEGIN CERTIFICATE-----\nabc123\n-----END CERTIFICATE-----"
+    assert ar.redact(cert) == cert
+
+
 def test_audit3_dispatched_failure_never_falls_back_to_second_provider(client, monkeypatch):
     create_external(client, name="ext-a", cost=1.0)
     create_external(client, name="ext-b", cost=2.0)
@@ -3147,3 +3280,367 @@ def test_approval_detail_long_sensitive_input_redacted_not_truncated(client, mon
     assert body["input_hash"] == ar._canonical_hash(
         {"tool": "artifact_write", "input": body["normalized_input"]}
     )
+
+
+# ---- Comprehensive adversarial review remediation (M1-M3) -------------------
+
+
+def _slow_drip_server(mode):
+    """Local provider server dripping one byte every 0.4s (M1).
+
+    With a 2s transport timeout the old per-recv timeout returned
+    after ~21s; the shared deadline must cut it at ~2s.
+    """
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    body = json.dumps(
+        {"response": "hi", "done": True, "eval_count": 3, "prompt_eval_count": 4}
+    ).encode()
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(65536)
+                if mode == "body":
+                    head = (
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+                    )
+                    conn.sendall(head)
+                    payload = body
+                else:  # headers drip: status line/headers never complete
+                    payload = (
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Content-Length: 2\r\n\r\n{}"
+                    )
+                for byte in payload:
+                    try:
+                        conn.sendall(bytes([byte]))
+                    except OSError:
+                        break
+                    time.sleep(0.4)
+        except OSError:
+            pass
+        finally:
+            server.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return port
+
+
+@pytest.mark.parametrize("mode", ["body", "headers"])
+def test_m1_slow_drip_transport_cut_at_deadline(mode):
+    port = _slow_drip_server(mode)
+    validated = ar.ValidatedURL(
+        scheme="http",
+        hostname="127.0.0.1",
+        port=port,
+        path="",
+        external=False,
+        loopback=True,
+        addresses=("127.0.0.1",),
+    )
+    started = time.monotonic()
+    with pytest.raises(ar.ProviderError) as exc:
+        ar._http_transport(
+            validated,
+            "/api/generate",
+            {"model": "m", "prompt": "hi"},
+            {"Host": "127.0.0.1", "Content-Type": "application/json"},
+            2.0,
+        )
+    elapsed = time.monotonic() - started
+    # Cut at the 2s deadline, not after the ~21s drip completes.
+    assert 1.8 <= elapsed < 4.0, elapsed
+    assert exc.value.error_class == "provider_timeout"
+    assert exc.value.outcome == "dispatched_unknown"
+    assert exc.value.retryable is False
+
+
+def test_m1_slow_drip_run_settles_unknown_not_zero(client, monkeypatch):
+    port = _slow_drip_server("body")
+    created = client.post(
+        "/api/v1/providers",
+        json={
+            "name": "drip-ollama",
+            "kind": "ollama",
+            "model": "m",
+            "base_url": f"http://127.0.0.1:{port}",
+            "external": False,
+        },
+        headers=HO,
+    )
+    assert created.status_code == 201, created.text
+    monkeypatch.setattr(ar, "STEP_TIMEOUT_SECONDS", 2.0)
+    started = time.monotonic()
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={
+            "role": "ceo",
+            "input_text": "plan",
+            "classification": "private",
+            "provider_name": "drip-ollama",
+        },
+        headers=HO,
+    ).json()
+    elapsed = time.monotonic() - started
+    assert elapsed < 6.0, elapsed
+    assert run["status"] == "failed" and run["error_class"] == "provider_timeout"
+    # No false settlement: the dispatched attempt stays unknown and
+    # the run never claims a complete/zero cost.
+    assert run["cost_actual"] is None and run["cost_complete"] is False
+    detail = client.get(f"/api/v1/agent-runs/{run['id']}", headers=HO).json()
+    step = _model_steps(detail)[0]
+    assert step["detail"]["dispatch_state"] == "dispatched_unknown"
+    assert step["detail"]["cost"] is None
+
+
+def test_m2_gateway_deadline_shared_across_fallback_attempts(client, monkeypatch):
+    create_external(client, name="ext-a", cost=1.0)
+    create_external(client, name="ext-b", cost=2.0)
+    disable_mock(client)
+    timeouts = []
+
+    def slow_undispatched(validated, path, payload, headers, timeout):
+        timeouts.append(timeout)
+        time.sleep(0.6)
+        raise ar.ProviderError("provider_unavailable", retryable=True, outcome="not_dispatched")
+
+    monkeypatch.setattr(ar, "_http_transport", slow_undispatched)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    started = time.monotonic()
+    with db_session(client) as db:
+        with pytest.raises(ar.ProviderError) as exc:
+            ar.gateway_complete(db, "internal", "prompt", timeout=1.0)
+    elapsed = time.monotonic() - started
+    # One 1s step budget total: the second attempt only ever sees
+    # the remaining ~0.4s, and no third attempt is reserved.
+    assert exc.value.error_class == "run_deadline_exceeded"
+    assert exc.value.outcome == "not_dispatched"
+    assert len(timeouts) == 2
+    assert timeouts[0] <= 1.0 and timeouts[1] < 0.55
+    assert elapsed < 1.8, elapsed
+
+
+def test_m2_dns_charged_against_step_deadline(monkeypatch):
+    def hanging_dns(*args, **kwargs):
+        time.sleep(5)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", hanging_dns)
+    started = time.monotonic()
+    with pytest.raises(socket.gaierror):
+        ar._resolve_host("provider.example", 443, timeout=0.3)
+    assert time.monotonic() - started < 1.5
+
+
+def test_m2_run_deadline_caps_step_and_settles_undispatched(client, monkeypatch):
+    create_external(client, cost=1.0)
+    disable_mock(client)
+
+    def slow_undispatched(validated, path, payload, headers, timeout):
+        time.sleep(0.6)
+        raise ar.ProviderError("provider_unavailable", retryable=True, outcome="not_dispatched")
+
+    monkeypatch.setattr(ar, "_http_transport", slow_undispatched)
+    monkeypatch.setenv("AGENTORIA_PROVIDER_EXT_KEY", "provider-key-for-test")
+    monkeypatch.setattr(ar, "MAX_RUN_SECONDS", 1.0)
+    started = time.monotonic()
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "plan", "classification": "internal"},
+        headers=HO,
+    ).json()
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.5, elapsed
+    assert run["status"] == "failed" and run["error_class"] == "run_deadline_exceeded"
+    # Every attempt was provably undispatched: reservations released,
+    # known zero cost is honest here.
+    assert run["cost_actual"] == 0.0 and run["cost_reserved"] == 0.0
+    detail = client.get(f"/api/v1/agent-runs/{run['id']}", headers=HO).json()
+    assert all(s["detail"]["dispatch_state"] == "not_dispatched" for s in _model_steps(detail))
+
+
+def test_m2_slot_heartbeat_keeps_live_slot_and_recover_spares_live_run(client):
+    stale = datetime.now(UTC) - timedelta(seconds=ar.STALE_RUN_SECONDS + 60)
+    with db_session(client) as db:
+        db.add(ar.ExecutionSlot(slot_id=1, token="live-slot-token", acquired_at=stale))
+        db.commit()
+        # Only the holder (token) can renew; renewal makes the slot
+        # fresh so the stale-reclaim delete cannot steal it.
+        assert ar._renew_execution_slot(db, "wrong-token") is False
+        assert ar._renew_execution_slot(db, "live-slot-token") is True
+        db.expire_all()
+        slot = db.get(ar.ExecutionSlot, 1)
+        assert slot is not None
+        acquired = slot.acquired_at
+        if acquired.tzinfo is None:
+            acquired = acquired.replace(tzinfo=UTC)
+        assert acquired > datetime.now(UTC) - timedelta(seconds=60)
+    # A run created long ago but with a fresh step (live execution)
+    # is never recovered as interrupted.
+    run = client.post(
+        "/api/v1/agent-runs", json={"role": "qa_engineer", "input_text": "verify"}, headers=H
+    ).json()
+    with db_session(client) as db:
+        db.execute(
+            update(ar.AgentRun)
+            .where(ar.AgentRun.id == run["id"])
+            .values(status="running", version=ar.AgentRun.version + 1, created_at=stale)
+        )
+        db.commit()
+    assert client.post("/api/v1/agent-runs/recover", headers=HO).json()["recovered"] == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "tokens=supersecret123",
+        "api_keys=supersecret123",
+        "passcode=supersecret123",
+        "passcodes=supersecret123",
+        "pass=supersecret123",
+        "keys=supersecret123",
+        "my_tokens: supersecret123",
+        "auth_tokens=supersecret123",
+        "wifi_pass=supersecret123",
+        "apiKeys=supersecret123",
+        "Tokens=supersecret123",
+        "Passcode=supersecret123",
+        '{"tokens": "supersecret123"}',
+        '{"api_keys": ["supersecret123"]}',
+        "passcode is supersecret123",
+        "the pass is supersecret123",
+        "[api_key]=supersecret123",
+        '["api_key"]=supersecret123',
+        "https://x.test/a?tokens=supersecret123&ok=1",
+        "https://x.test/a?api_keys=supersecret123&ok=1",
+        'api_key="abc\\"supersecret123-tail"',
+        "api_key='abc\\'supersecret123-tail'",
+        'password="abc\\"supersecret123-tail"',
+        "tokens=correct horse supersecret123 staple",
+        "pass=correct horse supersecret123 staple",
+    ],
+)
+def test_m3_plural_passcode_pass_and_escaped_quote_redaction(raw):
+    redacted = ar.redact(raw)
+    assert "supersecret123" not in redacted, (raw, redacted)
+    assert "correct" not in redacted, (raw, redacted)
+    assert "[redacted]" in redacted, (raw, redacted)
+    # Classification floor: these labels are private, never internal.
+    assert ar._contains_sensitive(raw), raw
+    assert ar.redact(redacted) == redacted, (raw, redacted)  # idempotent
+    if raw.startswith("https://"):
+        assert redacted.endswith("&ok=1"), redacted
+        assert "]]" not in redacted, redacted
+
+
+def test_m3_benign_count_compounds_and_dict_keys_preserved():
+    benign = (
+        "reserve_tokens=12 max_tokens=100 monkey=banana tokenizer=bert "
+        "secretary=ann sort_keys=True primary_keys=id pass_rate=95 keynote=talk"
+    )
+    assert ar.redact(benign) == benign
+    assert not ar._contains_sensitive(benign)
+    assert ar.redact_value(
+        {
+            "tokens": "supersecret123",
+            "api_keys": ["supersecret123"],
+            "passcode": "supersecret123",
+            "pass": "supersecret123",
+            "keys": "supersecret123",
+            "reserve_tokens": 12,
+            "sort_keys": True,
+        }
+    ) == {
+        "tokens": "[redacted]",
+        "api_keys": "[redacted]",
+        "passcode": "[redacted]",
+        "pass": "[redacted]",
+        "keys": "[redacted]",
+        "reserve_tokens": 12,
+        "sort_keys": True,
+    }
+    # Already-redacted new forms are left alone (hash-binding inputs).
+    for raw in ("tokens=[redacted] tail", "[api_key]=[redacted] tail", "pass=[redacted]"):
+        assert ar.redact(raw) == raw
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'api_key="\\"' * 5000,  # escaped-quote dense, never closes
+        "tokens-" * 6000,
+        "api_keys-" * 5000,
+        "[api_key]=" + "x" * 40000,
+    ],
+)
+def test_m3_new_forms_stay_linear(raw):
+    started = time.monotonic()
+    ar.redact(raw)
+    assert time.monotonic() - started < 1.0
+
+
+def test_m3_tokens_input_classifies_private_run(client):
+    run = client.post(
+        "/api/v1/agent-runs",
+        json={"role": "ceo", "input_text": "tokens=supersecret123 please plan"},
+        headers=H,
+    ).json()
+    assert run["classification"] == "private"
+    assert "supersecret123" not in run["output_text"]
+
+
+def test_m1_real_https_connection_constructs_and_handshake_drip_is_bounded():
+    # Real construction (not a fake connection): the HTTPS class must
+    # initialise through http.client's own __init__ chain.
+    import ssl as _ssl
+
+    conn = ar._PinnedHTTPSConnection(
+        "provider.example", 443, PUBLIC_IP, 5.0, _ssl.create_default_context()
+    )
+    assert conn._address == PUBLIC_IP
+    conn.close()
+    # Handshake slow-drip: a plain TCP peer dripping bytes at a TLS
+    # client must be cut at the transport deadline, before dispatch.
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def drip():
+        try:
+            peer, _ = server.accept()
+            with peer:
+                for _ in range(50):
+                    try:
+                        peer.sendall(b"\x16")
+                    except OSError:
+                        break
+                    time.sleep(0.4)
+        except OSError:
+            pass
+        finally:
+            server.close()
+
+    threading.Thread(target=drip, daemon=True).start()
+    validated = ar.ValidatedURL(
+        scheme="https",
+        hostname="127.0.0.1",
+        port=port,
+        path="",
+        external=False,
+        loopback=True,
+        addresses=("127.0.0.1",),
+    )
+    started = time.monotonic()
+    with pytest.raises(ar.ProviderError) as exc:
+        ar._http_transport(validated, "/chat/completions", {"x": 1}, {"Host": "127.0.0.1"}, 2.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 4.0, elapsed
+    # Connect/handshake failure is provably before any request bytes.
+    assert exc.value.outcome == "not_dispatched"

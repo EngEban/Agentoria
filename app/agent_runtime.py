@@ -33,11 +33,13 @@ from __future__ import annotations
 import hashlib
 import html
 import http.client
+import io
 import ipaddress
 import json
 import math
 import os
 import re
+import select as _select
 import socket
 import ssl
 import threading
@@ -116,12 +118,26 @@ EPSILON = 1e-9
 # plus a database count, so other processes / crashed rows also count).
 MAX_CONCURRENT_AGENT_RUNS = 4
 # A queued/running run is only recoverable once it has shown no activity
-# for this long. A single provider dispatch is capped at 120s and every
-# attempt records a step before dispatch, so a live run is never this quiet.
+# for this long. The bound is derived from the worst legitimate run, not
+# chosen independently (M2): one synchronous execution is capped at
+# MAX_RUN_SECONDS below, every model step inside it shares one gateway
+# deadline of at most STEP_TIMEOUT_SECONDS (DNS + every fallback/retry
+# attempt included), every attempt records a step before dispatch, and
+# the execution slot is heartbeat-renewed at each step/attempt. A live
+# run therefore shows activity at least every STEP_TIMEOUT_SECONDS and
+# its slot is never older than that, while STALE_RUN_SECONDS is twice
+# the whole-run bound -- recovery/slot reclaim can never interrupt or
+# steal from a run that is still inside its legitimate envelope.
 STALE_RUN_SECONDS = 600
 # Hard wall-clock bound for one synchronous run execution; the loop
-# checks it before every model step and caps each dispatch timeout.
+# checks it before every model step and caps each step's gateway
+# deadline by the time remaining, so a step starting near the bound
+# cannot push the run past it (M2).
 MAX_RUN_SECONDS = 300.0
+# One model step's total gateway budget: provider selection, DNS, and
+# every retry/fallback attempt share this single deadline. It is a
+# step bound, never a per-attempt bound multiplied by the chain.
+STEP_TIMEOUT_SECONDS = 30.0
 # Fallback chain bound: at most this many providers per gateway call.
 MAX_FALLBACK_PROVIDERS = 4
 
@@ -229,8 +245,10 @@ class ExecutionSlot(Base):
 
     Claimed by primary-key insert (ON CONFLICT DO NOTHING), so the
     concurrency cap holds across processes, not only within one
-    process semaphore. Stale slots (crashed holder) are reclaimed
-    after STALE_RUN_SECONDS.
+    process semaphore. The holder heartbeat-renews ``acquired_at``
+    at every model step and attempt (M2), so a live run's slot is
+    never older than one step budget; only a crashed holder's slot
+    ages to STALE_RUN_SECONDS and is reclaimed.
     """
 
     __tablename__ = "execution_slots"
@@ -238,6 +256,26 @@ class ExecutionSlot(Base):
     slot_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     token: Mapped[str] = mapped_column(String(36), unique=True)
     acquired_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=now)
+
+
+def _renew_execution_slot(db: Session, token: str | None) -> bool:
+    """Heartbeat a live run's execution slot (M2).
+
+    Renewal is keyed by the unguessable slot token, so only the
+    holder can extend its own slot. Returns False when the slot is
+    gone (already reclaimed/released); the run's own deadline and
+    step bounds still apply either way.
+    """
+    if not token:
+        return False
+    result = db.execute(
+        update(ExecutionSlot)
+        .execution_options(synchronize_session=False)
+        .where(ExecutionSlot.token == token)
+        .values(acquired_at=now())
+    )
+    db.commit()
+    return result.rowcount == 1
 
 
 class ProviderError(Exception):
@@ -286,11 +324,11 @@ class _RunCancelled(Exception):
 # word-boundary check that only knows the bare core.
 _SEP = r"[ ._-]?"
 _SENSITIVE_CORE = (
-    rf"api{_SEP}key|access{_SEP}key|account{_SEP}key|ssh{_SEP}key|"
-    rf"private{_SEP}key|public{_SEP}key|encryption{_SEP}key|signing{_SEP}key|"
-    rf"master{_SEP}key|session{_SEP}key|auth{_SEP}key|client{_SEP}secret|"
-    rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:key|signature)|"
-    rf"secrets?(?:{_SEP}key)?|token|passwords?|passwd|pwd|passphrase|"
+    rf"api{_SEP}keys?|access{_SEP}keys?|account{_SEP}keys?|ssh{_SEP}keys?|"
+    rf"private{_SEP}keys?|public{_SEP}keys?|encryption{_SEP}keys?|signing{_SEP}keys?|"
+    rf"master{_SEP}keys?|session{_SEP}keys?|auth{_SEP}keys?|client{_SEP}secret|"
+    rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:keys?|signature)|"
+    rf"secrets?(?:{_SEP}keys?)?|token|passwords?|passwd|pwd|passphrase|passcodes?|"
     rf"one{_SEP}time{_SEP}(?:password|code|pin)|otp|pin|"
     rf"authorization|cookie|session(?:{_SEP}id)?|credentials?|auth|key|"
     rf"ssn|social{_SEP}security(?:{_SEP}number)?|"
@@ -304,22 +342,25 @@ _SENSITIVE_CORE = (
 # ``secretary``) never match, while a lowercase prefix segment plus a
 # capitalized sensitive core (plus optional capitalized/digit suffix) does.
 _CAMEL_CORE = (
-    r"ApiKey|AccessKey|AccountKey|SshKey|SSHKey|PrivateKey|PublicKey|"
-    r"EncryptionKey|SigningKey|MasterKey|SessionKey|AuthKey|ClientSecret|"
-    r"AppSecret|ApiSecret|SharedAccessKey|SecretKey|Secret|Token|Password|"
-    r"Passwd|Passphrase|Credentials?|Authorization|Cookie|SessionId|SessionID|"
+    r"ApiKeys?|AccessKeys?|AccountKeys?|SshKeys?|SSHKeys?|PrivateKeys?|PublicKeys?|"
+    r"EncryptionKeys?|SigningKeys?|MasterKeys?|SessionKeys?|AuthKeys?|ClientSecret|"
+    r"AppSecret|ApiSecret|SharedAccessKeys?|SecretKeys?|Secret|Token|Password|"
+    r"Passwd|Passphrase|Passcodes?|Credentials?|Authorization|Cookie|SessionId|SessionID|"
     r"Otp|OTP|Pin"
 )
-# Label detection is explicitly bounded so it stays linear (H-01): at
-# most 4 prefix segments and 4 suffix segments of at most 64 chars
-# each around a bounded core, so the work per start position is a
-# small constant no matter how long the input is. The previous
+# The regex label rules are explicitly bounded so they stay linear
+# (H-01): at most 4 prefix segments and 4 suffix segments of at most
+# 64 chars each around a bounded core, so the work per start position
+# is a small constant no matter how long the input is. The previous
 # unbounded ``(?:segment[_-])*`` / ``(?:[_-]segment)*`` stars
 # backtracked catastrophically on separator-dense text ("a-"*4000
 # took tens of seconds), and every sink (run input, provider text,
-# artifact text, run listing) paid it. A label longer than these
-# bounds is not a plausible credential label; the core inside it
-# still matches at its own start where a boundary exists.
+# artifact text, run listing) paid it. These bounds are a regex
+# performance bound only, NOT a coverage bound (MEDIUM-1): a
+# sensitive core inside a longer label (``prod_eu_west_1_service_
+# api_key``, a 65-char segment) cannot match here because _LABEL_START
+# forbids starting mid-label, so _redact_long_labels below covers
+# labels of any segment count/length with a linear segment scan.
 _LABEL_PREFIX = r"(?:[A-Za-z0-9]{1,64}[_-]){0,4}"
 _LABEL_SUFFIX = r"(?:[_-][A-Za-z0-9]{1,64}|[0-9]{1,12}){0,4}"
 _SENSITIVE_KEY = (
@@ -339,11 +380,11 @@ _SENSITIVE_KEY = (
 # eating the rest of the line after them would destroy benign text.
 # Password-family labels are handled by their own full-line rule.
 _STRONG_CORE = (
-    rf"api{_SEP}key|access{_SEP}key|account{_SEP}key|ssh{_SEP}key|"
-    rf"private{_SEP}key|encryption{_SEP}key|signing{_SEP}key|"
-    rf"master{_SEP}key|session{_SEP}key|auth{_SEP}key|client{_SEP}secret|"
-    rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:key|signature)|"
-    rf"secrets?(?:{_SEP}key)?|token|credentials?|auth|key|"
+    rf"api{_SEP}keys?|access{_SEP}keys?|account{_SEP}keys?|ssh{_SEP}keys?|"
+    rf"private{_SEP}keys?|encryption{_SEP}keys?|signing{_SEP}keys?|"
+    rf"master{_SEP}keys?|session{_SEP}keys?|auth{_SEP}keys?|client{_SEP}secret|"
+    rf"app{_SEP}secret|shared{_SEP}access{_SEP}(?:keys?|signature)|"
+    rf"secrets?(?:{_SEP}keys?)?|token|credentials?|auth|key|"
     rf"one{_SEP}time{_SEP}(?:code|pin)|otp|pin|session(?:{_SEP}id)?"
 )
 _STRONG_KEY = (
@@ -373,7 +414,7 @@ _PHRASE_VALUE = (
 # delimiter whitespace in the rules below prevents the engine from
 # giving a space back so this lookahead sees `` [redacted]`` and
 # wrongly proceeds to eat the rest of the line.
-_NOT_REDACTED = r"(?![\"']?\[redacted\][\"']?(?:[ \t]|$|[,;}\]]))"
+_NOT_REDACTED = r"(?![\"']?\[redacted\][\"']?(?:[ \t]|$|[,;}\]&#]))"
 # A label starts where the previous character is not part of a
 # longer separated label: not alnum/underscore, and not an
 # alnum-hyphen pair (``a-a-a-...`` would otherwise offer a fresh
@@ -381,6 +422,343 @@ _NOT_REDACTED = r"(?![\"']?\[redacted\][\"']?(?:[ \t]|$|[,;}\]]))"
 # ``--api_key=``) or a hyphen after punctuation still allows the
 # label, and a compound label matches from its first segment.
 _LABEL_START = r"(?<![A-Za-z0-9_])(?<![A-Za-z0-9]-)"
+
+# ---- Long-label fallback (MEDIUM-1) ----------------------------------------
+# The bounded regexes above cannot see a sensitive core inside a label
+# with more than 4 prefix/suffix segments or a segment longer than 64
+# chars, and _LABEL_START forbids starting the match mid-label, so
+# ``prod_eu_west_1_service_api_key=...`` leaked on every surface.
+# Relaxing _LABEL_START plus a possessive unbounded suffix would
+# rescan the remaining label at every segment start (quadratic on
+# ``token-token-token-...``), so coverage is restored with a linear
+# Python scan instead: each maximal separated token is split into
+# segments (separator- and camelCase-delimited) once, and a sensitive
+# core counts wherever it appears as a segment, at any depth or
+# segment length. Benign compounds whose core is only a substring
+# (``monkey``, ``tokenizer``, ``secretary``) have no sensitive segment
+# and are preserved; plural/count compounds are context-ruled below
+# (``reserve_tokens`` is a count, ``tokens``/``api_keys`` are not).
+# The scan runs before the
+# bounded assignment rules; those remain as backstop for
+# space-separated labels and concatenated compounds.
+_SEGMENT_KIND = {
+    # Password family: unquoted value is a phrase to end of line.
+    **dict.fromkeys(
+        [
+            "password",
+            "passwords",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "passcodes",
+            "passwort",
+            "contraseña",
+            "contrasena",
+            "senha",
+            "пароль",
+            # _normalize_for_redaction folds Cyrillic look-alikes to
+            # Latin, so пароль reaches the scan in this spelling.
+            "пapoль",
+        ],
+        "eol",
+    ),
+    # Strong credential cores: unquoted value is a multi-word phrase.
+    **dict.fromkeys(
+        [
+            "secret",
+            "secrets",
+            "token",
+            "credential",
+            "credentials",
+            "auth",
+            "key",
+            "otp",
+            "pin",
+            "session",
+        ],
+        "phrase",
+    ),
+    # Header labels: whole line after a colon, single token after ``=``.
+    **dict.fromkeys(["authorization", "cookie"], "header"),
+    # Remaining sensitive cores: single-token value.
+    **dict.fromkeys(
+        ["ssn", "card", "cvv", "cvc", "iban", "phone", "mobile", "pwd"],
+        "single",
+    ),
+    # Query-parameter names only (mirrors the query rule above).
+    **dict.fromkeys(["signature", "sig"], "query"),
+}
+# Multi-segment cores whose segments are not sensitive on their own.
+_SEQUENCE_KIND = {
+    ("mot", "de", "passe"): "eol",
+    ("كلمة", "السر"): "eol",
+    ("shared", "access", "signature"): "phrase",
+    ("one", "time", "code"): "phrase",
+    ("social", "security"): "single",
+}
+_SEQUENCE_TAILS = {"signature", "code", "passe", "security", "السر"}
+_LABEL_TOKEN_RE = re.compile(r"[^\W_]+(?:[._-][^\W_]+)*")
+_CAMEL_SPLIT_RE = re.compile(
+    r"[A-Z]+(?=$|[A-Z][a-z]|[0-9])|[A-Z][a-z]*|[a-z]+|[0-9]+|[^A-Za-z0-9]+"
+)
+# Optional trailing separators: ``api_key-=...`` is the same label.
+# A bracketed label (``[api_key]=...``, ``["api_key"]=...``) is the
+# same label too (M3): the closing bracket sits between label and
+# delimiter and must not break the tail match.
+_LABEL_TAIL_RE = re.compile(r"""[_-]*["']?\]?(?:\s*([:=])\s*|\s+(is)\s+)""", re.I)
+_PHRASE_VALUE_RE = re.compile(_PHRASE_VALUE)
+# Escape-aware quoted value: ``api_key="abc\"def-secret-tail"`` is one
+# quoted secret, not a short value plus a surviving tail (M3). The
+# alternation branches are disjoint and possessive, so the scan stays
+# linear; the closing quote is the first *unescaped* quote.
+_QUOTED_VALUE_RE = {
+    '"': re.compile(r'(?:\\.|[^"\\])*+"'),
+    "'": re.compile(r"(?:\\.|[^'\\])*+'"),
+}
+_SINGLE_VALUE_RE = re.compile(r"[^\s,;}\]]++")
+_QUERY_VALUE_RE = re.compile(r"[^&\s#]++")
+
+
+def _segments_of_token(token: str) -> list[str]:
+    """Lowercased segments of one separated token, camelCase split."""
+    if token.isalpha() and token.islower():
+        return [token]
+    segments: list[str] = []
+    for part in re.split(r"[._-]", token):
+        if part.isalpha() and part.islower():
+            segments.append(part)
+        elif part.isdigit() or part.lower() in _SEGMENT_KIND:
+            segments.append(part.lower())
+        else:
+            segments.extend(chunk.lower() for chunk in _CAMEL_SPLIT_RE.findall(part))
+    return segments
+
+
+def _label_segments(text: str) -> list[str]:
+    """All label segments in ``text`` (dict keys, classification)."""
+    segments: list[str] = []
+    for match in _LABEL_TOKEN_RE.finditer(text):
+        segments.extend(_segments_of_token(match.group()))
+    return segments
+
+
+# Count-context neighbours that make ``tokens``/``keys`` a quantity or
+# a schema term rather than credential material (M3, see _label_kind).
+_COUNT_PREFIX = {
+    "reserve",
+    "max",
+    "maximum",
+    "min",
+    "minimum",
+    "total",
+    "prompt",
+    "completion",
+    "input",
+    "output",
+    "num",
+    "count",
+    "used",
+    "remaining",
+    "available",
+    "estimated",
+    "average",
+    "avg",
+}
+_COUNT_SUFFIX = {"count", "counts", "used", "remaining", "total", "limit", "budget"}
+_BENIGN_KEYS_PREFIX = {
+    "sort",
+    "primary",
+    "foreign",
+    "unique",
+    "index",
+    "map",
+    "dict",
+    "object",
+    "json",
+    "partition",
+    "group",
+    "join",
+}
+_PASS_BENIGN_SUFFIX = {
+    "rate",
+    "count",
+    "counts",
+    "percentage",
+    "percent",
+    "ratio",
+    "throughput",
+    "total",
+    "mark",
+    "grade",
+    "score",
+}
+
+
+def _label_kind(segments: list[str], query_context: bool = False) -> str | None:
+    """Value shape for a label's segments, or None if not sensitive.
+
+    ``eol`` (password phrase), ``phrase`` (strong credential),
+    ``header`` (authorization/cookie), ``single`` (other sensitive),
+    or ``query`` (signature/sig parameter name).
+    """
+    strong = header = single = query = False
+    for index, segment in enumerate(segments):
+        # Plural/bare credential forms (M3): ``tokens``, ``keys`` and
+        # ``pass`` are credentials as a label (``tokens=...``,
+        # ``api_keys=...``, ``wifi_pass=...``), but the same segment
+        # inside a count/schema compound is benign data
+        # (``reserve_tokens=12``, ``sort_keys=True``, ``pass_rate=95``)
+        # and must stay byte-for-byte intact. They therefore live in
+        # context rules here, not in _SEGMENT_KIND or the regex cores,
+        # whose prefix/suffix matching cannot tell the two apart.
+        previous = segments[index - 1] if index else None
+        following = segments[index + 1] if index + 1 < len(segments) else None
+        if segment == "tokens":
+            if previous not in _COUNT_PREFIX and following not in _COUNT_SUFFIX:
+                strong = True
+            continue
+        if segment == "keys":
+            if previous not in _BENIGN_KEYS_PREFIX and following not in _COUNT_SUFFIX:
+                strong = True
+            continue
+        if segment == "pass":
+            if following not in _PASS_BENIGN_SUFFIX:
+                return "eol"
+            continue
+        kind = _SEGMENT_KIND.get(segment)
+        if kind == "eol":
+            return "eol"
+        if kind == "phrase":
+            strong = True
+        elif kind == "header":
+            header = True
+        elif kind == "single":
+            single = True
+        elif kind == "query" and query_context:
+            query = True
+        if segment in _SEQUENCE_TAILS and index >= 1:
+            for window in (2, 3):
+                if index < window - 1:
+                    continue
+                sequence_kind = _SEQUENCE_KIND.get(tuple(segments[index - window + 1 : index + 1]))
+                if sequence_kind == "eol":
+                    return "eol"
+                if sequence_kind == "phrase":
+                    strong = True
+                elif sequence_kind == "single":
+                    single = True
+    if strong:
+        return "phrase"
+    if header:
+        return "header"
+    if single:
+        return "single"
+    if query:
+        return "query"
+    return None
+
+
+def _is_redacted_at(value: str, pos: int) -> bool:
+    if not value.startswith("[redacted]", pos):
+        return False
+    end = pos + len("[redacted]")
+    return end == len(value) or value[end] in " \t\r\n,;}]\"'&#"
+
+
+def _redact_long_labels(value: str) -> str:
+    """Redact values of sensitive labels of any segment count/length.
+
+    Single left-to-right pass: every token is classified once and
+    every character is copied at most once, so separator-dense input
+    stays linear. Already-[redacted] values are left alone.
+    """
+    parts: list[str] = []
+    copied = 0
+    for match in _LABEL_TOKEN_RE.finditer(value):
+        start, end = match.span()
+        if start < copied:
+            continue  # inside a value already redacted above
+        query_context = start > 0 and value[start - 1] in "?&#"
+        kind = _label_kind(_segments_of_token(match.group()), query_context)
+        if kind is None:
+            continue
+        tail = _LABEL_TAIL_RE.match(value, end)
+        if tail is None:
+            continue
+        value_start = tail.end()
+        if value_start >= len(value):
+            continue
+        if not query_context and value[value_start] in "\"'":
+            quote = value[value_start]
+            # Escape-aware close (M3): an escaped quote inside the
+            # value does not end it, so the secret tail after it
+            # cannot survive as plain text.
+            quoted = _QUOTED_VALUE_RE[quote].match(value, value_start + 1)
+            if quoted is not None:
+                close = quoted.end() - 1
+                if value[value_start + 1 : close] == "[redacted]":
+                    continue
+                parts.append(value[copied : value_start + 1])
+                parts.append("[redacted]")
+                copied = close
+                continue
+            # No closing quote: fall through to the unquoted shapes.
+        if _is_redacted_at(value, value_start):
+            continue
+        if query_context:
+            value_match = _QUERY_VALUE_RE.match(value, value_start)
+            value_end = value_match.end() if value_match else value_start
+        elif kind == "eol" or (kind == "header" and tail.group(1) == ":"):
+            newline = value.find("\n", value_start)
+            value_end = len(value) if newline == -1 else newline
+        elif kind == "phrase":
+            value_match = _PHRASE_VALUE_RE.match(value, value_start)
+            value_end = value_match.end() if value_match else value_start
+        else:
+            value_match = _SINGLE_VALUE_RE.match(value, value_start)
+            value_end = value_match.end() if value_match else value_start
+        if value_end <= value_start:
+            continue
+        parts.append(value[copied:value_start])
+        parts.append("[redacted]")
+        copied = value_end
+    if not parts:
+        return value
+    parts.append(value[copied:])
+    return "".join(parts)
+
+
+_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----", re.I)
+_PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z ]{0,32}PRIVATE KEY-----", re.I)
+
+
+def _redact_private_keys(value: str) -> str:
+    """Redact PEM private-key blocks in one linear scan (LOW-1).
+
+    The previous lazy ``BEGIN.*?END`` regex rescanned the tail for
+    every BEGIN header with no END (quadratic on repeated headers).
+    Here the search cursor only moves forward: the first BEGIN pairs
+    with the first END after it, and a BEGIN with no END redacts to
+    end of text (truncated paste) and stops.
+    """
+    parts: list[str] = []
+    copied = search = 0
+    while True:
+        begin = _PRIVATE_KEY_BEGIN_RE.search(value, search)
+        if begin is None:
+            break
+        end = _PRIVATE_KEY_END_RE.search(value, begin.end())
+        span_end = end.end() if end else len(value)
+        parts.append(value[copied : begin.start()])
+        parts.append("[redacted-private-key]")
+        copied = search = span_end
+        if end is None:
+            break
+    if not parts:
+        return value
+    parts.append(value[copied:])
+    return "".join(parts)
+
 
 # Cyrillic/Greek look-alikes that NFKC does not fold to Latin.
 _CONFUSABLES = str.maketrans(
@@ -469,20 +847,9 @@ def _normalize_for_redaction(value: str) -> str:
 
 
 def _redact_plain(value: str) -> str:
-    value = re.sub(
-        r"-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----.*?-----END [A-Z ]{0,32}PRIVATE KEY-----",
-        "[redacted-private-key]",
-        value,
-        flags=re.I | re.S,
-    )
-    # A BEGIN with no END (truncated paste) still carries key
-    # material: everything from the header to end of text goes.
-    value = re.sub(
-        r"-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----.*\Z",
-        "[redacted-private-key]",
-        value,
-        flags=re.I | re.S,
-    )
+    # PEM private-key blocks, incl. a BEGIN with no END (truncated
+    # paste: everything from the header to end of text goes).
+    value = _redact_private_keys(value)
     # URL userinfo and sensitive query parameters. Possessive value
     # runs: their charsets exclude the terminator, so backtracking
     # could never turn a failure into a match; possessive keeps the
@@ -507,18 +874,26 @@ def _redact_plain(value: str) -> str:
     value = re.sub(
         r"(?i)\b(authorization|cookie|set-cookie)(\s*:)[^\n]*+", r"\1\2 [redacted]", value
     )
+    # Sensitive labels of any segment count/length (MEDIUM-1): linear
+    # segment scan covering assignment, quoted, ``is`` and query
+    # surfaces before the bounded regex rules below.
+    value = _redact_long_labels(value)
     # Quoted JSON / assignments first, then unquoted assignments.
     # Redaction is idempotent (already-[redacted] values are left
     # alone): stored approval inputs are re-normalized on decide/
     # resume/detail, and mangling them would break the hash binding.
+    # Escape-aware quoted values (M3): ``\"``/``\'`` inside the value
+    # does not close it. Disjoint possessive branches keep this linear.
     value = re.sub(
-        rf"""(?i){_LABEL_START}(["']?(?:{_SENSITIVE_KEY})["']?\s*[:=]\s*")([^"]*+)(")""",
-        r"\1[redacted]\3",
+        rf"""(?i){_LABEL_START}(["']?(?:{_SENSITIVE_KEY})["']?\]?\s*[:=]\s*")"""
+        rf"""(?:\\.|[^"\\])*+(")""",
+        r"\1[redacted]\2",
         value,
     )
     value = re.sub(
-        rf"(?i){_LABEL_START}(['\"]?(?:{_SENSITIVE_KEY})['\"]?\s*[:=]\s*')([^']*+)(')",
-        r"\1[redacted]\3",
+        rf"(?i){_LABEL_START}(['\"]?(?:{_SENSITIVE_KEY})['\"]?\]?\s*[:=]\s*')"
+        rf"(?:\\.|[^'\\])*+(')",
+        r"\1[redacted]\2",
         value,
     )
     # Unquoted password/passphrase values may contain spaces; redact
@@ -526,7 +901,7 @@ def _redact_plain(value: str) -> str:
     # before the single-token rule: afterwards the value would
     # already read [redacted] and the phrase tail would survive.
     value = re.sub(
-        rf"(?i)\b(passwords?|passwd|passphrase)(\s*[:=]\s*+){_NOT_REDACTED}[^\n]++",
+        rf"(?i)\b(passwords?|passwd|passphrase|passcodes?|pass)(\s*[:=]\s*+){_NOT_REDACTED}[^\n]++",
         r"\1\2[redacted]",
         value,
     )
@@ -655,8 +1030,13 @@ def redact_value(value: object, _depth: int = 0) -> object:
             safe_key = redact(str(key))[:100]
             # Anchored: a compound sensitive label redacts its value, but a
             # benign key merely containing a core substring (reserve_tokens,
-            # monkey) does not.
-            if re.fullmatch(_SENSITIVE_KEY, _normalize_for_redaction(str(key)).strip(), re.I):
+            # monkey) does not. The segment scan has no segment-count or
+            # segment-length bound (MEDIUM-1); the fullmatch remains for
+            # concatenated compounds (``apikey``, ``accesstoken``).
+            normalized_key = _normalize_for_redaction(str(key)).strip()
+            if re.fullmatch(_SENSITIVE_KEY, normalized_key, re.I) or (
+                _label_kind(_label_segments(normalized_key)) is not None
+            ):
                 out[safe_key] = "[redacted]"
             else:
                 out[safe_key] = redact_value(item, _depth + 1)
@@ -707,17 +1087,23 @@ def _contains_sensitive(text: object) -> bool:
     # Keyword floor on the normalized spelling, so an encoded or unicode
     # label still classifies private even without a recognizable value.
     normalized = _normalize_for_redaction(value)
-    return bool(
-        re.search(
-            r"(?i)\b(confidential|private|secret|password|passwd|passphrase|"
-            r"credentials?|api[ ._-]?key|access[ ._-]?key|accountkey|ssh[ ._-]?key|"
-            r"aws[ ._-]?secret|token|otp|one[ ._-]?time[ ._-]?(?:code|pin)|"
-            r"ssn|social[ -]security|credit[ -]card|"
-            r"card[ -]number|phone[ -]number)\b"
-            r"|(?-i:(?:[a-z]{1,24})?(?:" + _CAMEL_CORE + r")(?![a-z]))",
-            normalized,
-        )
-    )
+    if re.search(
+        r"(?i)\b(confidential|private|secrets?|passwords?|passwd|passphrase|"
+        r"passcodes?|credentials?|api[ ._-]?keys?|access[ ._-]?keys?|accountkeys?|"
+        r"ssh[ ._-]?keys?|aws[ ._-]?secret|tokens?|keys|pass|otp|"
+        r"one[ ._-]?time[ ._-]?(?:code|pin)|"
+        r"ssn|social[ -]security|credit[ -]card|"
+        r"card[ -]number|phone[ -]number)\b"
+        r"|(?-i:(?:[a-z]{1,24})?(?:" + _CAMEL_CORE + r")(?![a-z]))",
+        normalized,
+    ):
+        return True
+    # Segment floor (MEDIUM-1): a sensitive core as a segment of a
+    # compound label (``prod_eu_west_1_service_api_key``) classifies
+    # private at any segment count/length, even with no value present.
+    # Substring-only compounds (monkey, tokenizer, reserve_tokens)
+    # have no sensitive segment and stay benign.
+    return _label_kind(_label_segments(normalized)) is not None
 
 
 # ---- Provider URL / SSRF validation ---------------------------------------
@@ -757,7 +1143,7 @@ def _ip_kind(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
 DNS_TIMEOUT_SECONDS = 10.0
 
 
-def _resolve_host(hostname: str, port: int) -> tuple[str, ...]:
+def _resolve_host(hostname: str, port: int, timeout: float | None = None) -> tuple[str, ...]:
     # getaddrinfo has no deadline parameter; a hung resolver must not
     # hold a run (and its budget reservation) past cancellation/recovery.
     # Resolve on a daemon thread and abandon it on timeout: the caller
@@ -772,9 +1158,15 @@ def _resolve_host(hostname: str, port: int) -> tuple[str, ...]:
         except BaseException as exc:  # surfaced in the calling thread
             outcome["error"] = exc
 
+    # DNS is charged against the caller's step deadline (M2): the
+    # join is capped by both the DNS bound and the time remaining in
+    # the gateway budget, never a fresh DNS_TIMEOUT_SECONDS on top.
+    budget = DNS_TIMEOUT_SECONDS if timeout is None else min(DNS_TIMEOUT_SECONDS, timeout)
+    if budget <= 0:
+        raise socket.gaierror("dns resolution timed out")
     worker = threading.Thread(target=_lookup, daemon=True)
     worker.start()
-    worker.join(DNS_TIMEOUT_SECONDS)
+    worker.join(budget)
     if worker.is_alive():
         raise socket.gaierror("dns resolution timed out")
     if "error" in outcome:
@@ -789,7 +1181,11 @@ def _resolve_host(hostname: str, port: int) -> tuple[str, ...]:
 
 
 def _validate_provider_url(
-    base_url: str, *, resolve: bool = False, for_call: bool = False
+    base_url: str,
+    *,
+    resolve: bool = False,
+    for_call: bool = False,
+    dns_timeout: float | None = None,
 ) -> ValidatedURL:
     """Validate a provider base URL.
 
@@ -883,7 +1279,7 @@ def _validate_provider_url(
                 raise ValueError("base_url_not_allowed") from None
             if resolve:
                 try:
-                    resolved = _resolve_host(hostname_ascii, port)
+                    resolved = _resolve_host(hostname_ascii, port, timeout=dns_timeout)
                 except (OSError, UnicodeError):
                     if for_call:
                         raise ProviderError("provider_dns_failed", retryable=True) from None
@@ -1039,25 +1435,147 @@ def _mock_complete(provider: ProviderConfig, prompt: str) -> dict:
     }
 
 
-class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host, port, address, timeout):
+def _remaining_or_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("provider transport deadline exceeded")
+    return remaining
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Raw socket reader bound by one shared transport deadline (M1).
+
+    A per-recv socket timeout alone is not a total bound:
+    ``HTTPResponse.read(n)`` loops over ``recv`` until ``n`` bytes or
+    EOF, and every dripped byte earns a fresh full timeout, so a
+    slow-drip provider held a 2s transport open for 21s. Here every
+    single ``recv`` first re-checks the shared deadline and re-arms
+    the socket timeout to the time *remaining*, so headers and body
+    together can never outlive the deadline however slowly bytes
+    arrive. All response parsing (status line, headers, chunked and
+    content-length bodies) reads through this reader.
+    """
+
+    def __init__(self, sock, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        self._sock.settimeout(_remaining_or_timeout(self._deadline))
+        return self._sock.recv_into(buffer)
+
+    def close(self) -> None:
+        # The connection owns the socket; closing the buffered reader
+        # must not close it from under the transport's cleanup.
+        pass
+
+
+class _DeadlineTransportMixin:
+    """Deadline-bound send/response phases shared by HTTP and HTTPS.
+
+    A mixin, not a base connection class: HTTPSConnection.__init__
+    calls super().__init__ with http.client's own argument shape, so
+    inheriting the HTTP connection class breaks real HTTPS
+    construction (only fake-connection tests would ever pass).
+    """
+
+    _deadline: float
+    sock: object
+
+    def request(self, method, url, body=None, headers=None, **_kwargs):
+        # Manual send loop: each send re-checks the shared deadline
+        # and re-arms the socket timeout to the remaining budget, so
+        # a peer that stops reading cannot stretch the send phase
+        # one per-send timeout at a time. Headers are constructed
+        # internally (validated host, control-free credential) and
+        # the path is the validated provider path plus a fixed
+        # endpoint, so no caller-controlled CRLF can reach the wire.
+        payload = body or b""
+        lines = [f"{method} {url} HTTP/1.1"]
+        for name, value in (headers or {}).items():
+            lines.append(f"{name}: {value}")
+        lines.append(f"Content-Length: {len(payload)}")
+        data = ("\r\n".join(lines) + "\r\n\r\n").encode() + payload
+        sent = 0
+        while sent < len(data):
+            self.sock.settimeout(_remaining_or_timeout(self._deadline))
+            count = self.sock.send(data[sent:])
+            if count <= 0:
+                raise ConnectionResetError("provider connection closed while sending")
+            sent += count
+
+    def getresponse(self):
+        response = http.client.HTTPResponse(self.sock, method="POST")
+        response.fp = io.BufferedReader(
+            _DeadlineReader(self.sock, self._deadline), buffer_size=8192
+        )
+        response.begin()
+        return response
+
+
+class _PinnedHTTPConnection(_DeadlineTransportMixin, http.client.HTTPConnection):
+    """HTTP to a pinned IP, every phase bound by one deadline (M1)."""
+
+    def __init__(self, host, port, address, timeout, deadline=None):
         super().__init__(host, port, timeout=timeout)
         self._address = address
+        self._deadline = deadline if deadline is not None else time.monotonic() + timeout
 
     def connect(self):
-        self.sock = socket.create_connection((self._address, self.port), self.timeout)
+        self.sock = socket.create_connection(
+            (self._address, self.port), _remaining_or_timeout(self._deadline)
+        )
         if self._tunnel_host:
             self._tunnel()
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host, port, address, timeout, context):
+class _PinnedHTTPSConnection(_DeadlineTransportMixin, http.client.HTTPSConnection):
+    """HTTPS to a pinned IP, every phase bound by one deadline (M1)."""
+
+    def __init__(self, host, port, address, timeout, context, deadline=None):
         super().__init__(host, port, timeout=timeout, context=context)
         self._address = address
+        self._deadline = deadline if deadline is not None else time.monotonic() + timeout
 
     def connect(self):
-        raw = socket.create_connection((self._address, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        raw = socket.create_connection(
+            (self._address, self.port), _remaining_or_timeout(self._deadline)
+        )
+        try:
+            self.sock = self._context.wrap_socket(
+                raw, server_hostname=self.host, do_handshake_on_connect=False
+            )
+            # Deadline-bound handshake: a blocking wrap_socket would
+            # give every dripped handshake byte a fresh per-recv
+            # timeout (the M1 slow-drip in TLS form). Drive the
+            # handshake non-blockingly and wait with select() capped
+            # by the shared deadline instead.
+            self.sock.setblocking(False)
+            while True:
+                try:
+                    self.sock.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    readable, _, _ = _select.select(
+                        [self.sock], [], [], _remaining_or_timeout(self._deadline)
+                    )
+                    if not readable:
+                        raise TimeoutError("provider TLS handshake deadline exceeded") from None
+                except ssl.SSLWantWriteError:
+                    _, writable, _ = _select.select(
+                        [], [self.sock], [], _remaining_or_timeout(self._deadline)
+                    )
+                    if not writable:
+                        raise TimeoutError("provider TLS handshake deadline exceeded") from None
+            self.sock.setblocking(True)
+            self.sock.settimeout(_remaining_or_timeout(self._deadline))
+        except BaseException:
+            raw.close()
+            self.sock = None
+            raise
         if self._tunnel_host:
             self._tunnel()
 
@@ -1065,7 +1583,14 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 def _http_transport(
     validated: ValidatedURL, path: str, payload: dict, headers: dict, timeout: float
 ) -> tuple[int, bytes, dict]:
-    """POST to a validated, pinned IP. Redirects are returned, never followed."""
+    """POST to a validated, pinned IP. Redirects are returned, never followed.
+
+    ``timeout`` is one total deadline for connect + TLS handshake +
+    send + response headers + body across every pinned address (M1):
+    each phase checks the shared deadline between socket operations
+    and re-arms per-operation timeouts to the remaining budget, so a
+    slow-drip peer cannot extend the call byte by byte.
+    """
     if not validated.addresses:
         raise ProviderError("provider_dns_failed", retryable=True)
     body = json.dumps(payload).encode()
@@ -1082,9 +1607,12 @@ def _http_transport(
                 address,
                 remaining,
                 ssl.create_default_context(),
+                deadline=deadline,
             )
         else:
-            conn = _PinnedHTTPConnection(validated.hostname, validated.port, address, remaining)
+            conn = _PinnedHTTPConnection(
+                validated.hostname, validated.port, address, remaining, deadline=deadline
+            )
         try:
             conn.connect()
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
@@ -1092,16 +1620,16 @@ def _http_transport(
             conn.close()
             continue
         try:
-            if conn.sock is not None:
-                conn.sock.settimeout(max(deadline - time.monotonic(), 0.001))
             conn.request("POST", path, body=body, headers=headers)
             response = conn.getresponse()
             chunks: list[bytes] = []
             total = 0
             while total <= MAX_RESPONSE_BYTES:
-                if conn.sock is not None:
-                    conn.sock.settimeout(max(deadline - time.monotonic(), 0.001))
-                chunk = response.read(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+                # Small reads plus the deadline reader underneath:
+                # the deadline is re-checked between every recv, not
+                # only between large buffered reads (M1).
+                _remaining_or_timeout(deadline)
+                chunk = response.read(min(8192, MAX_RESPONSE_BYTES + 1 - total))
                 if not chunk:
                     break
                 chunks.append(chunk)
@@ -1109,7 +1637,7 @@ def _http_transport(
             data = b"".join(chunks)
             response_headers = {k.lower(): v for k, v in response.getheaders()}
             return int(response.status), data, response_headers
-        except TimeoutError:
+        except (TimeoutError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             # The request may have been dispatched and billed; a timeout
             # after dispatch is an unknown outcome, never a zero cost and
             # never a silent retry against another address/provider.
@@ -1144,8 +1672,16 @@ def _valid_usage(value: object) -> int | None:
 def _http_complete(
     provider: ProviderConfig, prompt: str, timeout: float, pre_dispatch=None, on_dispatch=None
 ) -> dict:
+    # One deadline for DNS + validation + transport (M2): DNS time is
+    # deducted from the same budget the transport then receives.
+    deadline = time.monotonic() + timeout
     try:
-        validated = _validate_provider_url(provider.base_url or "", resolve=True, for_call=True)
+        validated = _validate_provider_url(
+            provider.base_url or "",
+            resolve=True,
+            for_call=True,
+            dns_timeout=deadline - time.monotonic(),
+        )
         # Kind/locality is re-checked at dispatch: a tampered row cannot
         # turn Ollama external, attach a key to cleartext loopback, or
         # send a bearer over plain HTTP.
@@ -1208,6 +1744,11 @@ def _http_complete(
         # afterwards. This raises a provably-undispatched error so the
         # reservation is settled/released, never left dangling.
         pre_dispatch()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        # The step budget ran out during DNS/validation, before the
+        # dispatch claim: provably not dispatched, never claimed.
+        raise ProviderError("run_deadline_exceeded", outcome="not_dispatched")
     if on_dispatch is not None:
         # Atomic dispatch claim (reserved -> dispatched, only while the
         # run is still running). Losing this claim to cancellation means
@@ -1215,7 +1756,7 @@ def _http_complete(
         # until this call settles. The claim is recorded before any
         # request bytes leave, so a crash after it is honestly unknown.
         on_dispatch()
-    status, raw, response_headers = _http_transport(validated, path, payload, headers, timeout)
+    status, raw, response_headers = _http_transport(validated, path, payload, headers, remaining)
     if 300 <= status < 400:
         # Never follow a provider redirect, and never forward Authorization
         # to a Location chosen by the first endpoint. The provider did
@@ -1330,7 +1871,9 @@ def call_provider(
     pre_dispatch=None,
     on_dispatch=None,
 ) -> dict:
-    timeout = min(max(float(timeout), 0.1), 120.0)
+    if not math.isfinite(float(timeout)) or float(timeout) <= 0:
+        raise ProviderError("run_deadline_exceeded", outcome="not_dispatched")
+    timeout = min(float(timeout), 120.0)
     if provider.kind == "mock":
         if provider.base_url or provider.api_key_env or provider.external:
             raise ProviderError("provider_not_configured")
@@ -1446,11 +1989,27 @@ def gateway_complete(
     may already have been sent could silently double a paid call, so a
     dispatched failure (even a retryable 429/5xx) and an unknown outcome
     are terminal for this gateway call.
+
+    ``timeout`` is the whole step's budget (M2): one deadline starts
+    here and provider selection, reservation, DNS and every
+    retry/fallback attempt are charged against it. The previous
+    per-attempt timeout multiplied across the chain (up to
+    4 providers x 2 attempts x (DNS + transport)), so one step could
+    run ~320s -- past MAX_RUN_SECONDS, past the slot-reclaim bound,
+    and into recovery interrupting a live run.
     """
+    if not math.isfinite(float(timeout)) or float(timeout) <= 0:
+        raise ProviderError("run_deadline_exceeded", outcome="not_dispatched")
+    deadline = time.monotonic() + float(timeout)
     providers = select_providers(db, classification, provider_name)
     last: ProviderError | None = None
     for provider in providers:
         for attempt in (1, 2):
+            if deadline - time.monotonic() <= 0:
+                # Budget exhausted between attempts: every prior
+                # attempt was provably undispatched and already
+                # settled, and no new reservation is taken.
+                raise ProviderError("run_deadline_exceeded", outcome="not_dispatched")
             try:
                 reservation = before_call(provider, attempt) if before_call else None
             except ProviderError as exc:
@@ -1461,6 +2020,14 @@ def gateway_complete(
                     last = exc
                     break
                 raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # Reservation taken but the budget ran out before
+                # dispatch: settle it as provably undispatched.
+                exc = ProviderError("run_deadline_exceeded", outcome="not_dispatched")
+                if after_call:
+                    after_call(provider, reservation, None, exc)
+                raise exc
             claimed = {"value": False}
 
             def _claim(provider=provider, reservation=reservation, claimed=claimed) -> None:
@@ -1472,7 +2039,7 @@ def gateway_complete(
                 result = call_provider(
                     provider,
                     prompt,
-                    timeout,
+                    remaining,
                     pre_dispatch=pre_dispatch,
                     on_dispatch=_claim,
                 )
@@ -1482,6 +2049,11 @@ def gateway_complete(
                 last = exc
                 if exc.outcome != "not_dispatched":
                     raise
+                if deadline - time.monotonic() <= 0:
+                    # The attempt consumed the rest of the step
+                    # budget: deadline is the terminal error, not
+                    # the last undispatched provider failure.
+                    raise ProviderError("run_deadline_exceeded", outcome="not_dispatched") from None
                 if exc.retryable and attempt == 1:
                     continue
                 if exc.error_class not in (
@@ -2491,6 +3063,7 @@ def register_agents(app, factory, auth, get_db) -> None:
                 "outstanding_reserved": 0.0,
                 "version": run.version,
                 "model_steps_used": 0,
+                "slot_token": slot_token,
                 "deadline": time.monotonic() + MAX_RUN_SECONDS,
             }
             return _execute(db, state, start_model_step=1)
@@ -2602,9 +3175,17 @@ def register_agents(app, factory, auth, get_db) -> None:
                     raise ProviderError("run_deadline_exceeded", outcome="not_dispatched")
                 state["version"] = run.version
                 state["current_model_step"] = model_step
+                # Slot heartbeat (M2): a live run renews its slot at
+                # every step, so reclaim only ever sees crashed
+                # holders. Committed immediately to be visible to
+                # other processes competing for slots.
+                _renew_execution_slot(db, state.get("slot_token"))
                 prompt = build_prompt(agent.system_prompt, state["context"], state["history"])
 
                 def before_call(provider: ProviderConfig, attempt: int, prompt=prompt, agent=agent):
+                    # Attempt heartbeat too: fallback chains renew
+                    # between attempts, not only between steps.
+                    _renew_execution_slot(db, state.get("slot_token"))
                     current = _refresh(db, state["run_id"])
                     if current.status in ("cancelled", CANCELLING_STATUS):
                         # No reservation exists for this attempt yet, so
@@ -3046,11 +3627,16 @@ def register_agents(app, factory, auth, get_db) -> None:
                 remaining = (
                     state.get("deadline", time.monotonic() + MAX_RUN_SECONDS) - time.monotonic()
                 )
+                if remaining <= 0:
+                    raise ProviderError("run_deadline_exceeded", outcome="not_dispatched")
                 provider, result, _settlement = gateway_complete(
                     db,
                     state["classification"],
                     prompt,
-                    timeout=min(30.0, max(remaining, 0.1)),
+                    # Step budget is the smaller of the step bound
+                    # and the run time left (M2): a step can never
+                    # push the run past MAX_RUN_SECONDS.
+                    timeout=min(STEP_TIMEOUT_SECONDS, remaining),
                     provider_name=state["provider_name"],
                     before_call=before_call,
                     after_call=after_call,
@@ -3583,11 +4169,11 @@ def register_agents(app, factory, auth, get_db) -> None:
         # so a refused resume leaves the approval intact.
         slot_token = _acquire_execution_slot(db, exclude_run_id=rid)
         try:
-            return _resume_approved(db, run, step, detail, agent, actor)
+            return _resume_approved(db, run, step, detail, agent, actor, slot_token)
         finally:
             _release_execution_slot(db, slot_token)
 
-    def _resume_approved(db, run, step, detail, agent, actor):
+    def _resume_approved(db, run, step, detail, agent, actor, slot_token=None):
         rid = run.id
         tool_name = detail["tool"]
         normalized_input = detail["normalized_input"]
@@ -3663,6 +4249,7 @@ def register_agents(app, factory, auth, get_db) -> None:
             "cost_unknown": run.cost_actual is None,
             "version": run.version,
             "model_steps_used": run.steps_used,
+            "slot_token": slot_token,
             "deadline": time.monotonic() + MAX_RUN_SECONDS,
         }
         try:
@@ -3866,8 +4453,11 @@ def register_agents(app, factory, auth, get_db) -> None:
         a dispatched attempt's outcome is unknown. Only runs with no
         activity (creation or latest step) for ``STALE_RUN_SECONDS`` are
         recovered, so a live run executing in another request/process is
-        never interrupted underneath itself (a single dispatch is capped
-        far below the stale bound).
+        never interrupted underneath itself: one step (selection, DNS
+        and every fallback attempt together) is capped at
+        STEP_TIMEOUT_SECONDS inside a MAX_RUN_SECONDS run, every
+        attempt records a step before dispatch, and the stale bound is
+        twice the whole-run bound (M2).
 
         Accounting is preserved honestly per attempt: a ``dispatched``
         step (or a legacy ``reserved`` step with no explicit

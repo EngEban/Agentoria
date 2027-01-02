@@ -1753,3 +1753,45 @@ def test_cancel_terminates_descendant_and_verifies(client, tmp_path, monkeypatch
         if child_pid and _pid_working(child_pid):
             _force_kill_pid(child_pid)
     assert not run_thread.is_alive()
+
+
+def test_l1_owner_cannot_create_execution_approval_and_fingerprint_binds_actor_ttl(client):
+    t = ready_task(client)
+    # Separation of duties at creation, mirroring general approvals:
+    # the owner decides execution approvals, so the owner cannot
+    # also be their requester.
+    r = client.post(
+        f"/api/v1/tasks/{t['id']}/execution-approvals",
+        json={"operation": "echo"},
+        headers=HO,
+    )
+    assert r.status_code == 403 and r.json()["error"] == "owner_cannot_request_approval"
+    # Idempotency fingerprint binds actor + TTL: same key and body
+    # replays, same key with a different TTL conflicts.
+    body = {"operation": "echo", "idempotency_key": "l1-key", "ttl_hours": 10}
+    first = client.post(f"/api/v1/tasks/{t['id']}/execution-approvals", json=body, headers=H)
+    assert first.status_code == 201, first.text
+    replay = client.post(f"/api/v1/tasks/{t['id']}/execution-approvals", json=body, headers=H)
+    assert replay.status_code == 201 and replay.json()["id"] == first.json()["id"]
+    conflict = client.post(
+        f"/api/v1/tasks/{t['id']}/execution-approvals",
+        json={**body, "ttl_hours": 11},
+        headers=H,
+    )
+    assert conflict.status_code == 409
+    # Execution idempotency binds the actor too: the owner replaying
+    # the service's key/body is a conflict, not a silent replay.
+    approval = approve_execution(client, t["id"], "echo", "", 30)
+    exec_body = {
+        "operation": "echo",
+        "approval_id": approval["id"],
+        "input_text": "",
+        "timeout_seconds": 30,
+        "idempotency_key": "l1-exec-key",
+    }
+    created = client.post(f"/api/v1/tasks/{t['id']}/executions", json=exec_body, headers=H)
+    assert created.status_code == 201, created.text
+    same_actor = client.post(f"/api/v1/tasks/{t['id']}/executions", json=exec_body, headers=H)
+    assert same_actor.status_code == 201 and same_actor.json()["id"] == created.json()["id"]
+    other_actor = client.post(f"/api/v1/tasks/{t['id']}/executions", json=exec_body, headers=HO)
+    assert other_actor.status_code == 409

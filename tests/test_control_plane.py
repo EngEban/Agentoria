@@ -1302,3 +1302,37 @@ def test_alembic_0006_cancels_unbound_pending_and_enforces_invariants(tmp_path):
         "0009_step_number_normalization"
     )
     conn.close()
+
+
+def test_l3_audit_values_redacted_centrally(client):
+    # Project name is a free-text audit detail value: a credential in
+    # it must not persist into audit_records (activity feed).
+    p = make_project(client, name="Alpha api_key=supersecret123")
+    act = client.get("/api/v1/activity", params={"entity_id": p["id"]}, headers=H).json()
+    assert "supersecret123" not in str(act)
+    created = [i for i in act["items"] if i["event_type"] == "ProjectCreated"][0]
+    assert "[redacted]" in created["detail"]["name"]
+    # Decision reason likewise: owner approves with a reason carrying
+    # a credential; the audit detail is redacted at the write sink.
+    t = make_task(client, p["id"])
+    for to in ("pending", "ready", "in_progress"):
+        t = client.post(
+            f"/api/v1/tasks/{t['id']}/transition",
+            json={"to_status": to, "version": t["version"]},
+            headers=H,
+        ).json()
+    approval = client.post(
+        "/api/v1/approvals",
+        json={"action": "task.complete", "target_type": "task", "target_id": t["id"]},
+        headers=H,
+    ).json()
+    decided = client.post(
+        f"/api/v1/approvals/{approval['id']}/approve",
+        json={"reason": "ok token=supersecret123 passcode=supersecret123"},
+        headers=HO,
+    )
+    assert decided.status_code == 200, decided.text
+    act = client.get("/api/v1/activity", params={"entity_id": approval["id"]}, headers=H).json()
+    assert "supersecret123" not in str(act)
+    granted = [i for i in act["items"] if i["event_type"] == "ApprovalGranted"][0]
+    assert "[redacted]" in granted["detail"]["reason"]

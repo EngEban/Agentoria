@@ -243,7 +243,20 @@ def input_hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def request_fingerprint(task_id: str, operation: str, text: str, timeout: int, approval_id) -> str:
+def request_fingerprint(
+    task_id: str,
+    operation: str,
+    text: str,
+    timeout: int,
+    approval_id,
+    actor: str | None = None,
+    ttl_hours: int | None = None,
+) -> str:
+    # Actor and TTL are part of the idempotent request identity (L1):
+    # replaying a key with a different requester or a different
+    # approval lifetime is a conflict, never a silent replay of the
+    # original approval/execution. (Fingerprints stored before this
+    # change simply conflict on replay -- the safe side.)
     canonical = json.dumps(
         {
             "task_id": task_id,
@@ -251,6 +264,8 @@ def request_fingerprint(task_id: str, operation: str, text: str, timeout: int, a
             "input_hash": input_hash(text),
             "timeout_seconds": timeout,
             "approval_id": approval_id,
+            "actor": actor,
+            "ttl_hours": ttl_hours,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1271,9 +1286,21 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
         actor: str = Depends(auth),
         db: Session = Depends(get_db),
     ):
+        # Separation of duties at creation (L1), mirroring general
+        # approvals: execution approvals exist so the service can ask
+        # the owner; an owner-created one could never be decided by
+        # its own creator and would only sit pending until expiry.
+        if actor == "owner":
+            raise HTTPException(403, "owner_cannot_request_approval")
         check_task_project(db, tid)
         fingerprint = request_fingerprint(
-            tid, body.operation, body.input_text, body.timeout_seconds, None
+            tid,
+            body.operation,
+            body.input_text,
+            body.timeout_seconds,
+            None,
+            actor=actor,
+            ttl_hours=body.ttl_hours,
         )
         if body.idempotency_key:
             existing = db.scalar(
@@ -1343,7 +1370,12 @@ def register_execution(app, factory, auth, get_db, workspace_root: Path) -> None
         tid: str, body: ExecutionIn, actor: str = Depends(auth), db: Session = Depends(get_db)
     ):
         fingerprint = request_fingerprint(
-            tid, body.operation, body.input_text, body.timeout_seconds, body.approval_id
+            tid,
+            body.operation,
+            body.input_text,
+            body.timeout_seconds,
+            body.approval_id,
+            actor=actor,
         )
         if body.idempotency_key:
             existing = db.scalar(

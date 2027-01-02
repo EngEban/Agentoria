@@ -81,25 +81,30 @@ CHECKS = {
     ],
 }
 
+# Every NOT IN below also names IS NULL (L4): in SQLite ``NULL NOT IN
+# (...)`` is NULL, not true, and a NULL passes a CHECK constraint, so
+# without the explicit IS NULL a tampered NULL status/classification/
+# enabled would survive sanitization and the new checks alike.
 SANITIZE = [
     "UPDATE agent_profiles SET max_steps = 1 WHERE max_steps IS NULL OR max_steps < 1",
     "UPDATE agent_profiles SET max_steps = 20 WHERE max_steps > 20",
     "UPDATE agent_profiles SET budget_units = 0 WHERE budget_units IS NULL OR budget_units < 0",
-    "UPDATE agent_profiles SET enabled = 0 WHERE enabled NOT IN (0, 1)",
-    "UPDATE model_providers SET enabled = 0 WHERE enabled NOT IN (0, 1)",
-    "UPDATE model_providers SET external = 1 WHERE external NOT IN (0, 1)",
+    "UPDATE agent_profiles SET enabled = 0 WHERE enabled IS NULL OR enabled NOT IN (0, 1)",
+    "UPDATE model_providers SET enabled = 0 WHERE enabled IS NULL OR enabled NOT IN (0, 1)",
+    "UPDATE model_providers SET external = 1 WHERE external IS NULL OR external NOT IN (0, 1)",
     "UPDATE model_providers SET cost_per_1k = NULL WHERE cost_per_1k < 0",
-    "UPDATE agent_runs SET status = 'failed' WHERE status NOT IN"
+    "UPDATE agent_runs SET status = 'failed' WHERE status IS NULL OR status NOT IN"
     " ('queued', 'running', 'awaiting_approval', 'succeeded', 'failed',"
     " 'cancelled', 'interrupted')",
     "UPDATE agent_runs SET classification = 'private'"
-    " WHERE classification NOT IN ('public', 'internal', 'private')",
+    " WHERE classification IS NULL OR classification NOT IN ('public', 'internal', 'private')",
     "UPDATE agent_runs SET steps_used = 0 WHERE steps_used IS NULL OR steps_used < 0",
     "UPDATE agent_runs SET cost_reserved = 0 WHERE cost_reserved IS NULL OR cost_reserved < 0",
     "UPDATE agent_runs SET cost_actual = NULL WHERE cost_actual < 0",
     "UPDATE agent_runs SET version = 1 WHERE version IS NULL OR version < 1",
-    "UPDATE agent_steps SET kind = 'system' WHERE kind NOT IN ('model', 'tool', 'system')",
-    "UPDATE agent_steps SET status = 'failed' WHERE status NOT IN"
+    "UPDATE agent_steps SET kind = 'system'"
+    " WHERE kind IS NULL OR kind NOT IN ('model', 'tool', 'system')",
+    "UPDATE agent_steps SET status = 'failed' WHERE status IS NULL OR status NOT IN"
     " ('reserved', 'completed', 'failed', 'awaiting_approval',"
     " 'approved_approval', 'rejected_approval', 'consumed_approval',"
     " 'cancelled_approval', 'cancelled', 'interrupted')",
@@ -133,6 +138,20 @@ def _normalize_step_numbers(bind):
             )
         ).fetchall()
     ]
+    # A step with a NULL run_id (or NULL id) has no run to renumber
+    # within and no identity to update by (L4): fail with a clear,
+    # actionable error instead of a TypeError from sorted() mixing
+    # None with run ids, or a silent no-op UPDATE ... WHERE id = NULL
+    # surfacing later as an opaque "normalization incomplete".
+    orphans = bind.execute(
+        sa.text("SELECT COUNT(*) FROM agent_steps WHERE run_id IS NULL OR id IS NULL")
+    ).scalar()
+    if orphans:
+        raise RuntimeError(
+            f"agent_steps contains {orphans} row(s) with NULL run_id or id; "
+            "step-number normalization cannot assign them to a run -- "
+            "repair or remove those rows and re-run the migration"
+        )
     for run_id in sorted(affected):
         rows = bind.execute(
             sa.text(

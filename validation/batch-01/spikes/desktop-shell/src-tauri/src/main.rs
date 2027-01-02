@@ -14,12 +14,10 @@ mod approval_detail;
 #[allow(dead_code)]
 mod isolation;
 
-#[cfg(windows)]
-use approval_detail::dialog_pages;
 use approval_detail::{
-    escape_dialog_text, full_field, is_native_approval_detail_fetch, now_epoch,
-    parse_owner_action_body, render_agent_approval_detail, valid_id,
-    validate_agent_approval_detail, AgentApprovalDetail, OwnerActionBody,
+    approval_decision, confirm_dialog_pages, is_native_approval_detail_fetch, now_epoch,
+    owner_prompt_with, try_lock_owner_dialog, valid_id, validate_agent_approval_detail,
+    verify_owner_confirmation, AgentApprovalDetail, OwnerPrompt,
 };
 use serde::Serialize;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -59,6 +57,35 @@ const MAX_PROXY_REQUEST_BYTES: usize = 65_536;
 /// every connect/write/read below is bounded by one shared deadline.
 const HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
 const PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Agent-run create/resume execute synchronously in the backend for
+/// up to MAX_RUN_SECONDS (300s in app/agent_runtime.py) before they
+/// answer. A 30s proxy deadline therefore fired while a legitimate,
+/// owner-confirmed run was still executing and spending: the owner
+/// saw an error for a run that went on to incur cost (M4). These two
+/// routes get a deadline that outlives the worst legitimate run --
+/// the 300s run bound plus a 30s margin for settlement and response
+/// serialization -- and every other route keeps the tight 30s bound.
+/// If MAX_RUN_SECONDS changes, this constant must change with it.
+const AGENT_RUN_PROXY_TIMEOUT: Duration = Duration::from_secs(330);
+
+/// Total proxy deadline for one route (M4). Pure and route-exact:
+/// only synchronous agent-run creation and resume get the long
+/// bound; reads, cancel, recover and approval decisions are quick
+/// database operations and keep PROXY_TOTAL_TIMEOUT.
+fn proxy_timeout(method: &str, path: &str) -> Duration {
+    if method != "POST" {
+        return PROXY_TOTAL_TIMEOUT;
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segments: Vec<&str> = path_only.split('/').collect();
+    match segments.as_slice() {
+        ["", "api", "v1", "agent-runs"] => AGENT_RUN_PROXY_TIMEOUT,
+        ["", "api", "v1", "agent-runs", run_id, "resume"] if !run_id.is_empty() => {
+            AGENT_RUN_PROXY_TIMEOUT
+        }
+        _ => PROXY_TOTAL_TIMEOUT,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Status exposed to the WebView (never contains secret or port)
@@ -1366,97 +1393,6 @@ fn validate_cp_request(method: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn approval_decision(method: &str, path: &str) -> Option<(String, &'static str)> {
-    // Both approval surfaces require native owner confirmation before
-    // the owner secret is attached: Batch 02 control-plane approvals
-    // (/api/v1/approvals/{id}/approve|reject) and Batch 04 agent tool
-    // approvals (/api/v1/agent-runs/{run}/approvals/{id}/approve|reject).
-    // The returned subject names exactly what the dialog asks about.
-    if method != "POST" {
-        return None;
-    }
-    let path_only = path.split('?').next().unwrap_or("");
-    let parts: Vec<&str> = path_only.split('/').collect();
-    let id_ok = |id: &str| {
-        !id.is_empty()
-            && id.len() <= 128
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    };
-    let decision = match *parts.last()? {
-        "approve" => "approve",
-        "reject" => "reject",
-        "cancel" => "cancel",
-        "resume" => "resume",
-        "recover" => "recover",
-        "review" => "review",
-        "retry" => "retry",
-        _ => return None,
-    };
-    // Owner-only agent-run lifecycle actions reachable from the desktop:
-    // cancel/resume may spend or stop external work, recover is
-    // owner-only in the backend. Without native confirmation the
-    // desktop session (service actor) could never perform them.
-    if decision == "recover"
-        && parts.len() == 5
-        && parts[1] == "api"
-        && parts[2] == "v1"
-        && parts[3] == "agent-runs"
-        && parts[4] == "recover"
-    {
-        return Some(("stale agent runs".to_string(), decision));
-    }
-    if matches!(decision, "cancel" | "resume")
-        && parts.len() == 6
-        && parts[1] == "api"
-        && parts[2] == "v1"
-        && parts[3] == "agent-runs"
-        && id_ok(parts[4])
-    {
-        return Some((format!("agent run {}", parts[4]), decision));
-    }
-    if matches!(parts.last(), Some(&"review") | Some(&"retry"))
-        && parts.len() == 6
-        && parts[1] == "api"
-        && parts[2] == "v1"
-        && parts[3] == "executions"
-        && id_ok(parts[4])
-    {
-        let verb = if parts[5] == "review" {
-            "review"
-        } else {
-            "retry"
-        };
-        return Some((format!("execution {}", parts[4]), verb));
-    }
-    if !matches!(decision, "approve" | "reject") {
-        return None;
-    }
-    if parts.len() == 6
-        && parts[1] == "api"
-        && parts[2] == "v1"
-        && parts[3] == "approvals"
-        && id_ok(parts[4])
-    {
-        Some((format!("approval {}", parts[4]), decision))
-    } else if parts.len() == 8
-        && parts[1] == "api"
-        && parts[2] == "v1"
-        && parts[3] == "agent-runs"
-        && id_ok(parts[4])
-        && parts[5] == "approvals"
-        && id_ok(parts[6])
-    {
-        Some((
-            format!("agent tool approval {} on run {}", parts[6], parts[4]),
-            decision,
-        ))
-    } else {
-        None
-    }
-}
-
 fn is_approval_decision(method: &str, path: &str) -> bool {
     approval_decision(method, path).is_some()
 }
@@ -1478,7 +1414,9 @@ fn confirm_owner_action(prompt: &str, decision: &str) -> bool {
     // is granted to the WebView for this; only native code can show it.
     // The full prompt is shown across sequential pages (H-02): a long
     // exact action is paged, never truncated, and every page must be
-    // acknowledged before the final confirmation page.
+    // acknowledged before the final confirmation page. Paging and
+    // page text are the pure, tested confirm_dialog_pages; only the
+    // OS widget itself lives here.
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(
@@ -1494,28 +1432,8 @@ fn confirm_owner_action(prompt: &str, decision: &str) -> bool {
     const MB_TOPMOST: u32 = 0x0004_0000;
     const MB_SETFOREGROUND: u32 = 0x0001_0000;
     const IDYES: i32 = 6;
-    const PAGE_CHARS: usize = 1200;
-    let pages = dialog_pages(prompt, PAGE_CHARS);
-    let total = pages.len();
-    for (index, page) in pages.iter().enumerate() {
-        let last = index + 1 == total;
-        let instruction = if last {
-            format!(
-                "Confirm this exact decision ({decision})? Only confirm if you \
-                 personally requested it."
-            )
-        } else {
-            "Choose Yes to continue reading the exact action. Choosing No \
-             cancels; nothing is sent."
-                .to_string()
-        };
-        let text: Vec<u16> = format!(
-            "Agentoria owner confirmation (page {} of {total})\n\n{page}\n\n{instruction}",
-            index + 1
-        )
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    confirm_dialog_pages(prompt, decision, |page_text| {
+        let text: Vec<u16> = page_text.encode_utf16().chain(Some(0)).collect();
         let caption: Vec<u16> = "Agentoria \u{2014} owner confirmation"
             .encode_utf16()
             .chain(Some(0))
@@ -1528,11 +1446,8 @@ fn confirm_owner_action(prompt: &str, decision: &str) -> bool {
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
             )
         };
-        if result != IDYES {
-            return false;
-        }
-    }
-    true
+        result == IDYES
+    })
 }
 
 #[cfg(not(windows))]
@@ -1604,8 +1519,10 @@ fn cp_forward_unchecked(
     }
     // One total deadline for connect + write + read (H3): per-read
     // timeouts alone let a slow-drip response hold the proxy call
-    // (and the WebView invoke behind it) open indefinitely.
-    let deadline = Instant::now() + PROXY_TOTAL_TIMEOUT;
+    // (and the WebView invoke behind it) open indefinitely. The
+    // bound is route-specific (M4): synchronous agent-run
+    // create/resume legitimately take up to the backend run bound.
+    let deadline = Instant::now() + proxy_timeout(method, path);
     let addr = SocketAddr::from(([127, 0, 0, 1], conn.port));
     let mut stream = connect_deadline(&addr, deadline, Duration::from_secs(2))
         .map_err(|_| "control plane unavailable".to_string())?;
@@ -1692,207 +1609,23 @@ fn same_backend(a: &BackendConn, b: &BackendConn) -> bool {
     a.port == b.port && a.secret == b.secret && a.owner_secret == b.owner_secret
 }
 
-/// What the dialog shows plus, for agent tool decisions, the validated
-/// detail that must still match exactly after the dialog closes.
-struct OwnerPrompt {
-    text: String,
-    agent_approval: Option<(AgentApprovalDetail, Vec<&'static str>)>,
-}
-
-/// Human-readable detail for the native owner dialog, fetched natively
-/// so the owner confirms an informed decision -- for agent tool
-/// approvals the exact persisted action (see approval_detail), for
-/// other owner actions the named target/requester and the exact
-/// request body being sent -- not a bare UUID. The body is parsed
-/// natively first (H-02): a review decision, retry risk flag, or
-/// decision reason that the dialog does not show is never forwarded,
-/// and a body of any other shape is refused before any dialog.
-/// Fields are shown in full (the dialog pages long text); a field
-/// longer than the backend's own bound refuses the confirmation
-/// instead of being truncated. Any fetch or validation failure
-/// refuses the decision (fail closed). The rendered text is
-/// deterministic, so the caller re-renders after the dialog and
-/// requires an identical prompt: a status or field that changed
-/// while the dialog was open is never sent.
+/// Native owner prompt: the pure prompt builder (approval_detail)
+/// wired to the real backend. Agent approval details go through the
+/// native-only owner-credential fetch; every other read is an ordinary
+/// session-authenticated proxy GET. Any failure is None: fail closed.
 fn owner_prompt(
     conn: &BackendConn,
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> Option<OwnerPrompt> {
-    let (subject, decision) = approval_decision(method, path)?;
-    let parsed_body = parse_owner_action_body(decision, body)?;
-    let path_only = path.split('?').next()?;
-    let parts: Vec<&str> = path_only.split('/').collect();
-    let plain = |text: String| OwnerPrompt {
-        text,
-        agent_approval: None,
-    };
-    let reason_line = match &parsed_body {
-        OwnerActionBody::Reason { reason } => {
-            format!("\nDecision reason sent: {}", escape_dialog_text(reason))
-        }
-        _ => String::new(),
-    };
-    // Agent tool approve/reject: exact persisted action or nothing.
-    if parts.len() == 8 && parts[3] == "agent-runs" && matches!(decision, "approve" | "reject") {
-        let expected = vec!["awaiting_approval"];
-        let detail = fetch_agent_approval_detail(conn, parts[4], parts[6], &expected)?;
-        let context = format!(
-            "{subject}\nDecision: {decision} this exact tool action. Nothing executes until the run is also resumed.{reason_line}"
-        );
-        return Some(OwnerPrompt {
-            text: render_agent_approval_detail(&detail, &context),
-            agent_approval: Some((detail, expected)),
-        });
-    }
-    // Resume: the body names the approval; native code revalidates the
-    // exact bound action and whether resume executes it (approved) or
-    // terminates the run without executing it (rejected). A pending,
-    // consumed, cancelled, expired-approved, or mismatched approval
-    // never reaches the dialog.
-    if parts.len() == 6 && parts[3] == "agent-runs" && decision == "resume" {
-        let OwnerActionBody::Resume { approval_id } = &parsed_body else {
-            return None;
-        };
-        let expected = vec!["approved_approval", "rejected_approval"];
-        let detail = fetch_agent_approval_detail(conn, parts[4], approval_id, &expected)?;
-        let context = if detail.approval_status == "approved_approval" {
-            format!(
-                "{subject}\nDecision: resume and EXECUTE this exact approved tool action, then continue the run."
-            )
+    owner_prompt_with(method, path, body, now_epoch, |fetch_path| {
+        if is_native_approval_detail_fetch("GET", fetch_path) {
+            cp_forward_unchecked(conn, "GET", fetch_path, None, false, true).ok()
         } else {
-            format!(
-                "{subject}\nDecision: resume after rejection. The tool below will NOT execute; the run terminates as approval_rejected."
-            )
-        };
-        return Some(OwnerPrompt {
-            text: render_agent_approval_detail(&detail, &context),
-            agent_approval: Some((detail, expected)),
-        });
-    }
-    // Control-plane approval approve/reject: the pending item exactly
-    // as persisted, including the full execution input and both the
-    // stored reason and the decision reason being sent.
-    if parts.len() == 6 && parts[3] == "approvals" {
-        let list = cp_forward(
-            conn,
-            "GET",
-            "/api/v1/approvals?status=pending&limit=100",
-            None,
-            false,
-        )
-        .ok()?;
-        let item = list
-            .get("items")?
-            .as_array()?
-            .iter()
-            .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(parts[4]))?;
-        if item.get("status").and_then(|v| v.as_str()) != Some("pending") {
-            return None;
+            cp_forward(conn, "GET", fetch_path, None, false).ok()
         }
-        let target_name = match item.get("target_name") {
-            Some(serde_json::Value::Null) | None => String::new(),
-            Some(value) => format!(" {}", escape_dialog_text(&full_field(value, 300)?)),
-        };
-        let mut detail = format!(
-            "{subject}\nDecision: {decision} this approval.\nAction: {}\nTarget: {}{target_name} ({})\nRequested by: {}",
-            escape_dialog_text(&full_field(item.get("action")?, 200)?),
-            escape_dialog_text(&full_field(item.get("target_type")?, 50)?),
-            escape_dialog_text(&full_field(item.get("target_id")?, 128)?),
-            escape_dialog_text(&full_field(item.get("requested_by")?, 100)?),
-        );
-        if let Some(exec) = item.get("execution").filter(|e| !e.is_null()) {
-            detail.push_str(&format!(
-                "\nExecution: operation={} timeout={}s input={}",
-                escape_dialog_text(&full_field(exec.get("operation")?, 50)?),
-                exec.get("timeout_seconds")?.as_u64()?,
-                escape_dialog_text(&full_field(exec.get("input_text")?, 2000)?),
-            ));
-        }
-        if let Some(reason) = item.get("reason").filter(|r| !r.is_null()) {
-            detail.push_str(&format!(
-                "\nStored reason: {}",
-                escape_dialog_text(&full_field(reason, 1000)?)
-            ));
-        }
-        detail.push_str(&reason_line);
-        return Some(plain(detail));
-    }
-    // Execution review/retry: the exact body decision/risk flag and
-    // the execution's current status, which must be a status the
-    // backend transition actually allows from.
-    if parts.len() == 6 && parts[3] == "executions" {
-        let exec = cp_forward(
-            conn,
-            "GET",
-            &format!("/api/v1/executions/{}", parts[4]),
-            None,
-            false,
-        )
-        .ok()?;
-        let status = full_field(exec.get("status")?, 50)?;
-        let decision_line = match &parsed_body {
-            OwnerActionBody::Review { decision: review } => {
-                if status != "awaiting_review" {
-                    return None;
-                }
-                format!(
-                    "Decision: review this execution as \"{review}\" (the exact decision sent)."
-                )
-            }
-            OwnerActionBody::Retry {
-                confirm_unknown_risk,
-            } => {
-                if !matches!(status.as_str(), "failed" | "interrupted" | "unknown") {
-                    return None;
-                }
-                if status == "unknown" && !confirm_unknown_risk {
-                    return None;
-                }
-                format!(
-                    "Decision: retry this execution. confirm_unknown_risk sent: {confirm_unknown_risk}{}",
-                    if status == "unknown" {
-                        " -- the previous outcome is UNKNOWN and may already have taken effect; retrying can duplicate it."
-                    } else {
-                        ""
-                    }
-                )
-            }
-            _ => return None,
-        };
-        return Some(plain(format!(
-            "{subject}\n{decision_line}\nOperation: {} status: {} requested by: {} timeout: {}s input hash: {}",
-            escape_dialog_text(&full_field(exec.get("operation")?, 50)?),
-            escape_dialog_text(&status),
-            escape_dialog_text(&full_field(exec.get("requested_by")?, 100)?),
-            exec.get("timeout_seconds")?.as_u64()?,
-            escape_dialog_text(&full_field(exec.get("input_hash")?, 128)?),
-        )));
-    }
-    if parts.len() == 6 && parts[3] == "agent-runs" && decision == "cancel" {
-        // Cancel: generic run detail is proportionate; no tool executes.
-        let run = cp_forward(
-            conn,
-            "GET",
-            &format!("/api/v1/agent-runs/{}", parts[4]),
-            None,
-            false,
-        )
-        .ok()?;
-        return Some(plain(format!(
-            "{subject}\nDecision: cancel this agent run.\nRun status: {} classification: {} provider: {}",
-            escape_dialog_text(&full_field(run.get("status")?, 50)?),
-            escape_dialog_text(&full_field(run.get("classification")?, 50)?),
-            escape_dialog_text(&full_field(run.get("provider")?, 100)?),
-        )));
-    }
-    if decision == "recover" {
-        return Some(plain(format!(
-            "{subject}\nDecision: recover stale agent runs (mark interrupted/cancelled per backend rules; nothing is resumed or executed)."
-        )));
-    }
-    None
+    })
 }
 
 #[tauri::command]
@@ -1927,74 +1660,30 @@ fn control_plane_request(
     let mut _dialog_guard = None;
     let owner_confirmed = match approval_decision(&method, &path) {
         Some((_subject, decision)) => {
-            _dialog_guard = Some(
-                OWNER_DIALOG
-                    .try_lock()
-                    .map_err(|_| "another owner confirmation is already open".to_string())?,
-            );
+            _dialog_guard = Some(try_lock_owner_dialog(&OWNER_DIALOG)?);
             let prompt = owner_prompt(&conn, &method, &path, body.as_ref()).ok_or_else(|| {
                 "could not load decision details; refusing blind confirmation".to_string()
             })?;
-            if confirm_owner_action(&prompt.text, decision) {
-                // Backend may have restarted during the dialog: the
-                // confirmed decision must go to the same backend
-                // instance whose details were shown.
-                let current = supervisor
-                    .conn()
-                    .ok_or_else(|| "control plane unavailable".to_string())?;
-                if !same_backend(&conn, &current) {
-                    return Err(
-                        "backend restarted during confirmation; decision not sent".to_string()
-                    );
-                }
-                // Re-render the prompt from fresh backend state and
-                // require it identical to what was shown (H-02):
-                // execution status, approval fields, run status, or
-                // the parsed body changing during the dialog refuses
-                // the send. Agent approvals additionally require the
-                // byte-identical validated detail below.
-                let fresh_prompt =
-                    owner_prompt(&conn, &method, &path, body.as_ref()).ok_or_else(|| {
-                        "decision details changed during confirmation; decision not sent"
-                            .to_string()
-                    })?;
-                if fresh_prompt.text != prompt.text {
-                    return Err(
-                        "decision details changed during confirmation; decision not sent"
-                            .to_string(),
-                    );
-                }
-                // The exact agent action must still be the persisted
-                // one: re-fetch and require byte-identical validated
-                // detail (same run/approval/tool/input/hash/status/
-                // expiry). A decision made, consumed, cancelled,
-                // expired, or altered while the dialog was open is
-                // never sent.
-                if let Some((shown, expected)) = &prompt.agent_approval {
-                    let fresh = fetch_agent_approval_detail(
-                        &conn,
-                        &shown.run_id,
-                        &shown.approval_id,
-                        expected,
-                    )
-                    .ok_or_else(|| {
-                        "approval details changed during confirmation; decision not sent"
-                            .to_string()
-                    })?;
-                    if fresh != *shown {
-                        return Err(
-                            "approval details changed during confirmation; decision not sent"
-                                .to_string(),
-                        );
-                    }
-                }
-                true
-            } else {
-                return Err(
-                    "owner confirmation declined or unavailable; approval decision not sent"
-                        .to_string(),
-                );
-            }
+            // Confirm + post-dialog revalidation (same backend, fresh
+            // prompt identical, agent detail byte-identical) is the
+            // pure, tested verify_owner_confirmation; the closures
+            // supply the real dialog and backend reads.
+            verify_owner_confirmation(
+                &prompt,
+                decision,
+                |text, decision| confirm_owner_action(text, decision),
+                || {
+                    let current = supervisor
+                        .conn()
+                        .ok_or_else(|| "control plane unavailable".to_string())?;
+                    Ok(same_backend(&conn, &current))
+                },
+                || owner_prompt(&conn, &method, &path, body.as_ref()),
+                |shown, expected| {
+                    fetch_agent_approval_detail(&conn, &shown.run_id, &shown.approval_id, expected)
+                },
+            )?;
+            true
         }
         None => false,
     };
@@ -2301,6 +1990,39 @@ mod tests {
         assert!(!same_backend(&shown, &conn(4200, "session-a", "owner-a")));
         assert!(!same_backend(&shown, &conn(4100, "session-b", "owner-a")));
         assert!(!same_backend(&shown, &conn(4100, "session-a", "owner-b")));
+    }
+
+    #[test]
+    fn proxy_timeout_is_long_only_for_synchronous_agent_runs() {
+        // M4: create/resume execute synchronously for up to the
+        // backend's 300s run bound, so their proxy deadline must
+        // outlive it; everything else keeps the tight bound.
+        assert_eq!(
+            proxy_timeout("POST", "/api/v1/agent-runs"),
+            AGENT_RUN_PROXY_TIMEOUT
+        );
+        assert_eq!(
+            proxy_timeout("POST", "/api/v1/agent-runs/run-1/resume"),
+            AGENT_RUN_PROXY_TIMEOUT
+        );
+        assert!(AGENT_RUN_PROXY_TIMEOUT > Duration::from_secs(300));
+        for (method, path) in [
+            ("GET", "/api/v1/agent-runs"),
+            ("GET", "/api/v1/agent-runs/run-1"),
+            ("GET", "/api/v1/agent-runs/run-1/resume"),
+            ("POST", "/api/v1/agent-runs/run-1/cancel"),
+            ("POST", "/api/v1/agent-runs/recover"),
+            ("POST", "/api/v1/agent-runs/run-1/approvals/appr-1/approve"),
+            ("POST", "/api/v1/agent-runs/run-1/extra"),
+            ("POST", "/api/v1/projects"),
+            ("POST", "/api/v1/approvals/appr-1/approve"),
+        ] {
+            assert_eq!(
+                proxy_timeout(method, path),
+                PROXY_TOTAL_TIMEOUT,
+                "{method} {path} must keep the tight proxy bound"
+            );
+        }
     }
 
     #[test]

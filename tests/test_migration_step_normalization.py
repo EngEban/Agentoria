@@ -354,3 +354,77 @@ def test_repeated_startup_does_not_corrupt(tmp_path):
     assert _numbers(conn) == {"s-zero": 1, "s-one": 2}
     _assert_head_invariants(conn)
     conn.close()
+
+
+def test_l4_null_values_sanitized_by_0007():
+    """NULL status/classification/enabled/external/kind survive a bare
+    NOT IN (NULL NOT IN (...) is NULL) and pass CHECK constraints, so
+    0007 must name IS NULL explicitly and sanitize to the safe side.
+    The migrated schema is NOT NULL, so NULLs can only exist in a
+    tampered/legacy shape; run the revision's own SANITIZE statements
+    against nullable bare tables holding exactly those NULLs."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "migration_0007",
+        Path(__file__).resolve().parents[1] / "alembic/versions/0007_agent_invariants_slots.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE agent_profiles (max_steps, budget_units, enabled);
+        CREATE TABLE model_providers (enabled, external, cost_per_1k);
+        CREATE TABLE agent_runs (status, classification, steps_used,
+          cost_reserved, cost_actual, version);
+        CREATE TABLE agent_steps (kind, status);
+        INSERT INTO agent_profiles VALUES (NULL, NULL, NULL);
+        INSERT INTO model_providers VALUES (NULL, NULL, -1);
+        INSERT INTO agent_runs VALUES (NULL, NULL, NULL, NULL, -1, NULL);
+        INSERT INTO agent_steps VALUES (NULL, NULL);
+        """
+    )
+    for statement in module.SANITIZE:
+        conn.execute(statement)
+    assert conn.execute("SELECT * FROM agent_profiles").fetchone() == (1, 0, 0)
+    assert conn.execute("SELECT * FROM model_providers").fetchone() == (0, 1, None)
+    assert conn.execute("SELECT * FROM agent_runs").fetchone() == (
+        "failed",
+        "private",
+        0,
+        0,
+        None,
+        1,
+    )
+    assert conn.execute("SELECT * FROM agent_steps").fetchone() == ("system", "failed")
+    conn.close()
+
+
+def test_l4_null_run_id_step_fails_with_clear_error(tmp_path):
+    """A step with NULL run_id cannot be renumbered within a run:
+    the migration must fail with an actionable message, not a
+    TypeError from sorted() mixing None with run ids. The migrated
+    schema is NOT NULL, so rebuild agent_steps bare (tampered shape,
+    as in the 0009 repair test) to hold the orphan row."""
+    _url, cfg, conn = _db_at_0006(tmp_path)
+    _seed_profile_and_runs(conn, ["r1"])
+    conn.executescript(
+        """
+        PRAGMA foreign_keys=OFF;
+        CREATE TABLE agent_steps_bare (
+          id VARCHAR(36) PRIMARY KEY, run_id VARCHAR(36),
+          step_number INTEGER, kind VARCHAR(20) NOT NULL,
+          name VARCHAR(100) NOT NULL, status VARCHAR(20) NOT NULL,
+          detail JSON NOT NULL, created_at DATETIME NOT NULL);
+        DROP TABLE agent_steps;
+        ALTER TABLE agent_steps_bare RENAME TO agent_steps;
+        """
+    )
+    _seed_step(conn, "s-orphan", None, 0)
+    _seed_step(conn, "s1", "r1", 0)
+    conn.commit()
+    conn.close()
+    with pytest.raises(RuntimeError, match="NULL run_id or id"):
+        command.upgrade(cfg, "head")

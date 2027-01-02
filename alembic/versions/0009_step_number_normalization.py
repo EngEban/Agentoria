@@ -64,6 +64,20 @@ def _normalize_step_numbers(bind):
             )
         ).fetchall()
     ]
+    # A step with a NULL run_id (or NULL id) has no run to renumber
+    # within and no identity to update by (L4): fail with a clear,
+    # actionable error instead of a TypeError from sorted() mixing
+    # None with run ids, or a silent no-op UPDATE ... WHERE id = NULL
+    # surfacing later as an opaque "normalization incomplete".
+    orphans = bind.execute(
+        sa.text("SELECT COUNT(*) FROM agent_steps WHERE run_id IS NULL OR id IS NULL")
+    ).scalar()
+    if orphans:
+        raise RuntimeError(
+            f"agent_steps contains {orphans} row(s) with NULL run_id or id; "
+            "step-number normalization cannot assign them to a run -- "
+            "repair or remove those rows and re-run the migration"
+        )
     for run_id in sorted(affected):
         rows = bind.execute(
             sa.text(

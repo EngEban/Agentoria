@@ -534,6 +534,433 @@ pub fn parse_owner_action_body(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Owner confirmation prompt + post-dialog revalidation (HIGH-1)
+//
+// The integrated native confirmation path used to live only in main.rs
+// wired to the real backend and MessageBoxW, so no test exercised it:
+// deleting the fresh-prompt comparison or breaking a prompt branch
+// stayed green. The decision logic is pure here -- prompt building
+// takes an injected fetcher, dialog paging takes an injected answer,
+// and post-dialog revalidation takes injected confirm/same-backend/
+// fresh-state closures -- so every branch is regression-tested with
+// fake JSON. main.rs keeps only the real I/O: backend fetches, the
+// MessageBoxW itself, and holding the single-flight guard across the
+// send. The one untestable remainder is the OS dialog widget: that a
+// human sees each page and Yes/No maps to IDYES is Windows behavior,
+// verified by the K1/K2 desktop runs, not by unit tests.
+// ---------------------------------------------------------------------------
+
+pub fn approval_decision(method: &str, path: &str) -> Option<(String, &'static str)> {
+    // Both approval surfaces require native owner confirmation before
+    // the owner secret is attached: Batch 02 control-plane approvals
+    // (/api/v1/approvals/{id}/approve|reject) and Batch 04 agent tool
+    // approvals (/api/v1/agent-runs/{run}/approvals/{id}/approve|reject).
+    // The returned subject names exactly what the dialog asks about.
+    if method != "POST" {
+        return None;
+    }
+    let path_only = path.split('?').next().unwrap_or("");
+    let parts: Vec<&str> = path_only.split('/').collect();
+    let id_ok = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    let decision = match *parts.last()? {
+        "approve" => "approve",
+        "reject" => "reject",
+        "cancel" => "cancel",
+        "resume" => "resume",
+        "recover" => "recover",
+        "review" => "review",
+        "retry" => "retry",
+        _ => return None,
+    };
+    // Owner-only agent-run lifecycle actions reachable from the desktop:
+    // cancel/resume may spend or stop external work, recover is
+    // owner-only in the backend. Without native confirmation the
+    // desktop session (service actor) could never perform them.
+    if decision == "recover"
+        && parts.len() == 5
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "agent-runs"
+        && parts[4] == "recover"
+    {
+        return Some(("stale agent runs".to_string(), decision));
+    }
+    if matches!(decision, "cancel" | "resume")
+        && parts.len() == 6
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "agent-runs"
+        && id_ok(parts[4])
+    {
+        return Some((format!("agent run {}", parts[4]), decision));
+    }
+    if matches!(parts.last(), Some(&"review") | Some(&"retry"))
+        && parts.len() == 6
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "executions"
+        && id_ok(parts[4])
+    {
+        let verb = if parts[5] == "review" {
+            "review"
+        } else {
+            "retry"
+        };
+        return Some((format!("execution {}", parts[4]), verb));
+    }
+    if !matches!(decision, "approve" | "reject") {
+        return None;
+    }
+    if parts.len() == 6
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "approvals"
+        && id_ok(parts[4])
+    {
+        Some((format!("approval {}", parts[4]), decision))
+    } else if parts.len() == 8
+        && parts[1] == "api"
+        && parts[2] == "v1"
+        && parts[3] == "agent-runs"
+        && id_ok(parts[4])
+        && parts[5] == "approvals"
+        && id_ok(parts[6])
+    {
+        Some((
+            format!("agent tool approval {} on run {}", parts[6], parts[4]),
+            decision,
+        ))
+    } else {
+        None
+    }
+}
+
+/// What the dialog shows plus, for agent tool decisions, the validated
+/// detail that must still match exactly after the dialog closes.
+#[derive(Clone, Debug)]
+pub struct OwnerPrompt {
+    pub text: String,
+    pub agent_approval: Option<(AgentApprovalDetail, Vec<&'static str>)>,
+}
+
+/// Human-readable detail for the native owner dialog. Pure apart from
+/// the injected `fetch` (native code supplies the real backend reads;
+/// tests supply fake JSON) and the injected clock `now`. Fetched natively
+/// so the owner confirms an informed decision -- for agent tool
+/// approvals the exact persisted action (see approval_detail), for
+/// other owner actions the named target/requester and the exact
+/// request body being sent -- not a bare UUID. The body is parsed
+/// natively first (H-02): a review decision, retry risk flag, or
+/// decision reason that the dialog does not show is never forwarded,
+/// and a body of any other shape is refused before any dialog.
+/// Fields are shown in full (the dialog pages long text); a field
+/// longer than the backend's own bound refuses the confirmation
+/// instead of being truncated. Any fetch or validation failure
+/// refuses the decision (fail closed). The rendered text is
+/// deterministic, so the caller re-renders after the dialog and
+/// requires an identical prompt: a status or field that changed
+/// while the dialog was open is never sent.
+pub fn owner_prompt_with<F, N>(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    mut now: N,
+    mut fetch: F,
+) -> Option<OwnerPrompt>
+where
+    F: FnMut(&str) -> Option<serde_json::Value>,
+    N: FnMut() -> i64,
+{
+    let (subject, decision) = approval_decision(method, path)?;
+    let parsed_body = parse_owner_action_body(decision, body)?;
+    let path_only = path.split('?').next()?;
+    let parts: Vec<&str> = path_only.split('/').collect();
+    let plain = |text: String| OwnerPrompt {
+        text,
+        agent_approval: None,
+    };
+    let reason_line = match &parsed_body {
+        OwnerActionBody::Reason { reason } => {
+            format!("\nDecision reason sent: {}", escape_dialog_text(reason))
+        }
+        _ => String::new(),
+    };
+    // Agent tool approve/reject: exact persisted action or nothing.
+    if parts.len() == 8 && parts[3] == "agent-runs" && matches!(decision, "approve" | "reject") {
+        let expected = vec!["awaiting_approval"];
+        if !valid_id(parts[4]) || !valid_id(parts[6]) {
+            return None;
+        }
+        let value = fetch(&format!(
+            "/api/v1/agent-runs/{}/approvals/{}",
+            parts[4], parts[6]
+        ))?;
+        let detail = validate_agent_approval_detail(&value, parts[4], parts[6], &expected, now())?;
+        let context = format!(
+            "{subject}\nDecision: {decision} this exact tool action. Nothing executes until the run is also resumed.{reason_line}"
+        );
+        return Some(OwnerPrompt {
+            text: render_agent_approval_detail(&detail, &context),
+            agent_approval: Some((detail, expected)),
+        });
+    }
+    // Resume: the body names the approval; native code revalidates the
+    // exact bound action and whether resume executes it (approved) or
+    // terminates the run without executing it (rejected). A pending,
+    // consumed, cancelled, expired-approved, or mismatched approval
+    // never reaches the dialog.
+    if parts.len() == 6 && parts[3] == "agent-runs" && decision == "resume" {
+        let OwnerActionBody::Resume { approval_id } = &parsed_body else {
+            return None;
+        };
+        let expected = vec!["approved_approval", "rejected_approval"];
+        if !valid_id(parts[4]) || !valid_id(approval_id) {
+            return None;
+        }
+        let value = fetch(&format!(
+            "/api/v1/agent-runs/{}/approvals/{approval_id}",
+            parts[4]
+        ))?;
+        let detail =
+            validate_agent_approval_detail(&value, parts[4], approval_id, &expected, now())?;
+        let context = if detail.approval_status == "approved_approval" {
+            format!(
+                "{subject}\nDecision: resume and EXECUTE this exact approved tool action, then continue the run."
+            )
+        } else {
+            format!(
+                "{subject}\nDecision: resume after rejection. The tool below will NOT execute; the run terminates as approval_rejected."
+            )
+        };
+        return Some(OwnerPrompt {
+            text: render_agent_approval_detail(&detail, &context),
+            agent_approval: Some((detail, expected)),
+        });
+    }
+    // Control-plane approval approve/reject: the pending item exactly
+    // as persisted, including the full execution input and both the
+    // stored reason and the decision reason being sent.
+    if parts.len() == 6 && parts[3] == "approvals" {
+        let list = fetch("/api/v1/approvals?status=pending&limit=100")?;
+        let item = list
+            .get("items")?
+            .as_array()?
+            .iter()
+            .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(parts[4]))?;
+        if item.get("status").and_then(|v| v.as_str()) != Some("pending") {
+            return None;
+        }
+        let target_name = match item.get("target_name") {
+            Some(serde_json::Value::Null) | None => String::new(),
+            Some(value) => format!(" {}", escape_dialog_text(&full_field(value, 300)?)),
+        };
+        let mut detail = format!(
+            "{subject}\nDecision: {decision} this approval.\nAction: {}\nTarget: {}{target_name} ({})\nRequested by: {}",
+            escape_dialog_text(&full_field(item.get("action")?, 200)?),
+            escape_dialog_text(&full_field(item.get("target_type")?, 50)?),
+            escape_dialog_text(&full_field(item.get("target_id")?, 128)?),
+            escape_dialog_text(&full_field(item.get("requested_by")?, 100)?),
+        );
+        if let Some(exec) = item.get("execution").filter(|e| !e.is_null()) {
+            detail.push_str(&format!(
+                "\nExecution: operation={} timeout={}s input={}",
+                escape_dialog_text(&full_field(exec.get("operation")?, 50)?),
+                exec.get("timeout_seconds")?.as_u64()?,
+                escape_dialog_text(&full_field(exec.get("input_text")?, 2000)?),
+            ));
+        }
+        if let Some(reason) = item.get("reason").filter(|r| !r.is_null()) {
+            detail.push_str(&format!(
+                "\nStored reason: {}",
+                escape_dialog_text(&full_field(reason, 1000)?)
+            ));
+        }
+        detail.push_str(&reason_line);
+        return Some(plain(detail));
+    }
+    // Execution review/retry: the exact body decision/risk flag and
+    // the execution's current status, which must be a status the
+    // backend transition actually allows from.
+    if parts.len() == 6 && parts[3] == "executions" {
+        let exec = fetch(&format!("/api/v1/executions/{}", parts[4]))?;
+        let status = full_field(exec.get("status")?, 50)?;
+        let decision_line = match &parsed_body {
+            OwnerActionBody::Review { decision: review } => {
+                if status != "awaiting_review" {
+                    return None;
+                }
+                format!(
+                    "Decision: review this execution as \"{review}\" (the exact decision sent)."
+                )
+            }
+            OwnerActionBody::Retry {
+                confirm_unknown_risk,
+            } => {
+                if !matches!(status.as_str(), "failed" | "interrupted" | "unknown") {
+                    return None;
+                }
+                if status == "unknown" && !confirm_unknown_risk {
+                    return None;
+                }
+                format!(
+                    "Decision: retry this execution. confirm_unknown_risk sent: {confirm_unknown_risk}{}",
+                    if status == "unknown" {
+                        " -- the previous outcome is UNKNOWN and may already have taken effect; retrying can duplicate it."
+                    } else {
+                        ""
+                    }
+                )
+            }
+            _ => return None,
+        };
+        return Some(plain(format!(
+            "{subject}\n{decision_line}\nOperation: {} status: {} requested by: {} timeout: {}s input hash: {}",
+            escape_dialog_text(&full_field(exec.get("operation")?, 50)?),
+            escape_dialog_text(&status),
+            escape_dialog_text(&full_field(exec.get("requested_by")?, 100)?),
+            exec.get("timeout_seconds")?.as_u64()?,
+            escape_dialog_text(&full_field(exec.get("input_hash")?, 128)?),
+        )));
+    }
+    if parts.len() == 6 && parts[3] == "agent-runs" && decision == "cancel" {
+        // Cancel: generic run detail is proportionate; no tool executes.
+        let run = fetch(&format!("/api/v1/agent-runs/{}", parts[4]))?;
+        return Some(plain(format!(
+            "{subject}\nDecision: cancel this agent run.\nRun status: {} classification: {} provider: {}",
+            escape_dialog_text(&full_field(run.get("status")?, 50)?),
+            escape_dialog_text(&full_field(run.get("classification")?, 50)?),
+            escape_dialog_text(&full_field(run.get("provider")?, 100)?),
+        )));
+    }
+    if decision == "recover" {
+        return Some(plain(format!(
+            "{subject}\nDecision: recover stale agent runs (mark interrupted/cancelled per backend rules; nothing is resumed or executed)."
+        )));
+    }
+    None
+}
+
+/// Characters of prompt text per native dialog page. The full prompt
+/// is paged, never truncated (H-02).
+pub const DIALOG_PAGE_CHARS: usize = 1200;
+
+/// Page the full prompt through sequential native dialogs. Pure apart
+/// from the injected `answer` (main.rs supplies MessageBoxW with
+/// default No; tests supply scripted answers): every page must be
+/// answered Yes, in order, and a No on any page -- including a
+/// continue-reading page -- cancels immediately without showing the
+/// remaining pages.
+pub fn confirm_dialog_pages(
+    prompt: &str,
+    decision: &str,
+    mut answer: impl FnMut(&str) -> bool,
+) -> bool {
+    let pages = dialog_pages(prompt, DIALOG_PAGE_CHARS);
+    let total = pages.len();
+    for (index, page) in pages.iter().enumerate() {
+        let last = index + 1 == total;
+        let instruction = if last {
+            format!(
+                "Confirm this exact decision ({decision})? Only confirm if you \
+                 personally requested it."
+            )
+        } else {
+            "Choose Yes to continue reading the exact action. Choosing No \
+             cancels; nothing is sent."
+                .to_string()
+        };
+        let text = format!(
+            "Agentoria owner confirmation (page {} of {total})\n\n{page}\n\n{instruction}",
+            index + 1
+        );
+        if !answer(&text) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Single-flight guard for the owner dialog: a second owner action
+/// while one confirmation is open (or being sent -- the caller holds
+/// the guard until the forward completes) is refused, never stacked.
+pub fn try_lock_owner_dialog(
+    mutex: &std::sync::Mutex<()>,
+) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    mutex
+        .try_lock()
+        .map_err(|_| "another owner confirmation is already open".to_string())
+}
+
+/// Post-dialog revalidation, in the exact order the send depends on:
+/// the owner confirmed the shown text; the backend is still the same
+/// instance that produced it; a freshly rendered prompt is identical
+/// to the shown one (state that changed while the dialog was open is
+/// never sent); and for agent tool decisions the re-fetched validated
+/// detail is byte-identical to the shown detail. Each step
+/// short-circuits: a decline never re-reads backend state, a backend
+/// restart never renders a fresh prompt, and a changed prompt never
+/// re-fetches the agent detail. Pure apart from the injected closures.
+pub fn verify_owner_confirmation<Confirm, SameBackend, FreshPrompt, FreshAgent>(
+    shown: &OwnerPrompt,
+    decision: &str,
+    confirm: Confirm,
+    same_backend: SameBackend,
+    fresh_prompt: FreshPrompt,
+    fresh_agent: FreshAgent,
+) -> Result<(), String>
+where
+    Confirm: FnOnce(&str, &str) -> bool,
+    SameBackend: FnOnce() -> Result<bool, String>,
+    FreshPrompt: FnOnce() -> Option<OwnerPrompt>,
+    FreshAgent: FnOnce(&AgentApprovalDetail, &[&str]) -> Option<AgentApprovalDetail>,
+{
+    if !confirm(&shown.text, decision) {
+        return Err(
+            "owner confirmation declined or unavailable; approval decision not sent".to_string(),
+        );
+    }
+    // Backend may have restarted during the dialog: the confirmed
+    // decision must go to the same backend instance whose details
+    // were shown.
+    if !same_backend()? {
+        return Err("backend restarted during confirmation; decision not sent".to_string());
+    }
+    // Re-render the prompt from fresh backend state and require it
+    // identical to what was shown (H-02): execution status, approval
+    // fields, run status, or the parsed body changing during the
+    // dialog refuses the send. Agent approvals additionally require
+    // the byte-identical validated detail below.
+    let fresh = fresh_prompt().ok_or_else(|| {
+        "decision details changed during confirmation; decision not sent".to_string()
+    })?;
+    if fresh.text != shown.text {
+        return Err("decision details changed during confirmation; decision not sent".to_string());
+    }
+    // The exact agent action must still be the persisted one: re-fetch
+    // and require byte-identical validated detail (same run/approval/
+    // tool/input/hash/status/expiry). A decision made, consumed,
+    // cancelled, expired, or altered while the dialog was open is
+    // never sent.
+    if let Some((shown_detail, expected)) = &shown.agent_approval {
+        let fresh_detail = fresh_agent(shown_detail, expected).ok_or_else(|| {
+            "approval details changed during confirmation; decision not sent".to_string()
+        })?;
+        if fresh_detail != *shown_detail {
+            return Err(
+                "approval details changed during confirmation; decision not sent".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,5 +1363,681 @@ mod tests {
         assert_eq!(parse_iso_epoch("2027-13-01T00:00:00+00:00"), None);
         assert_eq!(parse_iso_epoch("2027-01-15 08:00:00"), None);
         assert_eq!(parse_iso_epoch(""), None);
+    }
+
+    // -----------------------------------------------------------------
+    // HIGH-1: integrated native confirmation path. Prompt building,
+    // dialog paging, post-dialog revalidation, and single-flight are
+    // exercised here with fake JSON / scripted answers; only the OS
+    // MessageBoxW widget itself is outside unit-test reach.
+    // -----------------------------------------------------------------
+
+    fn prompt_with(
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        routes: &[(&str, serde_json::Value)],
+    ) -> Option<OwnerPrompt> {
+        owner_prompt_with(
+            method,
+            path,
+            body,
+            || NOW,
+            |fetch_path| {
+                routes
+                    .iter()
+                    .find(|(route, _)| *route == fetch_path)
+                    .map(|(_, value)| value.clone())
+            },
+        )
+    }
+
+    fn approvals_list() -> serde_json::Value {
+        json!({"items": [{
+            "id": "appr-9",
+            "status": "pending",
+            "action": "execution.create",
+            "target_type": "project",
+            "target_id": "proj-1",
+            "target_name": "Apollo",
+            "requested_by": "service",
+            "execution": {
+                "operation": "shell",
+                "timeout_seconds": 30,
+                "input_text": format!("run the thing {}INPUTTAIL", "i".repeat(500))
+            },
+            "reason": "stored reason from requester"
+        }]})
+    }
+
+    #[test]
+    fn owner_prompt_approvals_branch_shows_exact_action_and_full_reason() {
+        let reason = format!("{}REASONTAIL", "r".repeat(900));
+        for decision in ["approve", "reject"] {
+            let fetched = std::cell::RefCell::new(Vec::new());
+            let prompt = owner_prompt_with(
+                "POST",
+                &format!("/api/v1/approvals/appr-9/{decision}"),
+                Some(&json!({"reason": reason})),
+                || NOW,
+                |fetch_path| {
+                    fetched.borrow_mut().push(fetch_path.to_string());
+                    Some(approvals_list())
+                },
+            )
+            .expect("pending approval prompt");
+            assert_eq!(
+                fetched.into_inner(),
+                vec!["/api/v1/approvals?status=pending&limit=100".to_string()]
+            );
+            assert!(prompt.agent_approval.is_none());
+            for needle in [
+                "approval appr-9",
+                &format!("Decision: {decision} this approval."),
+                "Action: \"execution.create\"",
+                "Target: \"project\" \"Apollo\" (\"proj-1\")",
+                "Requested by: \"service\"",
+                "operation=\"shell\" timeout=30s",
+                "INPUTTAIL",
+                "Stored reason: \"stored reason from requester\"",
+                "REASONTAIL",
+            ] {
+                assert!(
+                    prompt.text.contains(needle),
+                    "missing {needle} in:\n{}",
+                    prompt.text
+                );
+            }
+            // The decision reason is shown in full, never truncated.
+            assert!(prompt.text.contains(&reason));
+        }
+    }
+
+    #[test]
+    fn owner_prompt_approvals_refuses_non_pending_missing_or_failed_fetch() {
+        let path = "/api/v1/approvals/appr-9/approve";
+        let mut decided = approvals_list();
+        decided["items"][0]["status"] = json!("approved");
+        assert!(prompt_with(
+            "POST",
+            path,
+            Some(&json!({})),
+            &[("/api/v1/approvals?status=pending&limit=100", decided)]
+        )
+        .is_none());
+        // A different pending item is not this approval.
+        let mut other = approvals_list();
+        other["items"][0]["id"] = json!("appr-10");
+        assert!(prompt_with(
+            "POST",
+            path,
+            Some(&json!({})),
+            &[("/api/v1/approvals?status=pending&limit=100", other)]
+        )
+        .is_none());
+        // Fetch failure / malformed list: fail closed, no blind dialog.
+        assert!(prompt_with("POST", path, Some(&json!({})), &[]).is_none());
+        assert!(prompt_with(
+            "POST",
+            path,
+            Some(&json!({})),
+            &[(
+                "/api/v1/approvals?status=pending&limit=100",
+                json!({"error": "x"})
+            )]
+        )
+        .is_none());
+    }
+
+    fn execution_json(status: &str) -> serde_json::Value {
+        json!({
+            "status": status,
+            "operation": "shell",
+            "requested_by": "service",
+            "timeout_seconds": 45,
+            "input_hash": "abc123hash"
+        })
+    }
+
+    #[test]
+    fn owner_prompt_review_shows_exact_decision_literal() {
+        for review in ["succeeded", "failed"] {
+            let prompt = prompt_with(
+                "POST",
+                "/api/v1/executions/exec-1/review",
+                Some(&json!({"decision": review})),
+                &[(
+                    "/api/v1/executions/exec-1",
+                    execution_json("awaiting_review"),
+                )],
+            )
+            .expect("review prompt");
+            assert!(prompt.text.contains(&format!(
+                "Decision: review this execution as \"{review}\" (the exact decision sent)."
+            )));
+            assert!(prompt.text.contains("execution exec-1"));
+            assert!(prompt.text.contains("status: \"awaiting_review\""));
+            assert!(prompt.text.contains("input hash: \"abc123hash\""));
+        }
+        // Review is only confirmable from awaiting_review.
+        for status in ["failed", "succeeded", "running", "unknown"] {
+            assert!(
+                prompt_with(
+                    "POST",
+                    "/api/v1/executions/exec-1/review",
+                    Some(&json!({"decision": "succeeded"})),
+                    &[("/api/v1/executions/exec-1", execution_json(status))],
+                )
+                .is_none(),
+                "review from {status} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_prompt_retry_shows_risk_flag_and_unknown_warning() {
+        // Unknown outcome + explicit risk confirmation: both shown.
+        let prompt = prompt_with(
+            "POST",
+            "/api/v1/executions/exec-1/retry",
+            Some(&json!({"confirm_unknown_risk": true})),
+            &[("/api/v1/executions/exec-1", execution_json("unknown"))],
+        )
+        .expect("unknown retry prompt");
+        assert!(prompt
+            .text
+            .contains("Decision: retry this execution. confirm_unknown_risk sent: true"));
+        assert!(prompt.text.contains("previous outcome is UNKNOWN"));
+        assert!(prompt.text.contains("retrying can duplicate it"));
+        // Unknown outcome without the risk flag never reaches a dialog.
+        assert!(prompt_with(
+            "POST",
+            "/api/v1/executions/exec-1/retry",
+            Some(&json!({"confirm_unknown_risk": false})),
+            &[("/api/v1/executions/exec-1", execution_json("unknown"))],
+        )
+        .is_none());
+        assert!(prompt_with(
+            "POST",
+            "/api/v1/executions/exec-1/retry",
+            None,
+            &[("/api/v1/executions/exec-1", execution_json("unknown"))],
+        )
+        .is_none());
+        // Ordinary failure: absent flag is shown as false, no warning.
+        let prompt = prompt_with(
+            "POST",
+            "/api/v1/executions/exec-1/retry",
+            None,
+            &[("/api/v1/executions/exec-1", execution_json("failed"))],
+        )
+        .expect("failed retry prompt");
+        assert!(prompt.text.contains("confirm_unknown_risk sent: false"));
+        assert!(!prompt.text.contains("UNKNOWN"));
+        // Retry from a non-retryable status fails closed.
+        for status in ["succeeded", "running", "awaiting_review"] {
+            assert!(
+                prompt_with(
+                    "POST",
+                    "/api/v1/executions/exec-1/retry",
+                    Some(&json!({"confirm_unknown_risk": true})),
+                    &[("/api/v1/executions/exec-1", execution_json(status))],
+                )
+                .is_none(),
+                "retry from {status} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_prompt_agent_decision_shows_exact_detail_and_reason() {
+        let reason = format!("{}AGENTREASONTAIL", "r".repeat(900));
+        for decision in ["approve", "reject"] {
+            let fetched = std::cell::RefCell::new(Vec::new());
+            let prompt = owner_prompt_with(
+                "POST",
+                &format!("/api/v1/agent-runs/{RUN}/approvals/{APPROVAL}/{decision}"),
+                Some(&json!({"reason": reason})),
+                || NOW,
+                |fetch_path| {
+                    fetched.borrow_mut().push(fetch_path.to_string());
+                    Some(detail_json())
+                },
+            )
+            .expect("agent approval prompt");
+            assert_eq!(
+                fetched.into_inner(),
+                vec![format!("/api/v1/agent-runs/{RUN}/approvals/{APPROVAL}")]
+            );
+            assert!(prompt
+                .text
+                .contains(&format!("agent tool approval {APPROVAL} on run {RUN}")));
+            assert!(prompt
+                .text
+                .contains(&format!("Decision: {decision} this exact tool action.")));
+            assert!(prompt.text.contains("AGENTREASONTAIL"));
+            assert!(prompt.text.contains(&reason));
+            // Exact persisted action detail is in the prompt...
+            assert!(prompt.text.contains("artifact_write"));
+            assert!(prompt.text.contains("note.txt"));
+            // ...and bound for post-dialog revalidation.
+            let (detail, expected) = prompt.agent_approval.expect("bound agent detail");
+            assert_eq!(detail.run_id, RUN);
+            assert_eq!(detail.approval_id, APPROVAL);
+            assert_eq!(expected, vec!["awaiting_approval"]);
+        }
+        // Already-decided detail never reaches the dialog.
+        let mut decided = detail_json();
+        decided["approval_status"] = json!("approved_approval");
+        assert!(prompt_with(
+            "POST",
+            &format!("/api/v1/agent-runs/{RUN}/approvals/{APPROVAL}/approve"),
+            Some(&json!({})),
+            &[(
+                &format!("/api/v1/agent-runs/{RUN}/approvals/{APPROVAL}"),
+                decided
+            )],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn owner_prompt_resume_distinguishes_execute_from_terminate() {
+        let route = format!("/api/v1/agent-runs/{RUN}/approvals/{APPROVAL}");
+        let mut approved = detail_json();
+        approved["approval_status"] = json!("approved_approval");
+        let prompt = prompt_with(
+            "POST",
+            &format!("/api/v1/agent-runs/{RUN}/resume"),
+            Some(&json!({"approval_id": APPROVAL})),
+            &[(&route, approved)],
+        )
+        .expect("approved resume prompt");
+        assert!(prompt
+            .text
+            .contains("Decision: resume and EXECUTE this exact approved tool action"));
+        assert!(prompt.text.contains("artifact_write"));
+        let (_, expected) = prompt.agent_approval.expect("bound agent detail");
+        assert_eq!(expected, vec!["approved_approval", "rejected_approval"]);
+
+        let mut rejected = detail_json();
+        rejected["approval_status"] = json!("rejected_approval");
+        let prompt = prompt_with(
+            "POST",
+            &format!("/api/v1/agent-runs/{RUN}/resume"),
+            Some(&json!({"approval_id": APPROVAL})),
+            &[(&route, rejected)],
+        )
+        .expect("rejected resume prompt");
+        assert!(prompt.text.contains("will NOT execute"));
+        assert!(prompt.text.contains("approval_rejected"));
+        assert!(!prompt.text.contains("EXECUTE this exact"));
+
+        // A still-pending approval cannot be resumed.
+        assert!(prompt_with(
+            "POST",
+            &format!("/api/v1/agent-runs/{RUN}/resume"),
+            Some(&json!({"approval_id": APPROVAL})),
+            &[(&route, detail_json())],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn owner_prompt_cancel_and_recover_branches() {
+        let prompt = prompt_with(
+            "POST",
+            &format!("/api/v1/agent-runs/{RUN}/cancel"),
+            Some(&json!({})),
+            &[(
+                &format!("/api/v1/agent-runs/{RUN}"),
+                json!({"status": "running", "classification": "private", "provider": "mock-local"}),
+            )],
+        )
+        .expect("cancel prompt");
+        assert!(prompt.text.contains(&format!("agent run {RUN}")));
+        assert!(prompt.text.contains("Decision: cancel this agent run."));
+        assert!(prompt.text.contains("Run status: \"running\""));
+        assert!(prompt.text.contains("classification: \"private\""));
+        assert!(prompt.text.contains("provider: \"mock-local\""));
+        assert!(prompt.agent_approval.is_none());
+        // Cancel with a failed run fetch fails closed.
+        assert!(prompt_with(
+            "POST",
+            &format!("/api/v1/agent-runs/{RUN}/cancel"),
+            Some(&json!({})),
+            &[],
+        )
+        .is_none());
+
+        // Recover needs no fetch at all and says nothing executes.
+        let fetches = std::cell::Cell::new(0);
+        let prompt = owner_prompt_with(
+            "POST",
+            "/api/v1/agent-runs/recover",
+            Some(&json!({})),
+            || NOW,
+            |_| {
+                fetches.set(fetches.get() + 1);
+                None
+            },
+        )
+        .expect("recover prompt");
+        assert_eq!(fetches.get(), 0);
+        assert!(prompt.text.contains("stale agent runs"));
+        assert!(prompt.text.contains("Decision: recover stale agent runs"));
+        assert!(prompt.text.contains("nothing is resumed or executed"));
+    }
+
+    #[test]
+    fn owner_prompt_refuses_unshown_body_before_any_fetch() {
+        // A body field the dialog would not show is refused before the
+        // backend is even read: no fetch, no dialog, nothing sent.
+        for (path, body) in [
+            (
+                "/api/v1/executions/exec-1/review",
+                json!({"decision": "succeeded", "extra": 1}),
+            ),
+            (
+                "/api/v1/executions/exec-1/retry",
+                json!({"confirm_unknown_risk": "yes"}),
+            ),
+            (
+                "/api/v1/approvals/appr-9/approve",
+                json!({"reason": "x".repeat(1001)}),
+            ),
+            ("/api/v1/agent-runs/run-1/cancel", json!({"reason": "x"})),
+            ("/api/v1/agent-runs/run-1/resume", json!({})),
+        ] {
+            let fetches = std::cell::Cell::new(0);
+            let prompt = owner_prompt_with(
+                "POST",
+                path,
+                Some(&body),
+                || NOW,
+                |_| {
+                    fetches.set(fetches.get() + 1);
+                    Some(json!({}))
+                },
+            );
+            assert!(prompt.is_none(), "{path} {body}");
+            assert_eq!(fetches.get(), 0, "{path} must not fetch");
+        }
+        // Non-owner routes and non-POST never build a prompt.
+        assert!(prompt_with("GET", "/api/v1/approvals/appr-9/approve", None, &[]).is_none());
+        assert!(prompt_with("POST", "/api/v1/projects", Some(&json!({})), &[]).is_none());
+    }
+
+    #[test]
+    fn confirm_dialog_pages_shows_full_text_across_pages() {
+        let prompt = format!("START{}MIDDLE{}ENDTAIL", "x".repeat(2500), "y".repeat(2500));
+        let shown = std::cell::RefCell::new(Vec::new());
+        let confirmed = confirm_dialog_pages(&prompt, "approve", |page_text| {
+            shown.borrow_mut().push(page_text.to_string());
+            true
+        });
+        assert!(confirmed);
+        let shown = shown.into_inner();
+        assert_eq!(shown.len(), 5);
+        // Concatenating the page bodies reproduces the prompt exactly:
+        // paging shows the tail instead of truncating it.
+        let mut rebuilt = String::new();
+        for (index, page_text) in shown.iter().enumerate() {
+            assert!(
+                page_text.starts_with(&format!(
+                    "Agentoria owner confirmation (page {} of 5)\n\n",
+                    index + 1
+                )),
+                "{page_text}"
+            );
+            let body = page_text
+                .split_once("\n\n")
+                .unwrap()
+                .1
+                .rsplit_once("\n\n")
+                .unwrap()
+                .0;
+            assert!(body.chars().count() <= DIALOG_PAGE_CHARS);
+            rebuilt.push_str(body);
+        }
+        assert_eq!(rebuilt, prompt);
+        assert!(shown[0].contains("continue reading the exact action"));
+        assert!(shown[0].contains("Choosing No cancels; nothing is sent."));
+        assert!(shown[4].contains("ENDTAIL"));
+        assert!(shown[4].contains("Confirm this exact decision (approve)?"));
+        assert!(shown[4].contains("Only confirm if you personally requested it."));
+        // A short prompt is a single final page.
+        let shown = std::cell::RefCell::new(Vec::new());
+        assert!(confirm_dialog_pages(
+            "short prompt",
+            "reject",
+            |page_text| {
+                shown.borrow_mut().push(page_text.to_string());
+                true
+            }
+        ));
+        let shown = shown.into_inner();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].contains("(page 1 of 1)"));
+        assert!(shown[0].contains("Confirm this exact decision (reject)?"));
+    }
+
+    #[test]
+    fn confirm_dialog_pages_any_no_cancels_and_stops() {
+        let prompt = "z".repeat(5000);
+        // No on a continue-reading page: remaining pages never shown.
+        let answers = std::cell::Cell::new(0);
+        let confirmed = confirm_dialog_pages(&prompt, "approve", |_| {
+            answers.set(answers.get() + 1);
+            answers.get() < 2
+        });
+        assert!(!confirmed);
+        assert_eq!(answers.get(), 2);
+        // No on the final page after reading everything still cancels.
+        let answers = std::cell::Cell::new(0);
+        let confirmed = confirm_dialog_pages(&prompt, "approve", |page_text| {
+            answers.set(answers.get() + 1);
+            !page_text.contains("Confirm this exact decision")
+        });
+        assert!(!confirmed);
+        assert_eq!(answers.get(), 5);
+    }
+
+    fn plain_prompt(text: &str) -> OwnerPrompt {
+        OwnerPrompt {
+            text: text.to_string(),
+            agent_approval: None,
+        }
+    }
+
+    fn agent_prompt() -> OwnerPrompt {
+        let detail = validate(&detail_json()).expect("valid detail");
+        OwnerPrompt {
+            text: render_agent_approval_detail(&detail, "Decision: approve"),
+            agent_approval: Some((detail, vec!["awaiting_approval"])),
+        }
+    }
+
+    #[test]
+    fn verify_owner_confirmation_accepts_identical_fresh_state() {
+        let shown = agent_prompt();
+        let fresh = shown.clone();
+        let agent_calls = std::cell::Cell::new(0);
+        let result = verify_owner_confirmation(
+            &shown,
+            "approve",
+            |text, decision| text == shown.text && decision == "approve",
+            || Ok(true),
+            || Some(fresh),
+            |detail, expected| {
+                agent_calls.set(agent_calls.get() + 1);
+                assert_eq!(expected, ["awaiting_approval"]);
+                Some(detail.clone())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(agent_calls.get(), 1);
+        // Plain (non-agent) prompts never re-fetch an agent detail.
+        let shown = plain_prompt("shown text");
+        let result = verify_owner_confirmation(
+            &shown,
+            "review",
+            |_, _| true,
+            || Ok(true),
+            || Some(plain_prompt("shown text")),
+            |_, _| panic!("plain prompt must not fetch agent detail"),
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn verify_owner_confirmation_declined_short_circuits() {
+        let shown = agent_prompt();
+        let result = verify_owner_confirmation(
+            &shown,
+            "approve",
+            |_, _| false,
+            || panic!("decline must not check the backend"),
+            || panic!("decline must not render a fresh prompt"),
+            |_, _| panic!("decline must not fetch agent detail"),
+        );
+        assert_eq!(
+            result,
+            Err(
+                "owner confirmation declined or unavailable; approval decision not sent"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn verify_owner_confirmation_backend_restart_refuses_before_fresh_fetch() {
+        let shown = agent_prompt();
+        // Same-backend mismatch (restarted instance) refuses the send
+        // before any fresh state is read from the new instance.
+        let result = verify_owner_confirmation(
+            &shown,
+            "approve",
+            |_, _| true,
+            || Ok(false),
+            || panic!("restart must not render a fresh prompt"),
+            |_, _| panic!("restart must not fetch agent detail"),
+        );
+        assert_eq!(
+            result,
+            Err("backend restarted during confirmation; decision not sent".to_string())
+        );
+        // Backend gone entirely: the unavailable error propagates.
+        let result = verify_owner_confirmation(
+            &shown,
+            "approve",
+            |_, _| true,
+            || Err("control plane unavailable".to_string()),
+            || panic!("unavailable must not render a fresh prompt"),
+            |_, _| panic!("unavailable must not fetch agent detail"),
+        );
+        assert_eq!(result, Err("control plane unavailable".to_string()));
+    }
+
+    #[test]
+    fn verify_owner_confirmation_fresh_prompt_change_refuses() {
+        // State changed while the dialog was open (here: the execution
+        // status inside the rendered prompt): the fresh prompt differs
+        // from the shown one and the decision is never sent. Deleting
+        // this comparison must fail this test.
+        let shown = plain_prompt("execution exec-1\nstatus: \"awaiting_review\"");
+        let result = verify_owner_confirmation(
+            &shown,
+            "review",
+            |_, _| true,
+            || Ok(true),
+            || Some(plain_prompt("execution exec-1\nstatus: \"failed\"")),
+            |_, _| panic!("changed prompt must not fetch agent detail"),
+        );
+        assert_eq!(
+            result,
+            Err("decision details changed during confirmation; decision not sent".to_string())
+        );
+        // Fresh state no longer loadable (decided/consumed meanwhile)
+        // refuses with the same verdict.
+        let shown = agent_prompt();
+        let result = verify_owner_confirmation(
+            &shown,
+            "approve",
+            |_, _| true,
+            || Ok(true),
+            || None,
+            |_, _| panic!("missing fresh prompt must not fetch agent detail"),
+        );
+        assert_eq!(
+            result,
+            Err("decision details changed during confirmation; decision not sent".to_string())
+        );
+    }
+
+    #[test]
+    fn verify_owner_confirmation_agent_detail_change_refuses() {
+        // Prompt text identical but the persisted agent detail moved
+        // (cost settled meanwhile): byte-identical detail is required.
+        let shown = agent_prompt();
+        let fresh = shown.clone();
+        let result = verify_owner_confirmation(
+            &shown,
+            "approve",
+            |_, _| true,
+            || Ok(true),
+            || Some(fresh),
+            |detail, _| {
+                let mut changed = detail.clone();
+                changed.cost_actual = Some(2.5);
+                Some(changed)
+            },
+        );
+        assert_eq!(
+            result,
+            Err("approval details changed during confirmation; decision not sent".to_string())
+        );
+        // Detail gone (consumed/cancelled/expired meanwhile) refuses too.
+        let fresh = shown.clone();
+        let result = verify_owner_confirmation(
+            &shown,
+            "approve",
+            |_, _| true,
+            || Ok(true),
+            || Some(fresh),
+            |_, _| None,
+        );
+        assert_eq!(
+            result,
+            Err("approval details changed during confirmation; decision not sent".to_string())
+        );
+    }
+
+    #[test]
+    fn owner_dialog_single_flight_refuses_duplicate_until_released() {
+        let mutex = std::sync::Mutex::new(());
+        let guard = try_lock_owner_dialog(&mutex).expect("first confirmation acquires");
+        // A duplicate invoke while the dialog is open is refused, not
+        // stacked -- including one attempted from inside the dialog's
+        // own page answers.
+        assert_eq!(
+            try_lock_owner_dialog(&mutex).map(|_| ()),
+            Err("another owner confirmation is already open".to_string())
+        );
+        let duplicate = std::cell::RefCell::new(None);
+        let confirmed = confirm_dialog_pages("prompt", "approve", |_| {
+            *duplicate.borrow_mut() = Some(try_lock_owner_dialog(&mutex).map(|_| ()));
+            true
+        });
+        assert!(confirmed);
+        assert_eq!(
+            duplicate.into_inner(),
+            Some(Err("another owner confirmation is already open".to_string()))
+        );
+        // After the first confirmation completes and releases, a new
+        // owner action may proceed (sequential duplicates are fine).
+        drop(guard);
+        let guard = try_lock_owner_dialog(&mutex).expect("released dialog re-acquires");
+        drop(guard);
     }
 }
